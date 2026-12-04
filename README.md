@@ -118,7 +118,7 @@ node mods/ac-workspace/_tests/check.cjs    # prints: ok: model and tree
 
 ## Development & publishing (for the author)
 
-The layout and mods are symlinked from this repo into the Herdr home, so edits here are live in Herdr immediately — there is no copy step:
+The layout and mods are symlinked from this repo into the Herdr home — there is no copy step. **Note:** Herdr's file watcher does not follow the symlink, so edits here are *not* hot-reloaded automatically. Run `./reload.sh` after changing a mod to make the running window pick them up (it switches layouts and back, forcing the mods to re-init):
 
 ```
 ~/.config/herdr-app/layouts/agent-code.json -> ~/github.com/ChaimHong/agent-code/layouts/agent-code.json
@@ -133,4 +133,4 @@ To publish changes:
 ./publish.sh "what changed"
 ```
 
-It checks every mod, runs the unit test, refreshes `preview.png` from the running Herdr window, syncs keys, commits and pushes. Republishing the preview requires the `agent-code` layout to be the active Herdr layout when the script runs.
+It checks every mod, runs the unit test, reloads the mods, refreshes `preview.png` from the running Herdr window, syncs keys, commits and pushes. Republishing the preview requires the `agent-code` layout to be the active Herdr layout when the script runs.

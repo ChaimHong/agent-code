@@ -13,14 +13,17 @@ done
 echo "== 2. 单元测试 =="
 node mods/ac-workspace/_tests/check.cjs
 
-echo "== 3. 拍预览图（需要 Herdr 正显示 agent-code 布局）=="
+echo "== 3. 重新加载 mods（软链不自动热重载）=="
+./reload.sh
+
+echo "== 4. 拍预览图 =="
 herdr-app shot preview.png
 echo "  preview.png updated"
 
-echo "== 4. 同步键位到本地 =="
+echo "== 5. 同步键位到本地 =="
 ./sync-keys.sh
 
-echo "== 5. 提交并推送 =="
+echo "== 6. 提交并推送 =="
 git add -A
 git -c user.name="ChaimHong" -c user.email="hongchunhui@users.noreply.github.com" \
   commit -m "${1:-update}" || echo "  (nothing to commit)"
