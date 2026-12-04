@@ -29,6 +29,7 @@ The editor panel itself:
 
 - **Sidebar · Files** — repository name + refresh; lazy directory tree; Git-changed files colored by status with `M/A/D/U` markers.
 - **Sidebar · Source control** — like VS Code, commit, changes and history live in one column, top to bottom:
+  0. Header with **Pull / Push / Refresh** buttons. Pull is fast-forward-only (`git pull --ff-only`); Push opens a dialog to pick the remote and set upstream. Ahead/behind counts from `git status --porcelain=v2 --branch` show as ↑/↓ badges; the buttons dim when there is no remote. Both go through the vendored graph's `perform()` action chain (stale-repo check, toast, `git-graph.changed` stamp that refreshes both the history and this view).
   1. Commit box (input + Commit; ⌘Enter commits the whole repo with `git add -A`).
   2. Collapsible **Changes** section (`N` and `+a -d` counts), scrollable rows with status, dimmed directory, file name and `+n -n`.
   3. A draggable horizontal divider allocating height between Changes and History; collapsing a section gives the other the rest.

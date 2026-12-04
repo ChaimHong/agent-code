@@ -2,6 +2,7 @@
 // files and message, and one file's diff text. No drawing; main.js execs it.
 import { exec, readTextFile } from "herdr";
 import { UNCOMMITTED, displayColumns, diffRows, sideBySide, untab } from "./model.js";
+import { REPO_STATUS, REMOTES, parseRepoStatus, parseRemotes } from "./graph/repos.js";
 
 // Reads write nothing under .git (no index refresh or lock, no fsmonitor cookie),
 // so a folder watch never wakes for the workspace's own reads.
@@ -107,6 +108,17 @@ export function shapeDiff(lines) {
   const longest = Math.max(0, ...rows.map((row) => displayColumns(row.text)));
   const gutter = Math.max(4, String(Math.max(0, ...rows.map((row) => row.number ?? 0))).length);
   return { rows, pairs, widest, longest, gutter };
+}
+
+/** What the Source control Pull/Push buttons need: current branch, its upstream, how far
+ *  ahead/behind it is, and the remotes to push to. Two read-only git calls, no mutations. */
+export async function readSync(root, on) {
+  const git = (args) => exec("git", args, { cwd: root, on });
+  const [status, remotes] = await Promise.all([git(REPO_STATUS), git(REMOTES)]);
+  const st = status.code === 0 ? parseRepoStatus(status.stdout) : null;
+  const names = remotes.code === 0 ? parseRemotes(remotes.stdout).map((r) => r.name) : [];
+  return { branch: st?.branch ?? null, head: st?.head ?? null, upstream: st?.upstream ?? null,
+    ahead: st?.ahead ?? 0, behind: st?.behind ?? 0, gone: st?.gone ?? false, remotes: names };
 }
 
 export { untab, MAX_ROWS, UNCOMMITTED };

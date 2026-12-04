@@ -4,12 +4,13 @@
 // is the vendored git-graph column in graph/, whose pressed commit spreads its files out under it.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Editor, EditorState, Scrollbar, v_virtual_list } from "gpui-base";
-import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, notify, nextCommand, checking, props, setShared, openOverlay, spaces } from "herdr";
+import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, notify, nextCommand, checking, props, shared, setShared, openOverlay, spaces } from "herdr";
 import { location, placeKey, gitError, needsEditor } from "./model.js";
 import { STORE, readBuckets, loadBucket, saveBucket } from "./store.js";
 import * as git from "./git.js";
 import { listFolder, joinPath, nameOf, dirOf } from "./tree.js";
 import { Graph, graphHooks, KEYS } from "./graph/graph.js";
+import { perform, openDialog } from "./graph/act.js";
 import GraphRole from "./graph/role.js";
 
 const ICON = (name) => `mods/ac-workspace/icons/${name}.svg`;
@@ -60,6 +61,10 @@ class Workspace extends View {
     this.map = null;
     this.busy = "";
     this.note = null;
+    // The current branch's sync state for the Source control Pull/Push buttons.
+    this.sync = { branch: null, head: null, upstream: null, ahead: 0, behind: 0, gone: false, remotes: [] };
+    // A git action (commit here, or pull/push from the graph) stamps this; refresh our view too.
+    this.seenChange = shared(KEYS.changed);
     // What the tab bar's view buttons light up, and what a press there asks for (its
     // `ac-workspace.show:<view>` command lands in nextCommand below).
     setShared("ac-workspace.view", this.view);
@@ -121,6 +126,7 @@ class Workspace extends View {
     this.tabs = saved.tabs; this.active = saved.active;
     setShared("ac-workspace.view", this.view);
     this.selected = null; this.expanded = new Set(); this.folders = new Map();
+    this.sync = { branch: null, head: null, upstream: null, ahead: 0, behind: 0, gone: false, remotes: [] };
     this.nextAt = 0;
     cx.spawn(async (cx) => this.openActive(cx));
     cx.notify();
@@ -152,6 +158,7 @@ class Workspace extends View {
       this.map = key;
       this.changes = []; this.root = null; this.hasHead = false; this.error = null; this.limited = false;
       this.folders = new Map(); this.expanded = new Set(); this.selected = null;
+      this.sync = { branch: null, head: null, upstream: null, ahead: 0, behind: 0, gone: false, remotes: [] };
       this.ready = false; this.nextAt = 0;
     }
     return p;
@@ -160,6 +167,8 @@ class Workspace extends View {
   // ---- reading
 
   poll(cx) {
+    const changed = shared(KEYS.changed);
+    if (changed !== this.seenChange) { this.seenChange = changed; this.nextAt = 0; }
     const p = this.place();
     if (placeKey(p) !== this.map) return this.refresh(cx, true);
     if (this.view !== "files" && this.view !== "changes") return;
@@ -195,7 +204,8 @@ class Workspace extends View {
         if (this.map !== key) return;
         this.changes = read.files; this.hasHead = read.hasHead; this.limited = read.limited;
         this.ready = true;
-        if (this.view === "files") this.loadFolder(root, key, cx);
+        if (this.map === key) this.sync = await git.readSync(root, on).catch(() => this.sync);
+        if (this.map === key && this.view === "files") this.loadFolder(root, key, cx);
       } catch (e) {
         if (this.map === key) { this.error = String(e?.message ?? e); this.ready = true; }
       } finally {
@@ -456,6 +466,27 @@ class Workspace extends View {
     });
   }
 
+  // Source control's Pull / Push buttons. Both go through the graph's own action chain:
+  // a confirm dialog (Push also picks the remote), stale-repo checks, a toast, and a refresh
+  // of the history and this view. Pull stays fast-forward-only, as the graph's menu does.
+  syncAction(kind, cx) {
+    const root = this.root, s = this.sync;
+    if (!root || this.busy || !s.remotes.length) return;
+    const ctx = { root, on: this.place().on, current: s.branch, head: s.head, branches: s.branch ? [s.branch] : [], remotes: s.remotes };
+    let action;
+    if (kind === "pull") {
+      if (!s.upstream || s.gone) { this.note = "No upstream to pull from. Push first to set one."; cx.notify(); return; }
+      action = { type: "pull", upstream: s.upstream };
+    } else {
+      if (!s.branch) { this.note = "No local branch to push (detached HEAD)."; cx.notify(); return; }
+      action = { type: "push", name: s.branch };
+    }
+    // The dialog calls perform on confirm; perform stamps KEYS.changed, which our poll
+    // watches, so both the history and this Source control list refresh themselves.
+    if (openDialog(action, ctx)) return;
+    cx.spawn(async (cx) => { await perform(action, {}, ctx); });
+  }
+
   // ---- the tree
 
   toggleFolder(path, key, cx) {
@@ -492,6 +523,18 @@ class Workspace extends View {
     return div().id(id).size(22).flex_none().flex().items_center().justify_center().rounded(5).cursor_pointer()
       .text_color(theme().muted).hover((s) => s.bg(theme().hover).text_color(theme().foreground))
       .tooltip(label).accessibility_label(label).on_click(action).child(svg(ICON(icon)).size(13));
+  }
+
+  syncButton(id, icon, label, kind, count, t) {
+    const on = Boolean(this.root) && this.sync.remotes.length > 0 && !this.busy;
+    const countColor = kind === "pull" ? t.ansi1 : t.ansi2;
+    return div().id(id).h(22).flex_none().flex().items_center().justify_center().px(4).gap(2).rounded(5)
+      .text_color(on ? (count > 0 ? countColor : t.muted) : t.dim)
+      .when(on, (e) => e.hover((s) => s.bg(t.hover).text_color(t.foreground)).cursor_pointer())
+      .tooltip(label).accessibility_label(label)
+      .on_click((_e, cx) => this.syncAction(kind, cx))
+      .child(svg(ICON(icon)).size(13))
+      .when(count > 0, (e) => e.child(div().text_size(10).text_color(countColor).child(count > 99 ? "99+" : String(count))));
   }
 
   fileTree(t, cx) {
@@ -546,8 +589,11 @@ class Workspace extends View {
   // give one more room than the other; both scroll when their contents don't fit.
   changesView(t, cx) {
     const files = this.changes ?? [], add = files.reduce((n, f) => n + f.add, 0), del = files.reduce((n, f) => n + f.del, 0);
-    const head = this.sidebarHead(t, "Source control",
-      this.iconButton("ws-changes-refresh", "refresh", "Refresh", (_e, cx) => { this.nextAt = 0; this.refresh(cx, true); }));
+    const syncTrail = h_flex().flex_none().gap(2).items_center()
+      .child(this.syncButton("ws-pull", "fetch", this.sync.behind ? `Pull (${this.sync.behind} behind)` : "Pull", "pull", this.sync.behind, t))
+      .child(this.syncButton("ws-push", "push", this.sync.ahead ? `Push (${this.sync.ahead} ahead)` : "Push", "push", this.sync.ahead, t))
+      .child(this.iconButton("ws-changes-refresh", "refresh", "Refresh", (_e, cx) => { this.nextAt = 0; this.refresh(cx, true); }));
+    const head = this.sidebarHead(t, "Source control", syncTrail);
     const fold = (id) => this.folds?.[id] !== false;
     const bar = (id, title, extra) => {
       const open = fold(id);

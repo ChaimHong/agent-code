@@ -86,7 +86,7 @@ These mods are part of Herdr and are **not** bundled here; the layout uses them 
 
 - **Agent workbench** — `ac-agents` lists agents grouped by space with their status (working / blocked / done / idle), pinned agents, helpers and a sort menu. The tab bar follows the active tab's agent; double-click a tab to rename, right-click for the tab menu, wheel or swipe to move between tabs.
 - **Editor panel** — the two icons at the right of `ac-tabs` toggle Files / Source control and open/close the panel. Open files by clicking the tree; open uncommitted or historical diffs from Source control. Every file or diff opens as a tab in the editor. The panel remembers its open/closed state per space.
-- **Source control** — commit box (`git add -A`, ⌘Enter), a collapsible Changes list with `M/A/D` and `+add -delete` counts, a draggable divider, and a git graph history. Click a commit to expand the files it changed; click a file to open its diff.
+- **Source control** — a header with Pull / Push / Refresh (↑ahead ↓behind badges; Pull is fast-forward-only, Push picks the remote and sets upstream), a commit box (`git add -A`, ⌘Enter), a collapsible Changes list with `M/A/D` and `+add -delete` counts, a draggable divider, and a git graph history. Click a commit to expand the files it changed; click a file to open its diff.
 - **Editor** — files are editable with syntax highlighting, line numbers and folding; ⌘S writes them back. Diffs are side-by-side (old left, new right) with draggable split, switchable to unified. Unsaved closes ask for confirmation.
 - **Quick Open / Catchup** — ⌘P opens `ac-picker` (fuzzy file/action search), ⌘⇧C opens `ac-catchup` (agent handoff notes). Both are popups; Esc / ⌘W closes.
 
