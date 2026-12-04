@@ -15,6 +15,11 @@ export function location(folder = null) {
 }
 export const placeKey = (p) => JSON.stringify([p.on ?? null, p.cwd ?? null]);
 
+/** A file tab whose text is cached but whose editor was released when we switched away
+ *  needs its editor rebuilt on return. loadFile() only runs when text is null, so without
+ *  this the tab sits at "Reading the file…" forever. Previews hold no editable text. */
+export const needsEditor = (tab) => Boolean(tab && tab.kind === "file" && tab.text !== null && !tab.state && !tab.preview);
+
 // Git's own words, without its hints (ac-git-graph's gitError).
 export function gitError(result) {
   const lines = (result.stderr || result.stdout || "").split("\n").map((l) => l.trimEnd()).filter((l) => l && !l.startsWith("hint:"));

@@ -5,7 +5,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Editor, EditorState, Scrollbar, v_virtual_list } from "gpui-base";
 import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, notify, nextCommand, checking, props, setShared, openOverlay, spaces } from "herdr";
-import { location, placeKey, gitError } from "./model.js";
+import { location, placeKey, gitError, needsEditor } from "./model.js";
 import { STORE, readBuckets, loadBucket, saveBucket } from "./store.js";
 import * as git from "./git.js";
 import { listFolder, joinPath, nameOf, dirOf } from "./tree.js";
@@ -303,6 +303,9 @@ class Workspace extends View {
     const tab = this.tab();
     if (!tab) return;
     if (tab.kind === "file" && tab.text === null && !tab.error) this.loadFile(tab, cx);
+    // Text kept from before, editor released on switch-away: rebuild it now, or the tab
+    // sits at "Reading the file…" with cached text and no editor forever.
+    else if (needsEditor(tab)) this.makeEditor(tab);
     if (tab.kind === "diff" && tab.rows === null && !tab.error) this.loadDiff(tab, cx);
     if (tab.kind === "file" && tab.state) tab.state.focus();
   }

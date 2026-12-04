@@ -11,7 +11,7 @@ const read = (name) => fs.readFileSync(path.join(here, "..", name), "utf8");
 
 // import-free checks: the module text, with its one Herdr import dropped.
 const model = read("model.js").replace(/^import .*$/m, "").replace(/^export /gm, "");
-const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, readDiff, displayColumns, untab, location, placeKey, gitError };")();
+const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, readDiff, displayColumns, untab, location, placeKey, gitError, needsEditor };")();
 
 (async () => {
   const m = load(model);
@@ -44,6 +44,13 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
   // Where the tab works: an explicit folder is that folder, on this machine.
   assert.deepStrictEqual(m.location("/tmp"), { cwd: "/tmp", on: null });
   assert.strictEqual(m.placeKey({ cwd: "/tmp", on: null }), m.placeKey({ cwd: "/tmp" }));
+
+  // A switched-away file tab keeps its text but loses its editor; coming back must rebuild it.
+  assert.strictEqual(m.needsEditor({ kind: "file", text: "x", state: null }), true);
+  assert.strictEqual(m.needsEditor({ kind: "file", text: "x", state: {} }), false);
+  assert.strictEqual(m.needsEditor({ kind: "file", text: null, state: null }), false); // loadFile handles it
+  assert.strictEqual(m.needsEditor({ kind: "diff", rows: [], state: null }), false);
+  assert.strictEqual(m.needsEditor({ kind: "file", text: "", state: null, preview: "image" }), false);
 
   // Git's words without its hints.
   assert.strictEqual(m.gitError({ code: 1, stdout: "", stderr: "hint: no\nfatal: bad\n" }), "fatal: bad");
