@@ -129,7 +129,9 @@ class Workspace extends View {
     this.sync = { branch: null, head: null, upstream: null, ahead: 0, behind: 0, gone: false, remotes: [] };
     this.nextAt = 0;
     cx.spawn(async (cx) => this.openActive(cx));
-    cx.notify();
+    // No cx.notify() here: render() calls switchSpace() during the render phase, and a
+    // notify there is rejected. The current render already draws the new space's state,
+    // and openActive's async reads notify when they finish.
   }
 
   // A view picked from the tab bar's buttons (ac-tabs): the panel has no activity bar.
