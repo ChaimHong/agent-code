@@ -1,6 +1,6 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings } from "herdr";
+import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings, nextCommand, checking } from "herdr";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -28,7 +28,7 @@ function label(tab, lead) {
 }
 
 export default class Tabs extends View {
-  init() {
+  init(_props, cx) {
     this.pressed = null;
     this.scroll = ScrollHandle.new();
     // Whether a space had the panel open, so switching spaces puts it back that way. Which
@@ -36,6 +36,27 @@ export default class Tabs extends View {
     try { this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}"); } catch { this.panels = {}; }
     if (!this.panels || typeof this.panels !== "object" || Array.isArray(this.panels)) this.panels = {};
     this.swipe = { acc: 0, steps: 0, at: 0, last: 0 };
+    // VS Code-style view shortcuts (Cmd/Ctrl+Shift+E / G) arrive as mod commands.
+    if (checking()) return;
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const command = await nextCommand();
+        if (command === "files") this.toggleView("files");
+        else if (command === "changes") this.toggleView("changes");
+        else continue;
+        cx.notify();
+      }
+    });
+  }
+
+  // Show the right panel on a view, or hide it when that view is already showing.
+  // Shared by the tab-bar buttons and the keyboard shortcuts.
+  toggleView(view) {
+    const root = layout(), panel = find(root, "panel");
+    if (!panel) return;
+    const showing = shared("ac-workspace.view");
+    if (!panel.hidden && showing === view) run("layout.hide", { id: "panel" });
+    else { run("layout.show", { id: "panel" }); run(`ac-workspace.show:${view}`); }
   }
 
   // One tab per wheel notch. A touchpad or smooth-scrolling mouse sends many
@@ -142,10 +163,7 @@ export default class Tabs extends View {
       return h_flex().id(`panel-${view}`).h(26).px(8).gap(5).flex_none().items_center().rounded(6)
         .text_size(12).bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted)
         .hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
-        .on_click(() => {
-          if (on) run("layout.hide", { id: "panel" });
-          else { run("layout.show", { id: "panel" }); run(`ac-workspace.show:${view}`); }
-        }).child(svg(icon).size(14)).child(label);
+        .on_click(() => this.toggleView(view)).child(svg(icon).size(14)).child(label);
     };
     return h_flex().size_full().min_w(0).px(10).pl(lightsPadding).gap(3).items_center().bg(t.chrome).border_b(1).border_color(t.border)
       .on_mouse_up("left", () => { this.pressed = null; })

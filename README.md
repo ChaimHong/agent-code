@@ -49,14 +49,29 @@ Merge this into your `keys.json` (see the bundled `keys.json`):
   },
   "layout:agent-code": {
     "cmd-p": "mod.open:ac-picker",
-    "cmd-shift-c": "mod.open:ac-catchup"
+    "cmd-shift-c": "mod.open:ac-catchup",
+    "cmd-shift-e": "ac-tabs.files",
+    "cmd-shift-g": "ac-tabs.changes",
+    "ctrl-shift-e": "ac-tabs.files",
+    "ctrl-shift-g": "ac-tabs.changes"
   },
   "mod:ac-picker": { "cmd-w": "overlay.close", "ctrl-alt-shift-x": "overlay.close", "cmd-shift-w": "overlay.close", "ctrl-alt-x": "overlay.close" },
   "mod:ac-catchup": { "cmd-w": "overlay.close", "ctrl-alt-shift-x": "overlay.close", "cmd-shift-w": "overlay.close", "ctrl-alt-x": "overlay.close" }
 }
 ```
 
-On Linux/Windows use `ctrl` instead of `cmd` if that is your convention.
+On Linux/Windows use `ctrl` instead of `cmd` if that is your convention (both spellings are included).
+
+VS Code-style view shortcuts:
+
+| Key | Action |
+|---|---|
+| ⌘/Ctrl+Shift+E | Toggle the Files view in the right panel (Explorer) |
+| ⌘/Ctrl+Shift+G | Toggle Source control in the right panel |
+| ⌘/Ctrl+P | Quick Open |
+| ⌘/Ctrl+Shift+C | Catchup (agent handoff) |
+
+Pressing the shortcut for the view that is already showing hides the panel, just like clicking its button.
 
 ### Dependencies on shipped mods
 

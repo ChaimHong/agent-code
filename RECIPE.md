@@ -43,6 +43,7 @@ A 1 px hairline between sidebar and editor is draggable; the split inside a side
 - **Agents** — grouped by space, with status glyphs (native spinner for `working`), pinned agents at the top, helpers, and a sort menu (self-opened `ac-agents` popup). The mod publishes the agent navigation order via `setAgentOrder`.
 - **Tabs** — clicking selects; double-click renames; right-click opens Herdr's `menu` popup; wheel/touchpad moves between tabs; drag reorders; `+` opens Herdr's `new-menu`. Panes keep the standard `pane` header with split/zoom/close. The two right-hand buttons show Files (`ac-workspace.show:files`) or Source control (`ac-workspace.show:changes`) in the right panel, and pressing the active one hides the panel. Panel open/closed state is remembered per space in `localStorage`.
 - **Editor keys** — `cmd-s` save (⌘S), `cmd-w` close tab, `cmd-enter` commit (macOS; use ctrl on other platforms). Closing a tab with unsaved text opens a `confirm` dialog. Diff `◫/▤` toggles unified/side-by-side.
+- **VS Code-style view shortcuts** — `cmd-shift-e` (Explorer/Files) and `cmd-shift-g` (Source control), plus `ctrl-shift-e` / `ctrl-shift-g`. `ac-tabs` listens for these via `nextCommand()` and calls the same `toggleView(view)` as its buttons: showing the panel on that view, or hiding it if that view is already showing. `cmd-p` opens Quick Open, `cmd-shift-c` opens Catchup. These live in the `layout:agent-code` key section, so they work while the layout is active regardless of which pane has focus.
 - **Quick Open / Catchup** — `cmd-p` opens `ac-picker` (popup, ~660 px, 80% height): fuzzy search over files, spaces, tabs, agents and recent paths, with a page for actions. `cmd-shift-c` opens `ac-catchup` (popup, ~840 px, 82% height): agent handoff notes. Both close with ⌘W / Ctrl-Alt-Shift-X / Ctrl-X / Esc.
 - **Statuses** — working/blocked/done/idle are shown on agents and tabs with theme colors (`t.working`, etc.) and Herdr's spinner; the search popups show a spinner for working results.
 
@@ -77,7 +78,7 @@ root (row, background canvas, terminal_padding [14,12], divider 1px border,
 | Mod | Source | What it does |
 |---|---|---|
 | `ac-agents` | clone of shipped `agents` | Agent list; selected sort/helper icons from `workspace-chrome`; status glyphs, pin, helpers; `setAgentOrder`. |
-| `ac-tabs` | clone of shipped `tabs` | Tab bar with wheel/touchpad switching, drag reorder, rename, right-click menu, `+` menu, Files/Source control buttons, window buttons, per-space panel memory (`localStorage` key `panels`). |
+| `ac-tabs` | clone of shipped `tabs` | Tab bar with wheel/touchpad switching, drag reorder, rename, right-click menu, `+` menu, Files/Source control buttons (and their keyboard shortcuts via `nextCommand`), window buttons, per-space panel memory (`localStorage` key `panels`). |
 | `ac-workspace` | original | VS Code-style editor. Files: `main.js` (views, tab bar, editor, commit box, draggable dividers, command channel), `model.js` (pure helpers), `git.js` (git reads), `tree.js` (directory listing), `icons/` (Lucide SVGs, license in `LICENSE-lucide.txt`). Source control history: `graph/` — a vendored copy of the `git-graph` mod. |
 | `ac-picker` | original | Quick Open popup; file/action search, uses `workspace-chrome` icons and `ac-workspace` folder/file icons. |
 | `ac-catchup` | original | Agent handoff popup; uses `workspace-chrome/search.svg`. |
@@ -91,7 +92,7 @@ root (row, background canvas, terminal_padding [14,12], divider 1px border,
 
 ### Keys
 
-Shipped in `keys.json`: `mod:ac-workspace` (`cmd-s`, `cmd-w`, `cmd-enter`), `layout:agent-code` (`cmd-p`, `cmd-shift-c`), and close keys for `mod:ac-picker` / `mod:ac-catchup`. These sections should be merged into the user's own `keys.json` (merged, not replacing their existing keys).
+Shipped in `keys.json`: `mod:ac-workspace` (`cmd-s`, `cmd-w`, `cmd-enter`), `layout:agent-code` (`cmd-p`, `cmd-shift-c`, `cmd-shift-e`, `cmd-shift-g`, plus the `ctrl-` spellings), and close keys for `mod:ac-picker` / `mod:ac-catchup`. The `files`/`changes` mod commands are handled by `ac-tabs`' `nextCommand()` loop. These sections should be merged into the user's own `keys.json` (merged, not replacing their existing keys).
 
 ## Watch out
 
@@ -114,5 +115,5 @@ Shipped in `keys.json`: `mod:ac-workspace` (`cmd-s`, `cmd-w`, `cmd-enter`), `lay
 5. Source control shows the commit box, Changes and History; both sections fold, the divider between them drags, and each section scrolls independently.
 6. Clicking a Changes row opens a side-by-side diff; the middle divider drags and double-click restores halves; `◫/▤` switches to unified.
 7. Clicking a History commit expands its file list under the row; clicking a file opens that commit's diff in the editor.
-8. ⌘P opens Quick Open and ⌘⇧C opens Catchup; both close with ⌘W / Esc.
+8. ⌘P opens Quick Open and ⌘⇧C opens Catchup; both close with ⌘W / Esc. ⌘⇧E opens/hides the Files view and ⌘⇧G opens/hides Source control in the right panel, matching the tab-bar buttons.
 9. Open tabs, active view, sidebar width, diff split and folds are still there after a restart.

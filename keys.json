@@ -6,7 +6,11 @@
   },
   "layout:agent-code": {
     "cmd-p": "mod.open:ac-picker",
-    "cmd-shift-c": "mod.open:ac-catchup"
+    "cmd-shift-c": "mod.open:ac-catchup",
+    "cmd-shift-e": "ac-tabs.files",
+    "cmd-shift-g": "ac-tabs.changes",
+    "ctrl-shift-e": "ac-tabs.files",
+    "ctrl-shift-g": "ac-tabs.changes"
   },
   "mod:ac-picker": {
     "cmd-w": "overlay.close",
