@@ -1,0 +1,104 @@
+# ac-workspace — 右侧一体的编辑器（VSCode 编辑区）
+
+把 `ch` 布局右侧那块「Files / Changes / Graph 三选一」换成一个 VSCode 式的编辑区：
+一个侧栏、一个多标签编辑器，所有文件与 diff 都开成标签页。视图入口在窗口顶部
+`ac-tabs` 的右上角（文件夹 / 分支图标），面板里没有活动栏。
+
+## 看到的东西
+
+窗口最右侧一列（`layouts/ch.json` 的 `panel`，默认 780px 宽、最小 520px，可拖）：
+
+```
+┌──────────────────────┬─┬────────────────────────────────────────┐
+│ 侧栏 140–640px       │ │ 标签栏 33px                            │
+│ (Source control)     │ ├────────────────────────────────────────┤
+│                      │ │ 30px 信息条（文件路径 / diff 状态）      │
+│                      │ ├────────────────────────────────────────┤
+│                      │ │ 编辑器：正文（可改可存）或左右双栏 diff  │
+└──────────────────────┴─┴────────────────────────────────────────┘
+```
+
+侧栏和编辑器之间是一条**可拖的竖线**；编辑器里的双栏 diff 中间也有一条**可拖的竖线**
+（改左右两栏的比例，双击回到各半），比例和侧栏宽度都跨重启保留。
+
+- **侧栏 · Files**：仓库名 + 刷新；下面是目录树（文件夹懒加载展开），被 Git 改过的文件
+  按状态着色并显示 `M/A/D/U`。
+- **侧栏 · Source control**（和 VSCode 一样，提交、变更、历史在同一列，自上而下）：
+  1. **提交框**：输入框 + Commit（⌘Enter 也可）；提交的是整个仓库（`git add -A`）。
+  2. **Changes**（可折叠，标题带 `N` 与 `+a -d`）：变更行（状态、目录变暗、文件名、
+     `+n -n`），自带滚动条。
+  3. 一条**可拖的横线**，上下分配 Changes 与 History 的高度；某一节折叠时另一节占满剩余空间。
+  4. **History**（可折叠）：git-graph 的提交图（All branches / Current / Remotes、图列、
+     描述、Date），列表自带滚动条。**点一行提交 → 在该行下展开/收起它改的文件列表**；
+     再点其中一个文件 → 该文件的 diff 在右边编辑器开成标签。
+- **标签栏**：每个打开的文件/diff 一个标签，未保存的有 accent 小点，右侧 × 关闭，多时可横向滚动。
+- **编辑器**：
+  - 文件：`Editor`（语法高亮、行号、折叠），可直接改，改完出现 Save（⌘S）。
+  - diff：**左右双栏**（旧左新右，行号各算各的、各占固定像素宽，删除/新增行淡红淡绿底），
+    信息条有 `M/A/D`、`目录/文件名`、来源（`commit abc1234` 或 `uncommitted`）、右侧 `◫ Split / ▤ Unified`。
+
+## 怎么用
+
+- 点侧栏文件 → 开文件标签；点 Changes 的行 → 开未提交 diff 标签；
+  点 History 的提交行 → 展开文件列表，点其中文件 → 开该提交的 diff 标签。
+- 拖侧栏与编辑器之间、双栏 diff 中间、Changes 与 History 之间的分隔线调整布局；
+  双击 diff 中间线恢复各半。
+- 标签 × 关闭；有未保存文本会先弹 `confirm`。
+- 窗口顶部标签栏（`ac-tabs`）右侧两个图标按钮 = Files / Source control；
+  再点同一个收起面板。
+- 打开的标签、当前标签、当前视图、两个折叠状态、侧栏宽度、diff 比例都在 localStorage
+  （`ac-workspace.v1`）里跨重启保留。
+
+## 文件
+
+| 文件 | 作用 |
+|---|---|
+| `main.js` | 工作区本体：两个视图（文件树 / 源码管理+历史）、标签栏、编辑器、提交框、分隔线拖动、读写、命令通道 |
+| `model.js` | 纯函数：工作目录定位、宽字符列宽、tab 展开、unified 行编号、左右对齐 |
+| `git.js` | git 读取：仓库根、变更列表、未提交 diff、提交详情、提交内单文件 diff |
+| `tree.js` | 目录列举（本地 `sh`，远端/Windows 走 PowerShell）、路径工具 |
+| `graph/` | **git-graph mod 的 vendored 拷贝**（原 `ac-git-graph`），见下 |
+| `_tests/check.cjs` | `model.js` / `tree.js` 的断言（`node mods/ac-workspace/_tests/check.cjs`） |
+
+## 与 git-graph 的关系（重要）
+
+`graph/` 是 git-graph 的一份拷贝，只做了这几处改动：
+
+1. 它自己的 `git.js` 改名 `gitgraph.js`（避免和本 mod 的 `git.js` 撞名），`main.js` 改名 `role.js`
+   （只保留它自己弹出的菜单/对话框/更新窗/设置窗这些 overlay 角色）。
+2. 新增 `graphHooks`：`state`（说明自己被嵌在别人的框里，不要画外层圆角边框）、
+   `details: false`（不画自己的详情条，改由列表在提交行下展开文件）、
+   `onDiff`（点了文件 → 交给工作区开 diff 标签）、`showChanges`（"Show in Changes panel" → 切到 Source control）。
+   提交行的点击由 `Graph.pick()` 自己 toggle `expanded`，`listRows()` 把该文件列表插到那一行下面。
+3. `update.js` 的 `CHECK = false`：不再每天去 GitHub 查它自己的新版本（它是被嵌进来的一份）。
+
+**升级 git-graph 时**：把新版拷进 `graph/`，重做上面几处，再 `herdr-app check mods/ac-workspace`。
+
+## 为什么这么写 / 踩过的坑
+
+- 编辑区必须**自己测量宽度**（`.on_size_change`）再和 `min_w()` 配合，否则标签栏一多，
+  弹性布局会把侧栏挤没、把 diff 挤成彩色块；双栏 diff 的比例也用这个实测宽度算。
+- 侧栏必须是 `v_flex()` 而不是 `h_flex()`：侧栏里的滚动区是 `flex_1`，父级不是列就塌成 0 高。
+- 上下分栏真正改变尺寸要靠 `flex_none().h(historyH)` + 另一节 `flex_1().min_h(0)`；
+  两节都写 `flex_1()` 时 `h()` 不生效，拖横线看着没反应。
+- 拖线从按下的位置取 `base`，别每帧从当前值累加；窗口级 `on_window_mouse_move` 让指针离开线后仍跟手。
+- 浮在 diff 上的分隔线要一个 9px 的透明命中区，里面画 2px 细线，否则线太细抓不到。
+- diff 行号列宽按像素算（`gutter * fontSize * 0.62`），别把字符数直接给 `w()`——会挤在一起。
+- 一帧里不要顺手起新的 host 调用（`refresh()`）：先设状态、`nextAt = 0`，让 800ms 的定时器去读。
+- 一个 `cx.notify` 只在**尺寸真的变了**时发，否则会每帧重排自己。
+- 泛型构建器（`buildElement("div")` 之类）里写 `min_w(0)` 时，注意只有 `flex_1` 的兄弟才会被压窄；
+  侧栏/编辑器这两列必须各自 `flex_none`（侧栏）+ `flex_1 + min_w(0)`（编辑器），否则标签一多整页被撑宽。
+
+## 完成标准（Done when）
+
+1. `herdr-app check mods/ac-workspace` 与 `herdr-app check mods/ac-tabs` 通过；
+   `node mods/ac-workspace/_tests/check.cjs` 输出 `ok: model and tree`。
+2. 右侧面板没有活动栏，`ac-tabs` 右上角两个图标能切换 Files / Source control 并收起/展开面板。
+3. Files 树能展开/收起文件夹、点文件在右边开出正文标签。
+4. Source control 自上而下是：提交框、Changes 列表、可拖横线、History 图；
+   两节都能折叠，拖横线能明显改变两节高度，两节内容多了各自出滚动条。
+5. 侧栏与编辑器之间的竖线可拖；双栏 diff 中间的线可拖、双击恢复各半，比例跨重启保留。
+6. 点 Changes 一行 → 右边开**左右双栏** diff（行号不重叠），`◫/▤` 切单双栏。
+7. 点 History 一行 → 在该行下展开/收起文件列表；点文件 → 该文件 diff 在右边开标签。
+8. 改一个文件文本后 Save（或 ⌘S）写回磁盘；`git status` 能看到该文件被改。
+9. 未保存就点 × 会先弹确认框。

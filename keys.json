@@ -1,0 +1,23 @@
+{
+  "mod:ac-workspace": {
+    "cmd-s": "ac-workspace.save",
+    "cmd-w": "ac-workspace.close-tab",
+    "cmd-enter": "ac-workspace.commit"
+  },
+  "layout:agent-code": {
+    "cmd-p": "mod.open:ac-picker",
+    "cmd-shift-c": "mod.open:ac-catchup"
+  },
+  "mod:ac-picker": {
+    "cmd-w": "overlay.close",
+    "ctrl-alt-shift-x": "overlay.close",
+    "cmd-shift-w": "overlay.close",
+    "ctrl-alt-x": "overlay.close"
+  },
+  "mod:ac-catchup": {
+    "cmd-w": "overlay.close",
+    "ctrl-alt-shift-x": "overlay.close",
+    "cmd-shift-w": "overlay.close",
+    "ctrl-alt-x": "overlay.close"
+  }
+}

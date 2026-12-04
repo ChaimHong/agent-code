@@ -1,0 +1,112 @@
+// Git reading for the workspace: the changed files of a repository, a commit's
+// files and message, and one file's diff text. No drawing; main.js execs it.
+import { exec, readTextFile } from "herdr";
+import { UNCOMMITTED, displayColumns, diffRows, sideBySide, untab } from "./model.js";
+
+// Reads write nothing under .git (no index refresh or lock, no fsmonitor cookie),
+// so a folder watch never wakes for the workspace's own reads.
+export const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
+const STATUS = ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"];
+const MAX_FILES = 1000, MAX_ROWS = 3000;
+
+const countLines = (text) => text ? text.split("\n").length - Number(text.endsWith("\n")) : 0;
+
+/** The repository of `cwd`, or null. */
+export async function repository(cwd, on) {
+  if (!cwd) return null;
+  const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => null);
+  return top?.code === 0 ? top.stdout.trim() : null;
+}
+
+/** A repository's changed files against HEAD (or the index, before the first commit),
+ *  with their line counts: what the Source control view lists. */
+export async function readChanges(root, on) {
+  const git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
+  const status = await git(STATUS);
+  if (status.code !== 0) throw new Error(status.stderr || "git status failed");
+  const entries = status.stdout.split("\0").filter(Boolean), shown = entries.slice(0, MAX_FILES);
+  const tracked = shown.some((e) => !e.startsWith("??"));
+  const hasHead = tracked && (await git(["rev-parse", "--verify", "HEAD"])).code === 0;
+  const stats = {};
+  const results = !tracked ? [] : hasHead
+    ? [await git(["diff", "HEAD", "--numstat", "-z", "--no-renames"])]
+    : [await git(["diff", "--cached", "--numstat", "-z", "--no-renames"]), await git(["diff", "--numstat", "-z", "--no-renames"])];
+  for (const result of results) {
+    if (result.code !== 0) throw new Error(result.stderr);
+    for (const entry of result.stdout.split("\0")) {
+      const [a, d, ...parts] = entry.split("\t");
+      if (!parts.length) continue;
+      const path = parts.join("\t"), old = stats[path] ?? { add: 0, del: 0 };
+      stats[path] = { add: old.add + (Number(a) || 0), del: old.del + (Number(d) || 0), binary: a === "-" };
+    }
+  }
+  const files = shown.map((entry) => {
+    const xy = entry.slice(0, 2), path = entry.slice(3), fresh = xy === "??";
+    const conflict = xy.includes("U") || xy === "AA" || xy === "DD";
+    const status = conflict ? "U" : xy.includes("D") ? "D" : fresh || xy.includes("A") ? "A" : "M";
+    return { path, status, fresh, staged: !fresh && xy[0] !== " " && xy[0] !== "?", ...(stats[path] ?? { add: 0, del: 0 }) };
+  });
+  return { files, hasHead, limited: entries.length > MAX_FILES };
+}
+
+/** Head against one file: a changed file's text diff, or a new file read as all added. */
+export async function worktreeDiff(root, on, file, hasHead) {
+  if (file.fresh || (!hasHead && file.status === "A")) {
+    const text = await readTextFile(`${root}/${file.path}`, { on }).catch(() => null);
+    if (text === null) return { lines: ["Cannot preview this file (binary, too large, or unreadable)"] };
+    if (text.includes("\0")) return { lines: ["Binary file · no text diff"] };
+    const body = text.slice(0, 400000).replace(/\n$/, "").split("\n").slice(0, MAX_ROWS);
+    return { lines: [`@@ -0,0 +1,${countLines(text)} @@`, ...body.map((l) => `+${l}`)], add: body.length };
+  }
+  const r = await exec("git", [...READ, "diff", ...(hasHead ? ["HEAD"] : []), "--no-ext-diff", "--no-textconv", "--no-color", "--", file.path], { cwd: root, on });
+  if (r.code !== 0) throw new Error(r.stderr);
+  const all = r.stdout.replace(/\n$/, "").split("\n"), first = all.findIndex((l) => l.startsWith("@@"));
+  return { lines: first < 0 ? [file.binary ? "Binary file changed" : "No text diff available"] : all.slice(first, first + MAX_ROWS) };
+}
+
+/** What `git show` gives a commit: its message, and the files it changed against its first parent. */
+export async function commitDetails(root, on, commit) {
+  const git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
+  const body = await git(["show", "-s", "--format=%an%x1f%ae%x1f%cn%x1f%ct%x1f%B", commit.hash]);
+  if (body.code !== 0) throw new Error(body.stderr.trim());
+  const [author, email, committer, committed, message] = body.stdout.split("\x1f");
+  const base = commit.parents.length
+    ? ["diff", "--no-renames", "--no-ext-diff", commit.parents[0], commit.hash]
+    : ["diff-tree", "--root", "--no-commit-id", "-r", "--no-renames", commit.hash];
+  const [status, numstat] = await Promise.all([git([...base, "--name-status"]), git([...base, "--numstat"])]);
+  const stats = new Map();
+  for (const line of numstat.stdout.split("\n").filter(Boolean)) {
+    const [a, d, ...path] = line.split("\t");
+    stats.set(path.join("\t"), { add: Number(a) || 0, del: Number(d) || 0, binary: a === "-" });
+  }
+  const files = status.stdout.split("\n").filter(Boolean).map((line) => {
+    const [s, ...path] = line.split("\t"), p = path.join("\t");
+    return { path: p, status: s[0], ...(stats.get(p) ?? { add: 0, del: 0 }) };
+  });
+  return { author, email, committer, committed: Number(committed), message: (message ?? "").trim(), files: files.slice(0, 500), more: Math.max(0, files.length - 500) };
+}
+
+/** One file of a commit against its first parent. */
+export async function commitDiff(root, on, commit, path) {
+  const opts = ["--no-color", "--no-ext-diff", "--no-textconv"];
+  const args = !commit.parents.length
+    ? ["show", ...opts, "--format=", commit.hash, "--", path]
+    : ["diff", ...opts, commit.parents[0], commit.hash, "--", path];
+  const r = await exec("git", [...READ, ...args], { cwd: root, on });
+  if (r.code !== 0) throw new Error(r.stderr);
+  const all = r.stdout.replace(/\n$/, "").split("\n"), first = all.findIndex((l) => l.startsWith("@@"));
+  return { lines: first < 0 ? ["Binary file changed, or no text changes"] : all.slice(first, first + MAX_ROWS) };
+}
+
+/** A diff's rows as both views (unified and side by side) and the widths they need. */
+export function shapeDiff(lines) {
+  const rows = diffRows(lines), pairs = sideBySide(rows);
+  const widest = Math.max(0, ...pairs.flatMap((row) => row.kind === "pair"
+    ? [row.left, row.right].filter(Boolean).map((line) => displayColumns(line.text))
+    : [displayColumns(row.text)]));
+  const longest = Math.max(0, ...rows.map((row) => displayColumns(row.text)));
+  const gutter = Math.max(4, String(Math.max(0, ...rows.map((row) => row.number ?? 0))).length);
+  return { rows, pairs, widest, longest, gutter };
+}
+
+export { untab, MAX_ROWS, UNCOMMITTED };

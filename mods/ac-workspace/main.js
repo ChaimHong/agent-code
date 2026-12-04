@@ -1,0 +1,825 @@
+// One editor for the tab's repository, as VS Code lays one out: a bar of views (files, and one
+// source control that holds the commit box, the changed files and the history) beside one
+// editor that keeps every file and every diff it was given, each in its own tab. The history
+// is the vendored git-graph column in graph/, whose pressed commit spreads its files out under it.
+import { View, div, svg } from "gpui-kit";
+import { v_flex, h_flex, InputState, Input, Editor, EditorState, Scrollbar, v_virtual_list } from "gpui-base";
+import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, notify, nextCommand, checking, props, setShared, openOverlay } from "herdr";
+import { location, placeKey, gitError } from "./model.js";
+import * as git from "./git.js";
+import { listFolder, joinPath, nameOf, dirOf } from "./tree.js";
+import { Graph, graphHooks, KEYS } from "./graph/graph.js";
+import GraphRole from "./graph/role.js";
+
+const ICON = (name) => `mods/ac-workspace/icons/${name}.svg`;
+// The two views ac-tabs' buttons pick. Source control carries the commit box, the changed files
+// and the history in one column (each section folds and can be dragged taller or shorter).
+const VIEWS = [
+  { id: "files", label: "Files", icon: "folder" },
+  { id: "changes", label: "Source control", icon: "commit" },
+];
+// The sidebar's width (dragged between SIDEBAR_MIN and SIDEBAR_MAX), and the hairlines between
+// the workspace's columns and sections, which can be dragged too.
+const SIDEBAR = 268, SIDEBAR_MIN = 140, SIDEBAR_MAX = 640, SPLIT = 1, DIFF_ROW = 19, TREE_ROW = 23, MAX_TEXT = 800000;
+// The share of the editor a side-by-side diff gives the old side, dragged between these bounds.
+const DIFF_DEFAULT = 0.5, DIFF_MIN = 0.18, DIFF_MAX = 0.82;
+const STORE = "ac-workspace.v1";
+
+// The Editor's languages that color something (the Files mod's set); anything else is plain.
+const LANGUAGES = {
+  js: "js", mjs: "js", cjs: "js", jsx: "js", ts: "js", mts: "js", cts: "js", tsx: "js", json: "json", jsonc: "json",
+  yaml: "yaml", yml: "yaml", toml: "yaml", rs: "rust", go: "go", py: "python", sh: "sh", bash: "bash", zsh: "bash",
+  css: "css", scss: "css", c: "c", h: "c", cpp: "cpp", cc: "cpp", hpp: "cpp", java: "java", kt: "kotlin",
+  rb: "ruby", php: "php", sql: "sql", lua: "lua", graphql: "graphql", gql: "graphql",
+  md: "markdown", markdown: "markdown", mdx: "markdown", svelte: "html", vue: "html", html: "html",
+};
+const languageOf = (path) => LANGUAGES[String(path ?? "").split(".").pop()?.toLowerCase() ?? ""] ?? null;
+const extOf = (path) => String(path ?? "").split(".").pop()?.toLowerCase() ?? "";
+const IMAGES = new Set(["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico"]);
+
+const zoomOf = () => Number(settings()?.zoom) || 1;
+
+// The tabs, kept in localStorage so a restart brings back the editor a person left: a view,
+// its tabs, and which was showing. What each tab reads (text, diff rows, the editor's state)
+// is not kept; it is read again when the tab is shown.
+//   diff:   {kind, key, path, root, on, commit, uncommitted, status, subject, short, source, file}
+//   file:   {kind, key, path, on}
+function loadTabs() {
+  try {
+    const v = JSON.parse(localStorage.getItem(STORE) ?? "{}");
+    const ratio = Number(v.diffSplit);
+    return { view: VIEWS.some((x) => x.id === v.view) ? v.view : "files", sidebar: Number(v.sidebar) || SIDEBAR,
+      split: v.split !== false, diffSplit: ratio >= DIFF_MIN && ratio <= DIFF_MAX ? ratio : DIFF_DEFAULT,
+      historyHeight: Number(v.historyHeight) > 0 ? Number(v.historyHeight) : null, folds: v.folds && typeof v.folds === "object" ? v.folds : {}, tabs: Array.isArray(v.tabs) ? v.tabs.filter((t) => t && typeof t.path === "string").map((t) => ({ ...t, state: null, text: null, saved: null, rows: null, pairs: null })) : [], active: typeof v.active === "string" ? v.active : null };
+  } catch { return { view: "files", sidebar: SIDEBAR, split: true, diffSplit: DIFF_DEFAULT, historyHeight: null, folds: {}, tabs: [], active: null }; }
+}
+
+class Workspace extends View {
+  init(_props, cx) {
+    const saved = loadTabs();
+    this.view = saved.view; this.sidebar = saved.sidebar; this.split = saved.split; this.folds = saved.folds;
+    this.diffSplit = saved.diffSplit; this.historyHeight = saved.historyHeight || null;
+    this.tabs = saved.tabs; this.active = saved.active;
+    this.handle = cx.focus_handle();
+    // The open repository's changed files, and per folder that has been listed.
+    this.folders = new Map();
+    this.expanded = new Set();
+    this.selected = null;
+    this.map = null;
+    this.busy = "";
+    this.note = null;
+    // What the tab bar's view buttons light up, and what a press there asks for (its
+    // `ac-workspace.show:<view>` command lands in nextCommand below).
+    setShared("ac-workspace.view", this.view);
+    this.commitInput = InputState.new({ placeholder: "Message (⌘Enter commits every change)" });
+    this.commitInput.on("submit", (_e, cx) => this.commit(cx));
+    this.commitInput.on("change", (_e, cx) => cx.notify());
+    // The graph column, drawn in this view's own frame: what it can't draw itself (a commit,
+    // a file's diff, "Show in Changes panel") comes here.
+    graphHooks.state = this;
+    graphHooks.onDiff = (spec) => this.openDiff(spec, cx);
+    graphHooks.showChanges = () => this.show("changes", cx);
+    this.graph = new Graph();
+    this.graph.init(cx);
+    cx.timer.every(800, (cx) => this.poll(cx));
+    // `ac-workspace.show:<files|changes|editor>` (the tab bar's view buttons),
+    // `ac-workspace.save` and `ac-workspace.close-tab` (keys.json), `ac-workspace.commit`.
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const command = await nextCommand(), at = command.indexOf(":"), what = at < 0 ? command : command.slice(0, at), arg = command.slice(at + 1);
+        if (what === "show") this.show(arg, cx);
+        else if (what === "refresh") { this.refresh(cx, true); }
+        else if (what === "save") this.saveActive(cx);
+        else if (what === "close-tab") { if (this.active) this.maybeClose(this.active, cx); }
+        else if (what === "close-unconfirmed") this.closeTab(arg, cx);
+        else if (what === "commit") this.commit(cx);
+        else if (what === "open") { if (arg) this.openFile(arg, cx); }
+        // A file under a commit in the history, opened as a diff tab in the editor.
+        else if (what === "diff") { try { this.openDiff(JSON.parse(arg), cx); } catch { /* a malformed press */ } }
+        else continue;
+        cx.notify();
+      }
+    });
+    if (!checking()) cx.spawn(async (cx) => this.openActive(cx));
+  }
+
+  // The wrapper's close (it is the exported view): drop the graph's hooks, then let go of
+  // every editor this copy kept.
+
+  // ---- persistence
+
+  keep() {
+    const tabs = this.tabs.map(({ state, text, saved, rows, pairs, ...rest }) => rest);
+    try { localStorage.setItem(STORE, JSON.stringify({ view: this.view, sidebar: this.sidebar, split: this.split, diffSplit: this.diffSplit, folds: this.folds, historyHeight: this.historyHeight, tabs, active: this.active })); } catch {}
+  }
+
+  // A view picked from the tab bar's buttons (ac-tabs): the panel has no activity bar.
+  show(view, cx) {
+    if (view === "editor") { this.handle.focus(); const tab = this.tab(); if (tab?.state) tab.state.focus(); cx.notify(); return; }
+    if (!VIEWS.some((v) => v.id === view)) return;
+    this.view = view;
+    this.handle.focus();
+    setShared("ac-workspace.view", view);
+    this.keep();
+    // Read now rather than at the next 800 ms tick: switching to Source control should answer.
+    this.nextAt = 0;
+    this.poll(cx);
+    cx.notify();
+  }
+
+  // ---- where the tab works
+
+  place() { return location(); }
+  // Its folder moved: everything read for the old one goes at once, and the new one is read
+  // from the timer, so render() starts no work of its own.
+  placeState(cx) {
+    const p = this.place(), key = placeKey(p);
+    if (this.map !== key) {
+      this.map = key;
+      this.changes = []; this.root = null; this.hasHead = false; this.error = null; this.limited = false;
+      this.folders = new Map(); this.expanded = new Set(); this.selected = null;
+      this.ready = false; this.nextAt = 0;
+    }
+    return p;
+  }
+
+  // ---- reading
+
+  poll(cx) {
+    const p = this.place();
+    if (placeKey(p) !== this.map) return this.refresh(cx, true);
+    if (this.view !== "files" && this.view !== "changes") return;
+    // Nothing is read until the workspace has something to show; after that, not while the
+    // window is in the background.
+    if (this.ready && window()?.active === false) return;
+    if (Date.now() < (this.nextAt ?? 0)) return;
+    this.refresh(cx);
+  }
+
+  refresh(cx, force = false) {
+    const p = this.place(), key = placeKey(p);
+    // Nothing to read without a folder: said once, and no Git call is made for it.
+    if (!p.cwd) { this.error = "No folder: focus a terminal in a repository."; this.ready = true; this.reading = false; return; }
+    if (key !== this.map || !this.map) {
+      this.map = key; this.root = null; this.changes = []; this.hasHead = false; this.error = null; this.limited = false;
+      this.folders = new Map(); this.expanded = new Set(); this.selected = null;
+      this.ready = false;
+      this.watch(p, key, cx);
+    }
+    if (this.reading) return;
+    this.reading = true;
+    this.nextAt = Date.now() + 10000;
+    const on = p.on;
+    cx.spawn(async (cx) => {
+      try {
+        const root = await git.repository(p.cwd, on);
+        if (this.map !== key) return;
+        this.root = root;
+        if (!root) { this.error = "Not a Git repository."; this.changes = []; this.ready = true; return; }
+        this.error = null;
+        const read = await git.readChanges(root, on);
+        if (this.map !== key) return;
+        this.changes = read.files; this.hasHead = read.hasHead; this.limited = read.limited;
+        this.ready = true;
+        if (this.view === "files") this.loadFolder(root, key, cx);
+      } catch (e) {
+        if (this.map === key) { this.error = String(e?.message ?? e); this.ready = true; }
+      } finally {
+        // Always: a read that landed after the folder moved must not keep the next one waiting.
+        this.reading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  // One folder listed; another machine's is read there.
+  loadFolder(path, key, cx) {
+    const known = this.folders.get(path);
+    if (known?.loading || known?.entries) return;
+    this.folders.set(path, { loading: true });
+    const on = this.place().on;
+    cx.spawn(async (cx) => {
+      try {
+        const entries = await listFolder(path, on);
+        if (this.map !== key) return;
+        this.folders.set(path, { entries });
+      } catch (e) {
+        if (this.map === key) this.folders.set(path, { error: String(e?.message ?? e) });
+      }
+      cx.notify();
+    });
+  }
+
+  // A change under the root, or in the open repository's .git, reads the status again soon.
+  watch(p, key, cx) {
+    if (p.on || this.watching === key) return;
+    this.watching = key;
+    const folder = p.cwd;
+    cx.spawn(async (cx) => {
+      try {
+        while (this.map === key && this.watching === key) {
+          const paths = await watchFolder(folder);
+          if (this.map !== key) return;
+          if (paths.length) {
+            this.nextAt = 0;
+            const dirs = new Set(paths.map((f) => dirOf(f)));
+            for (const dir of dirs) if (this.folders.get(dir)?.entries) this.folders.delete(dir);
+            this.refresh(cx, true);
+          }
+        }
+      } catch { if (this.watching === key) this.watching = null; }
+    });
+  }
+
+  // ---- tabs
+
+  tab() { return this.tabs.find((t) => t.key === this.active) ?? null; }
+  tabIndex() { return this.tabs.findIndex((t) => t.key === this.active); }
+
+  pickTab(key, cx) {
+    if (this.active === key) return;
+    this.closeState(this.tab());
+    this.active = key;
+    this.keep();
+    cx.spawn(async (cx) => this.openActive(cx));
+    cx.notify();
+  }
+
+  // A tab's editor, released when another takes the keyboard.
+  closeState(tab) { if (tab?.state) { tab.state.release(); tab.state = null; } }
+
+  // A tab with unsaved text asks first (the shipped confirm dialog); the rest go at once.
+  maybeClose(key, cx) {
+    const tab = this.tabs.find((t) => t.key === key);
+    if (!tab) return;
+    if (tab.kind === "file" && tab.state && !tab.readonly && tab.state.value() !== tab.saved) {
+      openOverlay({ mod: "confirm", kind: "dialog", width: 420, height: 200, props: {
+        title: `${nameOf(tab.path)} has unsaved changes`,
+        detail: "Closing it throws them away. Save first with the Save button (or Cmd+S), or confirm to close without saving.",
+        command: { name: `ac-workspace.close-unconfirmed:${key}` } } });
+      return;
+    }
+    this.closeTab(key, cx);
+  }
+
+  closeTab(key, cx) {
+    const at = this.tabs.findIndex((t) => t.key === key);
+    if (at < 0) return;
+    const gone = this.tabs[at];
+    if (gone.key === this.active) this.closeState(gone);
+    this.tabs = this.tabs.filter((t) => t.key !== key);
+    if (gone.key === this.active) {
+      const next = this.tabs[at] ?? this.tabs[at - 1] ?? null;
+      this.active = next?.key ?? null;
+      if (next) cx.spawn(async (cx) => this.openActive(cx));
+    }
+    this.keep();
+    cx.notify();
+  }
+
+  closeOthers(keep) {
+    for (const t of this.tabs) if (t.key !== keep) this.closeState(t);
+    this.tabs = this.tabs.filter((t) => t.key === keep);
+    this.active = keep;
+    this.keep();
+  }
+
+  // Opening it reads what the tab needs: a file's text, or a diff's lines.
+  openActive(cx) {
+    const tab = this.tab();
+    if (!tab) return;
+    if (tab.kind === "file" && tab.text === null && !tab.error) this.loadFile(tab, cx);
+    if (tab.kind === "diff" && tab.rows === null && !tab.error) this.loadDiff(tab, cx);
+    if (tab.kind === "file" && tab.state) tab.state.focus();
+  }
+
+  loadFile(tab, cx) {
+    const key = tab.key;
+    cx.spawn(async (cx) => {
+      try {
+        const text = await readTextFile(tab.path, { on: tab.on ?? null });
+        if (text === null) throw new Error("This file is gone.");
+        if (text.includes("\0")) { tab.preview = "binary"; tab.text = ""; tab.saved = ""; return cx.notify(); }
+        if (IMAGES.has(extOf(tab.path))) { tab.preview = "image"; tab.text = ""; tab.saved = ""; return cx.notify(); }
+        tab.text = text.length > MAX_TEXT ? text.slice(0, MAX_TEXT) : text;
+        tab.saved = tab.text;
+        tab.truncated = text.length > MAX_TEXT;
+        tab.preview = null;
+        if (this.active === key) this.makeEditor(tab);
+      } catch (e) {
+        if (this.tabs.includes(tab)) tab.error = String(e?.message ?? e);
+      }
+      cx.notify();
+    });
+  }
+
+  // The one retained state per open file tab: a real editor when it can be written, a
+  // read-only one for another machine's file.
+  makeEditor(tab) {
+    if (tab.state || tab.text === null) return;
+    const t = theme();
+    tab.readonly = Boolean(tab.on);
+    tab.state = EditorState.new({
+      language: languageOf(tab.path) ?? "txt",
+      value: tab.text,
+      readonly: tab.readonly,
+      soft_wrap: false,
+      syntax: {
+        keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1,
+        constant: t.ansi6, heading: t.ansi5, strong: t.ansi4, emphasis: t.ansi3, code: t.ansi2, quote: t.dim,
+        list: t.ansi6, link: t.ansi4,
+      },
+    });
+    tab.state.on("change", (_e, cx) => { tab.dirty = tab.state.value() !== tab.saved; cx.notify(); });
+  }
+
+  loadDiff(tab, cx) {
+    const key = tab.key;
+    cx.spawn(async (cx) => {
+      try {
+        let read;
+        if (tab.kind !== "diff") return;
+        if (tab.commit) read = await git.commitDiff(tab.root, tab.on, tab.commit, tab.path);
+        else read = await git.worktreeDiff(tab.root, tab.on, tab.file, tab.hasHead);
+        if (!this.tabs.includes(tab)) return;
+        const shape = git.shapeDiff(read.lines);
+        tab.rows = shape.rows; tab.pairs = shape.pairs; tab.width = shape.widest; tab.longest = shape.longest; tab.gutter = Math.max(4, shape.gutter);
+        if (!tab.rows.length) { tab.rows = [{ kind: "", text: "No text changes in this file." }]; tab.pairs = tab.rows.map((r) => ({ kind: "pair", left: r, right: r })); }
+        if (this.error) this.error = null;
+      } catch (e) {
+        if (this.tabs.includes(tab)) {
+          tab.rows = [{ kind: "", text: `Can't show this diff: ${e?.message ?? e}` }];
+          tab.pairs = tab.rows.map((r) => ({ kind: "pair", left: r, right: r }));
+        }
+      }
+      cx.notify();
+    });
+  }
+
+  openDiff(spec, cx) {
+    if (!spec.root) { this.note = "Not a Git repository yet: no diff to show."; return; }
+    const key = `diff:${spec.on ?? ""}:${spec.path}:${spec.commit?.hash ?? "work"}`;
+    const had = this.tabs.find((t) => t.key === key);
+    if (had) { this.pickTab(key, cx); return; }
+    const tab = { kind: "diff", key, path: spec.path, root: spec.root, on: spec.on, commit: spec.commit,
+      uncommitted: spec.uncommitted, hasHead: this.hasHead, status: spec.status, subject: spec.subject, short: spec.short,
+      source: spec.commit ? `commit ${spec.short}` : "uncommitted", file: spec.file ?? { path: spec.path, status: spec.status, untracked: spec.untracked, binary: spec.binary },
+      rows: null, pairs: null };
+    this.tabs = [...this.tabs, tab];
+    this.active = key;
+    this.keep();
+    cx.spawn(async (cx) => this.openActive(cx));
+    cx.notify();
+  }
+
+  openFile(path, cx) {
+    const p = this.place(), key = `file:${p.on ?? ""}:${path}`;
+    const had = this.tabs.find((t) => t.key === key);
+    if (had) { this.pickTab(key, cx); return; }
+    const tab = { kind: "file", key, path, on: p.on, text: null, saved: null, state: null, error: null, preview: null };
+    this.tabs = [...this.tabs, tab];
+    this.active = key;
+    this.keep();
+    cx.spawn(async (cx) => this.openActive(cx));
+    cx.notify();
+  }
+
+  // Everything saved: each changed file tab, or nothing.
+  saveActive(cx) {
+    const tab = this.tab();
+    if (!tab || tab.kind !== "file" || !tab.state || tab.readonly) return;
+    this.write(tab, cx);
+  }
+
+  write(tab, cx) {
+    if (!tab.state || tab.readonly) return;
+    const text = tab.state.value();
+    if (text === tab.saved) return;
+    this.busy = `Saving ${nameOf(tab.path)}…`;
+    cx.spawn(async (cx) => {
+      try {
+        await writeTextFile(tab.path, text, tab.saved);
+        tab.saved = text; tab.dirty = false;
+        // The next save asks for this text: another writer's change is caught, not overwritten.
+        this.note = null;
+      } catch (e) {
+        tab.error = `Not saved: ${String(e?.message ?? e)}`;
+        this.note = `${nameOf(tab.path)} changed on disk since it was opened. Reopen it to take the disk's text.`;
+      } finally {
+        this.busy = "";
+        cx.notify();
+      }
+    });
+    cx.notify();
+  }
+
+  async commit(cx) {
+    const message = this.commitInput.value().trim(), root = this.root, on = this.place().on;
+    if (!message || !root || this.busy) return;
+    this.busy = "Committing…";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        for (const args of [["add", "-A"], ["commit", "-m", message]]) {
+          const r = await exec("git", args, { cwd: root, on });
+          if (r.code !== 0) throw new Error(gitError(r));
+        }
+        this.commitInput.set_value("");
+        notify({ title: "Committed", body: message, level: "success", timeout: 2500 });
+        // The history column reads again (its change stamp), and this view's own files after it.
+        setShared(KEYS.changed, Date.now());
+        this.nextAt = 0;
+        this.refresh(cx, true);
+      } catch (e) {
+        this.note = `Commit failed: ${String(e?.message ?? e)}`;
+      } finally {
+        this.busy = "";
+        cx.notify();
+      }
+    });
+  }
+
+  // ---- the tree
+
+  toggleFolder(path, key, cx) {
+    if (this.expanded.has(path)) {
+      for (const f of [...this.expanded]) if (f === path || f.startsWith(path + "/")) this.expanded.delete(f);
+    } else {
+      this.expanded.add(path);
+      this.loadFolder(path, key, cx);
+    }
+    cx.notify();
+  }
+
+  // Clicking a file in Source control or History reveals it in the tree.
+  reveal(path, cx) {
+    const root = this.root;
+    if (root) {
+      for (const dir of ancestorsOf(root, path)) { this.expanded.add(dir); this.loadFolder(dir, this.map, cx); }
+    }
+    this.selected = path;
+    this.view = "files";
+    this.keep();
+    cx.notify();
+  }
+
+  // ---- drawing
+
+  sidebarHead(t, title, trail) {
+    return h_flex().h(34).flex_none().px(12).gap(6).items_center().border_b(1).border_color(t.border)
+      .child(div().flex_1().min_w(0).truncate().text_size(11).font_semibold().text_color(t.muted).child(title.toUpperCase()))
+      .when(Boolean(trail), (e) => e.child(trail));
+  }
+
+  iconButton(id, icon, label, action) {
+    return div().id(id).size(22).flex_none().flex().items_center().justify_center().rounded(5).cursor_pointer()
+      .text_color(theme().muted).hover((s) => s.bg(theme().hover).text_color(theme().foreground))
+      .tooltip(label).accessibility_label(label).on_click(action).child(svg(ICON(icon)).size(13));
+  }
+
+  fileTree(t, cx) {
+    const root = this.root, key = this.map;
+    const head = this.sidebarHead(t, root ? nameOf(root) : "No folder",
+      this.iconButton("ws-tree-refresh", "refresh", "Refresh", (_e, cx) => { this.folders = new Map(); this.expanded = new Set(); this.nextAt = 0; this.refresh(cx, true); cx.notify(); }));
+    if (!root) {
+      return v_flex().flex_1().min_h(0).child(head)
+        .child(v_flex().flex_1().min_h(0).items_center().justify_center().p(16).gap(6)
+          .child(div().text_size(12).text_color(t.muted).child(this.error ?? "Loading…")));
+    }
+    // The changed files, so a modified one reads as changed in the tree too.
+    const changed = new Map(this.changes.map((f) => [f.path, f]));
+    const rows = [];
+    const walk = (dir, depth) => {
+      for (const entry of this.folders.get(dir)?.entries ?? []) {
+        const path = joinPath(dir, entry.name), open = entry.dir && this.expanded.has(path);
+        const rel = path.startsWith(root) ? path.slice(root.length + 1) : path;
+        const change = changed.get(rel);
+        rows.push({ path, rel, name: entry.name, dir: entry.dir, depth, open, change });
+        if (open) walk(path, depth + 1);
+        if (rows.length > 4000) return;
+      }
+    };
+    walk(root, 0);
+    const row = (r) => {
+      const color = r.change ? (r.change.status === "D" ? t.ansi1 : r.change.status === "A" ? t.ansi2 : t.blocked) : null;
+      return h_flex().id(`ws-f-${r.rel}`).h(TREE_ROW).flex_none().pl(6 + r.depth * 12).pr(8).gap(4).items_center().cursor_pointer()
+        .when(this.selected === r.rel, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => {
+          if (r.dir) this.toggleFolder(r.path, key, cx);
+          else { this.selected = r.rel; this.openFile(r.path, cx); }
+        })
+        .child(r.dir ? svg(ICON(`chevron-${r.open ? "down" : "right"}`)).size(10).flex_none().text_color(t.dim) : div().w(10).flex_none())
+        .child(svg(ICON(r.dir ? "folder" : "file")).size(12).flex_none().text_color(r.dir ? t.muted : color ?? t.dim))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(r.dir ? t.foreground : color ?? t.muted).child(r.name))
+        .when(Boolean(r.change), (e) => e.child(div().text_size(10).text_color(color).child(r.change.status)));
+    };
+    const empty = !rows.length;
+    return v_flex().flex_1().min_h(0).child(head)
+      .child(div().flex_1().min_h(0).relative()
+        .child(v_flex().id("ws-tree").absolute().inset_0().overflow_y_scroll().py(4).p(4).children(rows.map(row))
+          .when(empty, (e) => e.child(div().p(8).text_size(11).text_color(t.dim)
+            .child(this.folders.get(root)?.loading ? "Loading…" : this.folders.get(root)?.error ?? "This folder is empty."))))
+        .child(Scrollbar.vertical("ws-tree").absolute().inset_0()));
+  }
+
+  // Source control, as VS Code's: the commit box, the changed files, and below them the history
+  // in the same column. Changes and history each fold; the graph scrolls inside the room it has.
+  // Source control, as VS Code's: the commit box, the changed files, and below them the history
+  // in the same column. Changes and History each fold, and the line between them is dragged to
+  // give one more room than the other; both scroll when their contents don't fit.
+  changesView(t, cx) {
+    const files = this.changes ?? [], add = files.reduce((n, f) => n + f.add, 0), del = files.reduce((n, f) => n + f.del, 0);
+    const head = this.sidebarHead(t, "Source control",
+      this.iconButton("ws-changes-refresh", "refresh", "Refresh", (_e, cx) => { this.nextAt = 0; this.refresh(cx, true); }));
+    const fold = (id) => this.folds?.[id] !== false;
+    const bar = (id, title, extra) => {
+      const open = fold(id);
+      return h_flex().id(`ws-sec-${id}`).h(24).flex_none().px(10).gap(5).items_center().cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => { this.folds = { ...(this.folds ?? {}), [id]: !open }; this.keep(); cx.notify(); })
+        .child(svg(ICON(`chevron-${open ? "down" : "right"}`)).size(10).flex_none().text_color(t.dim))
+        .child(div().text_size(11).font_semibold().text_color(t.muted).child(title))
+        .child(div().flex_1())
+        .when(Boolean(extra), (e) => e.child(extra));
+    };
+    const row = (f) => {
+      const parts = f.path.split("/"), name = parts.pop();
+      const color = f.status === "A" ? t.ansi2 : f.status === "D" || f.status === "U" ? t.ansi1 : t.blocked;
+      return h_flex().id(`ws-c-${f.path}`).h(23).flex_none().px(10).gap(6).items_center().cursor_pointer()
+        .when(this.selected === f.path, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => this.openWorktreeDiff(f, cx))
+        .child(div().w(11).flex_none().text_size(10.5).text_color(color).child(f.status))
+        .child(h_flex().flex_1().min_w(0).child(div().text_color(t.dim).truncate().text_size(11.5).child(parts.length ? parts.join("/") + "/" : ""))
+          .child(div().min_w(0).truncate().text_size(11.5).text_color(t.foreground).child(name)))
+        .when(f.add > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi2).child(`+${f.add}`)))
+        .when(f.del > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi1).child(`-${f.del}`)));
+    };
+    const counts = h_flex().flex_none().gap(6).items_center()
+      .when(add + del > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi2).child(`+${add}`))
+        .child(div().text_size(10.5).text_color(t.ansi1).child(`-${del}`)));
+    const changesOpen = fold("changes"), historyOpen = fold("history");
+    const commitBox = h_flex().flex_none().p(8).gap(6).border_b(1).border_color(t.border)
+      .child(div().id("ws-commit").flex_1().min_w(0).h(30).px(8).flex().items_center().rounded(6).border_1().border_color(t.input)
+        .child(Input.new(this.commitInput).h_full().text_size(11.5).text_color(t.foreground)))
+      .child(div().id("ws-commit-go").h(30).px(10).flex().items_center().rounded(6)
+        .bg(this.commitInput.value().trim() && !this.busy ? t.solid : t.raised)
+        .text_color(this.commitInput.value().trim() && !this.busy ? t.solid_foreground : t.dim)
+        .text_size(11.5).cursor_pointer().on_click((_e, cx) => this.commit(cx))
+        .child(this.busy === "Committing…" ? "…" : "Commit"));
+    const changesBody = v_flex().flex_1().min_h(0).relative()
+      .child(v_flex().id("ws-changes").absolute().inset_0().overflow_y_scroll().py(2).children(files.map(row))
+        .when(!files.length, (e) => e.child(div().p(10).text_size(11).text_color(t.dim)
+          .child(this.error ?? (this.ready ? "No changes. Everything is committed." : "Reading…"))))
+        .when(this.limited, (e) => e.child(div().px(8).py(3).text_size(10.5).text_color(t.dim).child("Showing the first 1,000 changed files")))
+        .when(Boolean(this.note), (e) => e.child(div().px(8).py(3).text_size(10.5).text_color(t.ansi1).child(this.note))))
+      .child(Scrollbar.vertical("ws-changes").absolute().inset_0());
+    // The two sections share the sidebar's height: each list gets the room the drag leaves it
+    // and scrolls when its rows don't fit. History keeps a small floor (toolbar and a few rows);
+    // Changes can fold down to its heading. When either is folded, the other takes all the room.
+    const room = Math.max(90, (this.columnHeight ?? 600) - 34 - 46 - 24 - 24 - (SPLIT + 1));
+    const clampHistory = (h) => Math.round(Math.max(120, Math.min(Math.max(120, room - 24), h)));
+    const historyH = clampHistory(this.historyHeight || room * 0.45);
+    return v_flex().flex_1().min_h(0).child(head)
+      .when(changesOpen, (e) => e
+        .child(commitBox)
+        .child(bar("changes", `Changes${files.length ? `  ${files.length}` : ""}`, counts))
+        .child(changesBody))
+      .when(!changesOpen, (e) => e.child(commitBox).child(bar("changes", `Changes${files.length ? `  ${files.length}` : ""}`, counts)))
+      // Horizontal hairline: dragged down to give Changes more room, up for History.
+      .when(changesOpen && historyOpen, (e) => e.child(this.divider("ws-split-sections", "y", (dy, cx) => {
+        const h = clampHistory((this.drag?.base ?? historyH) - dy / zoomOf());
+        if (h !== this.historyHeight) { this.historyHeight = h; cx.notify(); }
+      }, t, { base: historyH })))
+      .child(bar("history", "History", null))
+      // The graph draws its own heading rows and a scrolling list; the box fixes the height the
+      // drag chose (or takes all that is left when Changes is folded).
+      .when(historyOpen, (e) => e.child(changesOpen
+        ? v_flex().flex_none().h(historyH).min_h(0).overflow_hidden().child(this.graph.pane(t, settings().font_family ?? "JetBrains Mono", cx))
+        : v_flex().flex_1().min_h(0).overflow_hidden().child(this.graph.pane(t, settings().font_family ?? "JetBrains Mono", cx))));
+  }
+
+  openWorktreeDiff(f, cx) {
+    if (!this.root) return;
+    this.selected = f.path;
+    this.openDiff({ root: this.root, on: this.place().on, path: f.path, file: f, status: f.status,
+      subject: "Uncommitted changes", short: "work" }, cx);
+  }
+
+  // ---- the editor
+
+  diffRow({ kind, number, text }, t, size, gutter) {
+    if (kind === "@") return div().w_full().px(10).h(DIFF_ROW).flex_none().truncate().bg(t.raised).text_color(t.dim).child(text);
+    return h_flex().w_full().h(DIFF_ROW).flex_none().gap(8).when(kind === "+", (e) => e.bg(t.ansi2 + "18")).when(kind === "-", (e) => e.bg(t.ansi1 + "18"))
+      .child(div().w(this.gutterWidth(gutter, size)).flex_none().text_right().text_color(t.dim).child(number === undefined ? "" : String(number)))
+      .child(div().flex_1().min_w(0).truncate().child(text));
+  }
+
+  // How wide a line-number column is, in pixels: digits of this font size, and the gap after
+  // them. The count is characters, so it is multiplied here rather than handed to w().
+  gutterWidth(gutter, size) { return Math.ceil(gutter * size * 0.62) + 3; }
+
+  // One side of a pair: its line number, or blank where that side has no line. `w` is in the
+  // parent's measure (flex_1 here), so the number never takes the text's room.
+  sideCell(line, t, width) {
+    return h_flex().w_full().h(DIFF_ROW).gap(8)
+      .child(div().w(width).flex_none().text_right().text_color(t.dim).child(line ? String(line.number) : ""))
+      .child(div().flex_1().min_w(0).truncate().child(line ? line.text : ""));
+  }
+
+  // A row of the aligned view: the old side and the new one, each half the editor and
+  // truncating its text, so a line's end is never pushed out of the column.
+  pairRow(row, t, size, gutter) {
+    if (row.kind === "@") return div().w_full().px(10).h(DIFF_ROW).flex_none().truncate().bg(t.raised).text_color(t.dim).child(row.text);
+    const removed = row.left?.kind === "-", added = row.right?.kind === "+", width = this.gutterWidth(gutter, size);
+    // The old side keeps the share the divider was dragged to; the new side takes the rest. The
+    // hairline between them is drawn once over the whole list (see diffBody), not once per row.
+    const leftW = Math.round((this.editorWidth ?? 600) * this.diffSplit);
+    return h_flex().w_full().h(DIFF_ROW).flex_none()
+      .child(div().w(leftW).flex_none().h_full().px(4).when(removed, (e) => e.bg(t.ansi1 + "20")).child(this.sideCell(row.left, t, width)))
+      .child(div().flex_1().min_w(0).h_full().px(4)
+        .when(added, (e) => e.bg(t.ansi2 + "20")).child(this.sideCell(row.right, t, width)));
+  }
+
+  diffBody(tab, t, size, mono, cx) {
+    if (tab.error) return div().p(14).text_size(12).text_color(t.ansi1).child(tab.error);
+    if (tab.rows === null) return div().p(14).text_size(12).text_color(t.dim).child("Reading the diff…");
+    const rows = tab.rows, gutter = tab.gutter ?? 4;
+    // No minimum wider than the column: a long line is truncated in its cell, and the two
+    // sides always share the width the workspace has.
+    const minWidth = 240, splitX = Math.round((this.editorWidth ?? 600) * this.diffSplit);
+    return div().flex_1().min_h(0).relative().font_family(mono).text_size(size)
+      .child(div().id(`ws-diff-x-${tab.key}`).size_full().overflow_x_scrollbar()
+        .child(div().w_full().min_w(minWidth).h_full()
+          .child(v_virtual_list(`ws-diff-${tab.key}`, this.split ? tab.pairs.length : rows.length, DIFF_ROW, (i) => String(i),
+            (range) => (this.split ? tab.pairs : rows).slice(range.start, range.end)
+              .map((r) => this.split ? this.pairRow(r, t, size, gutter) : this.diffRow(r, t, size, gutter))).size_full())))
+      .child(Scrollbar.vertical(`ws-diff-${tab.key}`).viewport_from_layout().absolute().inset_0())
+      // One line over all the rows: dragged sideways, it trades width between old and new.
+      // Double-click resets it to half; the ratio is kept with the other layout choices.
+      .when(this.split, (e) => e.child(this.divider("ws-split-diff", "x", (dx, cx) => {
+        const w = this.editorWidth ?? 600;
+        const ratio = Math.round(Math.max(w * DIFF_MIN, Math.min(w * DIFF_MAX, (this.drag?.base ?? splitX) + dx)) / w * 1000) / 1000;
+        if (ratio !== this.diffSplit) { this.diffSplit = ratio; cx.notify(); }
+      }, t, { at: splitX, base: splitX, reset: (cx) => { this.diffSplit = DIFF_DEFAULT; cx.notify(); } })));
+  }
+
+  diffHeader(tab, t, cx) {
+    const parts = tab.path.split("/"), name = parts.pop(), dir = parts.join("/");
+    const color = tab.kind === "file" ? t.foreground : tab.status === "A" ? t.ansi2 : tab.status === "D" || tab.status === "U" ? t.ansi1 : t.blocked;
+    return h_flex().h(30).flex_none().px(10).gap(6).items_center().border_b(1).border_color(t.border).bg(t.background)
+      .when(tab.kind === "diff", (e) => e
+        .child(div().text_size(10.5).px(5).py(1).rounded(4).bg(t.raised).text_color(color).child(tab.status ?? "M"))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5)
+          .child(div().text_color(t.dim).child(dir ? dir + "/" : "")).child(div().text_color(t.foreground).child(name)))
+        .child(div().text_size(10.5).text_color(t.dim).child(tab.source ?? ""))
+        .child(div().id("ws-split").px(6).py(1).rounded(4).border_1().border_color(this.split ? t.accent : t.border).cursor_pointer()
+          .text_size(10).text_color(this.split ? t.accent : t.muted)
+          .tooltip(this.split ? "Showing both sides · click for one" : "Showing one side · click for both")
+          .on_click((_e, cx) => { this.split = !this.split; this.keep(); cx.notify(); })
+          .child(this.split ? "◫ Split" : "▤ Unified")))
+      .when(tab.kind === "file", (e) => e
+        .child(svg(ICON("file")).size(12).flex_none().text_color(t.dim))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).child(div().text_color(t.dim).child(dir ? dir + "/" : "")).child(div().text_color(t.foreground).child(name)))
+        .when(Boolean(tab.dirty), (e) => e.child(div().size(6).rounded(3).bg(t.accent)))
+        .child(div().id("ws-save").px(7).py(1).rounded(4).border_1().border_color(tab.dirty ? t.accent : t.border).text_size(10)
+          .text_color(tab.dirty ? t.accent : t.dim).cursor_pointer().tooltip("Save (⌘S)")
+          .on_click((_e, cx) => this.write(tab, cx)).child(tab.readonly ? "Read-only" : tab.dirty ? "Save" : "Saved")));
+  }
+
+  fileBody(tab, t, size, mono) {
+    if (tab.error) return div().p(14).text_size(12).text_color(t.ansi1).child(tab.error);
+    if (tab.preview === "image") return v_flex().flex_1().min_h(0).items_center().justify_center().gap(8)
+      .child(div().text_size(11.5).text_color(t.dim).child("Images open in the terminal; this is the path:"))
+      .child(div().font_family(mono).text_size(11.5).text_color(t.muted).child(tab.path));
+    if (tab.preview === "binary") return div().p(14).text_size(12).text_color(t.dim).child("This is a binary file, so there's no text to show.");
+    if (!tab.state) return div().p(14).text_size(12).text_color(t.dim).child("Reading the file…");
+    return div().flex_1().min_h(0).overflow_hidden().p(4).child(Editor.new(tab.state).font_family(mono).text_size(size).size_full());
+  }
+
+  // The editor's own width in layout units, for a side-by-side diff to halve.
+  measureEditor(box, cx) {
+    const width = box.width / zoomOf();
+    if (Math.abs((this.editorWidth ?? 0) - width) > 1) { this.editorWidth = width; cx.notify(); }
+  }
+
+  editorPane(t, size, mono, cx) {
+    const tab = this.tab(), shown = this.tabs;
+    if (!shown.length) {
+      return v_flex().flex_1().h_full().min_w(0).min_h(0).items_center().justify_center().gap(8).px(24)
+        .child(svg(ICON("file")).size(26).text_color(t.dim))
+        .child(div().text_size(12).text_color(t.muted).child("Open a file from Files, or a diff from Source control."));
+    }
+    // min_w(0): without it a strip of tabs holds the whole page as wide as its content, and a
+    // scrolling child may never be narrower than that.
+    const tabBar = h_flex().id("ws-tabs").h(33).flex_none().min_w(0).items_stretch().bg(t.chrome).border_b(1).border_color(t.border).overflow_x_scrollbar()
+      .children(shown.map((x) => {
+        const on = x.key === this.active, parts = x.path.split("/"), name = parts.pop();
+        return h_flex().id(`ws-tab-${x.key}`).flex_none().max_w(200).h_full().px(9).gap(6).items_center().cursor_pointer()
+          .bg(on ? t.background : t.chrome).when(on, (e) => e.border_t(1).border_color(t.accent))
+          .border_r(1).border_color(t.border).text_size(11.5).text_color(on ? t.foreground : t.muted)
+          .hover((s) => s.bg(on ? t.background : t.hover))
+          .on_click((_e, cx) => this.pickTab(x.key, cx))
+          .child(svg(ICON(x.kind === "diff" ? "branch" : "file")).size(11).flex_none().text_color(x.kind === "diff" ? t.ansi2 : t.dim))
+          .child(div().flex_1().min_w(0).truncate().tooltip(x.path).child(name))
+          .when(Boolean(x.dirty), (e) => e.child(div().size(6).rounded(3).bg(t.accent)))
+          .child(div().id(`ws-tab-close-${x.key}`).w(14).h(14).flex_none().flex().items_center().justify_center().rounded(3)
+            .text_size(11).text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .on_click((_e, cx) => { cx.stop_propagation(); this.maybeClose(x.key, cx); }).child("×"));
+      }));
+    const body = !tab ? div().flex_1().min_h(0)
+      : tab.kind === "diff" ? this.diffBody(tab, t, size, mono, cx) : this.fileBody(tab, t, size, mono);
+    return v_flex().id("ws-editor").flex_1().h_full().min_w(0).min_h(0).child(tabBar)
+      .when(Boolean(tab), (e) => e.child(this.diffHeader(tab, t, cx)))
+      .child(body);
+  }
+
+  // ---- the whole thing
+
+  // A hairline between two columns or two sections, dragged: `axis` is the way it moves (a
+  // vertical line drags sideways, a horizontal one up and down). Both are reported to the
+  // window, so a drag that leaves the line keeps following the pointer.
+  divider(id, axis, onDrag, t, opts = {}) {
+    const dragging = () => this.dragging === id;
+    const base = () => opts.base !== undefined
+      ? (typeof opts.base === "function" ? opts.base() : opts.base)
+      : (axis === "x" ? this.sidebar : (this.historyHeight ?? 0));
+    const hit = (el) => el.id(id).cursor_col_resize()
+      .when(axis === "y", (e) => e.cursor_row_resize())
+      .on_mouse_down("left", (e, cx) => {
+        cx.stop_propagation();
+        this.dragging = id;
+        // Where the line is now, so the drag measures from the press and not from each frame.
+        this.drag = { id, axis, from: axis === "x" ? e.position.x : e.position.y, base: base() };
+        if (e.click_count >= 2 && opts.reset) opts.reset(cx);
+        cx.notify();
+      })
+      .on_window_mouse_move((e, cx) => {
+        const d = this.drag;
+        if (!d || d.id !== id) return;
+        if (e.pressed_button !== "left") { this.dragging = null; this.drag = null; cx.notify(); return; }
+        onDrag(axis === "x" ? e.position.x - d.from : e.position.y - d.from, cx);
+      })
+      .on_window_mouse_up("left", (_e, cx) => { this.dragging = null; this.drag = null; this.keep(); cx.notify(); });
+    if (opts.at === undefined) {
+      return hit(div().flex_none()
+        .when(axis === "y", (e) => e.h(SPLIT + 1).w_full())
+        .when(axis === "x", (e) => e.w(SPLIT + 1).h_full())
+        .bg(dragging() ? t.accent : t.border).hover((s) => s.bg(t.accent)));
+    }
+    // A line over a diff floats above the rows: a 9px grab area, a thin hairline at its centre.
+    return hit(div().absolute().top(0).bottom(0).left(opts.at - 4).w(9).flex().justify_center())
+      .child(div().w(SPLIT).h_full().bg(dragging() ? t.accent : t.border).hover((s) => s.bg(t.accent)));
+  }
+
+  render(cx) {
+    const t = theme(), size = settings().font_size ?? 14, mono = settings().font_family ?? "JetBrains Mono";
+    this.placeState(cx);
+    const sidebarW = Math.max(SIDEBAR_MIN, Math.min(SIDEBAR_MAX, this.sidebar));
+    // The sidebar's own height, for the sections that take a share of it.
+    const body = this.view === "files" ? this.fileTree(t, cx) : this.changesView(t, cx);
+    return h_flex().id("ws").size_full().min_w(0).min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground)
+      .track_focus(this.handle)
+      // Each column says its own size: the sidebar keeps the width it was dragged to, and the
+      // editor takes what is left (min_w(0)), or a strip of tabs would hold the page wider.
+      .child(v_flex().w(sidebarW).h_full().flex_none().flex_shrink_0().min_w(sidebarW).overflow_hidden()
+        .on_size_change((box, cx) => {
+          const h = box.height / zoomOf();
+          if (Math.abs((this.columnHeight ?? 0) - h) > 1) { this.columnHeight = h; cx.notify(); }
+        }).child(body))
+      // The line between them: drag it to give the tree or the graph more room.
+      .child(this.divider("ws-split-side", "x", (dx, cx) => {
+        const width = Math.round(Math.max(SIDEBAR_MIN, Math.min(SIDEBAR_MAX, (this.drag?.base ?? sidebarW) + dx / zoomOf())));
+        if (width !== this.sidebar) { this.sidebar = width; cx.notify(); }
+      }, t))
+      .child(div().flex_1().h_full().min_w(0)
+        .on_size_change((box, cx) => this.measureEditor(box, cx))
+        .child(this.editorPane(t, size, mono, cx)));
+  }
+}
+
+// One mod, two roles: the workspace itself, and the graph's own overlays (its menus, the
+// dialogs its actions ask, its update window and settings) opened with props { role }.
+// The copy that draws the workspace keeps the graph's hooks and the commit, diff and pick
+// callbacks the vendored column reaches back through.
+export default class WorkspaceMod extends View {
+  // `_props`: the first argument shadows the `props()` import, so it is left unread.
+  init(_props, cx) {
+    const role = props()?.role;
+    // The graph's own overlays (its menus, the dialogs its actions ask, its update window and
+    // its settings).
+    if (role) { this.role = new GraphRole(); this.role.init(_props, cx); return; }
+    this.workspace = new Workspace();
+    this.workspace.init(_props, cx);
+  }
+
+  render(cx) { return this.role ? this.role.render(cx) : this.workspace.render(cx); }
+
+  async close(cx) {
+    if (this.role) return;
+    // The hooks point at this copy: drop them, then let go of every editor it kept.
+    if (graphHooks.state === this.workspace) graphHooks.state = null;
+    graphHooks.onDiff = graphHooks.showChanges = null;
+    this.workspace.graph.dismissHover();
+    for (const tab of this.workspace.tabs) this.workspace.closeState(tab);
+  }
+}

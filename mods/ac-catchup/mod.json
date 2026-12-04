@@ -1,0 +1,11 @@
+{
+  "place": "none",
+  "title": "Catchup · Agent Handoff",
+  "overlay": {
+    "kind": "popup",
+    "at": "top",
+    "offset": 40,
+    "width": 840,
+    "height": 0.82
+  }
+}

@@ -1,0 +1,118 @@
+# Agent Code
+
+An agent-first Herdr layout: Herdr's terminal workbench (spaces, agents, tabs, panes) fills the window, and a VS Code-style code editor opens as a wide panel on the right. The editor is built as one mod, `ac-workspace`, with a Files / Source control sidebar and a multi-tab editor that keeps files and side-by-side diffs.
+
+![Agent Code](preview.png)
+
+## What you see
+
+Three columns, left to right:
+
+1. **Sidebar — 268 px, draggable, min 44 / max 480.** A brand/drag bar 46 px tall (`workspace-chrome`), a column with Spaces (`spaces`, weight 1, min 90) above Agents (`ac-agents`, weight 1, min 90), and a 69 px footer (`workspace-chrome` with `footer: true`). Background `chrome`, 1 px `border` divider.
+2. **Work — flexible.** A 42 px tab bar (`ac-tabs`, also window-draggable), the active tab's terminals (`tab: active`) with always-on 30 px pane headers, 10 px pane radius, 8 px gaps, 8 px padding around the work body, background `background`; a 28 px `workspace-status` bar at the bottom.
+3. **Panel — 780 px, min 520, hidden by default.** One block: `ac-workspace`, background `chrome`. The tab bar's two right-hand buttons toggle Files / Source control and show/hide this panel; Herdr remembers its open state per space.
+
+The root uses `canvas` background, `terminal_padding: [14, 12]`, `titlebar: none` with traffic lights at `[12, 16]`, and theme colors throughout (`chrome`, `border`, `background`, `accent`, `foreground`, `muted`, `dim`, `hover`, `raised`, `working`) so it follows light and dark themes. Terminal panes use `pane/close.svg` and `workspace-chrome`'s glyphs; the window buttons come from `ac-tabs`' own SVGs on Windows.
+
+The editor panel itself:
+
+```
+┌──────────────────────┬─┬────────────────────────────────────────┐
+│ Sidebar 140–640 px   │ │ Tab bar 33 px                          │
+│ (Files or Source     │ ├────────────────────────────────────────┤
+│  control)            │ │ 30 px info bar (path / diff status)    │
+│                      │ ├────────────────────────────────────────┤
+│                      │ │ Editor: editable text or side-by-side  │
+│                      │ │ diff with line numbers and folding     │
+└──────────────────────┴─┴────────────────────────────────────────┘
+```
+
+- **Sidebar · Files** — repository name + refresh; lazy directory tree; Git-changed files colored by status with `M/A/D/U` markers.
+- **Sidebar · Source control** — like VS Code, commit, changes and history live in one column, top to bottom:
+  1. Commit box (input + Commit; ⌘Enter commits the whole repo with `git add -A`).
+  2. Collapsible **Changes** section (`N` and `+a -d` counts), scrollable rows with status, dimmed directory, file name and `+n -n`.
+  3. A draggable horizontal divider allocating height between Changes and History; collapsing a section gives the other the rest.
+  4. Collapsible **History** — the vendored git graph (All branches / Current / Remotes, graph lanes, description, date). Clicking a commit expands/collapses its changed files under that row; clicking a file opens its diff in the editor.
+- **Editor tab bar** — one tab per open file or diff; unsaved tabs show an accent dot; × closes; scrolls horizontally when full.
+- **Editor** — files: `Editor` with syntax highlighting, line numbers, folding, editable and saved with ⌘S; diffs: side-by-side (old left, new right, independent gutter widths, red/green row backgrounds), info bar shows `M/A/D`, directory/file name, source (`commit abc1234` or `uncommitted`) and a `◫ Split / ▤ Unified` switch.
+
+A 1 px hairline between sidebar and editor is draggable; the split inside a side-by-side diff is draggable too (double-click resets to halves). Sidebar width, split ratios, folds, open tabs and active view persist in `localStorage` under `ac-workspace.v1`.
+
+## How it behaves
+
+- **Agents** — grouped by space, with status glyphs (native spinner for `working`), pinned agents at the top, helpers, and a sort menu (self-opened `ac-agents` popup). The mod publishes the agent navigation order via `setAgentOrder`.
+- **Tabs** — clicking selects; double-click renames; right-click opens Herdr's `menu` popup; wheel/touchpad moves between tabs; drag reorders; `+` opens Herdr's `new-menu`. Panes keep the standard `pane` header with split/zoom/close. The two right-hand buttons show Files (`ac-workspace.show:files`) or Source control (`ac-workspace.show:changes`) in the right panel, and pressing the active one hides the panel. Panel open/closed state is remembered per space in `localStorage`.
+- **Editor keys** — `cmd-s` save (⌘S), `cmd-w` close tab, `cmd-enter` commit (macOS; use ctrl on other platforms). Closing a tab with unsaved text opens a `confirm` dialog. Diff `◫/▤` toggles unified/side-by-side.
+- **Quick Open / Catchup** — `cmd-p` opens `ac-picker` (popup, ~660 px, 80% height): fuzzy search over files, spaces, tabs, agents and recent paths, with a page for actions. `cmd-shift-c` opens `ac-catchup` (popup, ~840 px, 82% height): agent handoff notes. Both close with ⌘W / Ctrl-Alt-Shift-X / Ctrl-X / Esc.
+- **Statuses** — working/blocked/done/idle are shown on agents and tabs with theme colors (`t.working`, etc.) and Herdr's spinner; the search popups show a spinner for working results.
+
+## Built from
+
+### Layout tree
+
+`layouts/agent-code.json`, cloned from Herdr's `main` layout at 0.1.18 (the `cloned_from` marker is removed in the published copy; `title` is "Agent Code"):
+
+```
+root (row, background canvas, terminal_padding [14,12], divider 1px border,
+      titlebar none, traffic_lights [12,16])
+├── sidebar (column, 268px, min 44 max 480, background chrome, resizable false)
+│   ├── brand     block workspace-chrome, 46px, window_drag
+│   ├── sidebar-lists (column)
+│   │   ├── spaces block spaces, weight 1, min 90
+│   │   └── agents block ac-agents, weight 1, min 90
+│   └── footer    block workspace-chrome {footer:true}, 69px
+├── work (column, flexible, resizable false)
+│   ├── tabs  block ac-tabs, 42px, window_drag
+│   ├── work-body (row, padding 8, gap 8)
+│   │   └── main block tab:active, pane {header pane always 30px top,
+│   │            background background, border 1px border, focus 1px accent,
+│   │            radius 10, gap 8, lone true}
+│   └── status block workspace-status, 28px
+└── panel (column, 780px, min 520, hidden, background chrome, resizable false)
+    └── panel-body block ac-workspace
+```
+
+### Mods
+
+| Mod | Source | What it does |
+|---|---|---|
+| `ac-agents` | clone of shipped `agents` | Agent list; selected sort/helper icons from `workspace-chrome`; status glyphs, pin, helpers; `setAgentOrder`. |
+| `ac-tabs` | clone of shipped `tabs` | Tab bar with wheel/touchpad switching, drag reorder, rename, right-click menu, `+` menu, Files/Source control buttons, window buttons, per-space panel memory (`localStorage` key `panels`). |
+| `ac-workspace` | original | VS Code-style editor. Files: `main.js` (views, tab bar, editor, commit box, draggable dividers, command channel), `model.js` (pure helpers), `git.js` (git reads), `tree.js` (directory listing), `icons/` (Lucide SVGs, license in `LICENSE-lucide.txt`). Source control history: `graph/` — a vendored copy of the `git-graph` mod. |
+| `ac-picker` | original | Quick Open popup; file/action search, uses `workspace-chrome` icons and `ac-workspace` folder/file icons. |
+| `ac-catchup` | original | Agent handoff popup; uses `workspace-chrome/search.svg`. |
+
+### Herdr APIs and commands used
+
+- Mods: `herdr` — `spaces`, `panes`, `agents`, `terminals`, `focused`, `window`, `layout`, `theme`, `settings`, `shared`/`setShared`, `openOverlay`/`closeOverlay`, `nextCommand`, `run`, `exec`, `readTextFile`, `writeTextFile`, `watchFolder`, `notify`, `checking`, `setAgentOrder`, `props`, `localStorage`.
+- UI: `gpui-kit` — `View`, `div`, `svg`, `image`; `gpui-base` — `h_flex`, `v_flex`, `InputState`, `Input`, `Editor`, `EditorState`, `Scrollbar`, `v_virtual_list`, `ScrollHandle`. Native animation (`spin`) for the working spinner.
+- Commands run: `tab.select`, `tab.rename`, `tab.move`, `tab.close`, `tab.new`, `space.select`, `pane.split`, `layout.show`, `layout.hide`, `window.minimize`, `window.maximize`, `window.close`, `mod.open`, `overlay.close`, plus mod commands `ac-workspace.show|save|close-tab|commit|refresh|open|diff`.
+- Programs: `git` (status, diff, log, commit, add, fetch), `sh`/`bash` and PowerShell (`Get-ChildItem`) for directory listing. No network access from the layout itself; the vendored graph's daily update check is disabled (`CHECK = false`).
+
+### Keys
+
+Shipped in `keys.json`: `mod:ac-workspace` (`cmd-s`, `cmd-w`, `cmd-enter`), `layout:agent-code` (`cmd-p`, `cmd-shift-c`), and close keys for `mod:ac-picker` / `mod:ac-catchup`. These sections should be merged into the user's own `keys.json` (merged, not replacing their existing keys).
+
+## Watch out
+
+- The layout is cloned from `main`; re-derived copies must keep the `ac-*` mod names in sync across the layout, the mods' own `openOverlay({mod: ...})` calls, icon paths like `mods/ac-workspace/icons/*.svg`, and `keys.json`.
+- `ac-workspace` must measure its own width (`.on_size_change`) and combine it with `min_w()`: otherwise a long tab bar squeezes the sidebar away and collapses the diff into colored blocks. The diff's side-by-side split is computed from that measured width.
+- The editor's sidebar must be `v_flex()` — its scroll area is `flex_1`, which collapses to zero height in a row.
+- Changing the Changes/History heights needs `flex_none().h(h)` on one section and `flex_1().min_h(0)` on the other; two `flex_1()` sections ignore `h()` and the drag appears to do nothing.
+- Draggable dividers take their `base` at mouse-down; don't accumulate from the current value each frame. Use window-level `on_window_mouse_move` so the pointer keeps control after leaving the 9 px transparent hit area around the thin line.
+- Diff gutter width is in pixels (`gutter * fontSize * 0.62`), not characters.
+- Don't start host calls (a `refresh()`) inside a render frame; set state and let the 800 ms timer do the read. `cx.notify()` only when a size actually changes, or the view reflows every frame.
+- The vendored `graph/` is a copy: its own `git.js` is renamed `gitgraph.js`, `main.js` became `role.js`, and `graphHooks` connect commit/file clicks back to the editor. `update.js` has `CHECK = false` so it never phones home when embedded.
+- The published copy does not include the .d.ts files the live app rewrites; `herdr-app check` works without them. Shipped mods `workspace-chrome`, `spaces`, `pane`, `workspace-status`, `menu`, `new-menu`, `confirm` are assumed present in the user's Herdr home.
+
+## Done when
+
+1. Copy `layouts/` and `mods/` into a Herdr home; `herdr-app check mods/ac-agents`, `ac-tabs`, `ac-workspace`, `ac-picker`, `ac-catchup` all exit 0; `node mods/ac-workspace/_tests/check.cjs` prints `ok: model and tree`.
+2. `herdr-app do layout.switch --name agent-code` shows the three-column layout; clicking a space and an agent changes the middle terminal area; the agent list shows working/blocked/done/idle states.
+3. Double-clicking a tab renames it, right-click opens the tab menu, wheel moves between tabs, and the two right-hand icons toggle Files / Source control and open/close the right panel; the panel's open state survives a space switch.
+4. In the editor panel, the Files tree expands lazily and clicking a file opens an editable tab; ⌘S writes the file and `git status` shows the change.
+5. Source control shows the commit box, Changes and History; both sections fold, the divider between them drags, and each section scrolls independently.
+6. Clicking a Changes row opens a side-by-side diff; the middle divider drags and double-click restores halves; `◫/▤` switches to unified.
+7. Clicking a History commit expands its file list under the row; clicking a file opens that commit's diff in the editor.
+8. ⌘P opens Quick Open and ⌘⇧C opens Catchup; both close with ⌘W / Esc.
+9. Open tabs, active view, sidebar width, diff split and folds are still there after a restart.

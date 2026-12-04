@@ -1,0 +1,102 @@
+# Agent Code
+
+An agent-first Herdr layout: a Herdr terminal workbench on the left, a VS Code-style code editor that opens on the right. The `ac-` prefix on the bundled mods stands for **agent-code**.
+
+![Agent Code](preview.png)
+
+## What it looks like
+
+Three columns:
+
+- **Left sidebar (268 px, draggable)** — the Herdr brand bar, then Spaces stacked above Agents (`ac-agents`), then the workspace footer. Click a space or an agent as in Herdr's main layout.
+- **Middle work area** — a tab bar (`ac-tabs`), the active tab's terminals as rounded panes (10 px radius, 8 px gaps, always-on pane headers), and the status bar at the bottom. This is where shells and agents run.
+- **Right panel (780 px, hidden by default)** — `ac-workspace`, a VS Code-style editor: a Files / Source control sidebar beside a multi-tab editor that holds files and side-by-side diffs.
+
+The whole window draws its own title bar (`titlebar: none`); window buttons live in `ac-tabs` / the brand bar.
+
+## Install
+
+Clone into your Herdr home (`~/.config/herdr-app`), keeping this folder layout:
+
+```
+~/.config/herdr-app/
+├── layouts/agent-code.json
+├── keys.json          # merge the sections below into your own keys.json
+└── mods/
+    ├── ac-agents/
+    ├── ac-tabs/
+    ├── ac-workspace/
+    ├── ac-picker/
+    └── ac-catchup/
+```
+
+Then switch to the layout from Settings → Look, or:
+
+```sh
+herdr-app do layout.switch --name agent-code
+```
+
+### Keys
+
+Merge this into your `keys.json` (see the bundled `keys.json`):
+
+```json
+{
+  "mod:ac-workspace": {
+    "cmd-s": "ac-workspace.save",
+    "cmd-w": "ac-workspace.close-tab",
+    "cmd-enter": "ac-workspace.commit"
+  },
+  "layout:agent-code": {
+    "cmd-p": "mod.open:ac-picker",
+    "cmd-shift-c": "mod.open:ac-catchup"
+  },
+  "mod:ac-picker": { "cmd-w": "overlay.close", "ctrl-alt-shift-x": "overlay.close", "cmd-shift-w": "overlay.close", "ctrl-alt-x": "overlay.close" },
+  "mod:ac-catchup": { "cmd-w": "overlay.close", "ctrl-alt-shift-x": "overlay.close", "cmd-shift-w": "overlay.close", "ctrl-alt-x": "overlay.close" }
+}
+```
+
+On Linux/Windows use `ctrl` instead of `cmd` if that is your convention.
+
+### Dependencies on shipped mods
+
+These mods are part of Herdr and are **not** bundled here; the layout uses them as-is:
+
+- `workspace-chrome` — brand bar, footer, icons
+- `spaces`, `pane`, `workspace-status`, `menu`, `new-menu`, `confirm` — standard Herdr pieces
+
+`ac-workspace` contains its own vendored copy of the git graph in `mods/ac-workspace/graph/` (originally the `git-graph` mod), so no separate graph mod is needed.
+
+## How it behaves
+
+- **Agent workbench** — `ac-agents` lists agents grouped by space with their status (working / blocked / done / idle), pinned agents, helpers and a sort menu. The tab bar follows the active tab's agent; double-click a tab to rename, right-click for the tab menu, wheel or swipe to move between tabs.
+- **Editor panel** — the two icons at the right of `ac-tabs` toggle Files / Source control and open/close the panel. Open files by clicking the tree; open uncommitted or historical diffs from Source control. Every file or diff opens as a tab in the editor. The panel remembers its open/closed state per space.
+- **Source control** — commit box (`git add -A`, ⌘Enter), a collapsible Changes list with `M/A/D` and `+add -delete` counts, a draggable divider, and a git graph history. Click a commit to expand the files it changed; click a file to open its diff.
+- **Editor** — files are editable with syntax highlighting, line numbers and folding; ⌘S writes them back. Diffs are side-by-side (old left, new right) with draggable split, switchable to unified. Unsaved closes ask for confirmation.
+- **Quick Open / Catchup** — ⌘P opens `ac-picker` (fuzzy file/action search), ⌘⇧C opens `ac-catchup` (agent handoff notes). Both are popups; Esc / ⌘W closes.
+
+All open tabs, the active view, sidebar width, diff split, and fold states persist across restarts in `localStorage`.
+
+## Built from
+
+| Piece | Role |
+|---|---|
+| `layouts/agent-code.json` | three-column tree; cloned from Herdr's `main` layout with a custom right panel |
+| `mods/ac-agents/` | agent sidebar (clone of Herdr's `agents`, restyled) |
+| `mods/ac-tabs/` | tab bar with window controls, panel toggles and per-space panel memory |
+| `mods/ac-workspace/` | VS Code-style editor: file tree, source control, commit box, graph, multi-tab editor |
+| `mods/ac-workspace/graph/` | vendored git-graph, embedded in the source-control column |
+| `mods/ac-picker/` | Quick Open popup |
+| `mods/ac-catchup/` | Agent handoff popup |
+| `keys.json` | key bindings for the above |
+
+The mods use Herdr's `herdr` and `gpui-kit` APIs only; `ac-workspace` runs `git`, `sh` (or PowerShell on Windows) through `exec`, reads and writes files via `readTextFile` / `writeTextFile`, and watches folders with `watchFolder`. No network calls except the vendored graph's optional update check, which is disabled in this embedded copy.
+
+See `RECIPE.md` for the full specification, including the editor's internals and known implementation pitfalls.
+
+## Checks
+
+```sh
+for m in mods/ac-*; do herdr-app check "$m" || exit 1; done
+node mods/ac-workspace/_tests/check.cjs    # prints: ok: model and tree
+```
