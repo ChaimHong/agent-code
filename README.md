@@ -100,3 +100,22 @@ See `RECIPE.md` for the full specification, including the editor's internals and
 for m in mods/ac-*; do herdr-app check "$m" || exit 1; done
 node mods/ac-workspace/_tests/check.cjs    # prints: ok: model and tree
 ```
+
+## Development & publishing (for the author)
+
+The layout and mods are symlinked from this repo into the Herdr home, so edits here are live in Herdr immediately — there is no copy step:
+
+```
+~/.config/herdr-app/layouts/agent-code.json -> ~/github.com/ChaimHong/agent-code/layouts/agent-code.json
+~/.config/herdr-app/mods/ac-*               -> ~/github.com/ChaimHong/agent-code/mods/ac-*
+```
+
+`keys.json` cannot be symlinked because it holds your other key bindings. Run `./sync-keys.sh` to merge this repo's `agent-code` sections into your local `keys.json` (it only touches those sections).
+
+To publish changes:
+
+```sh
+./publish.sh "what changed"
+```
+
+It checks every mod, runs the unit test, refreshes `preview.png` from the running Herdr window, syncs keys, commits and pushes. Republishing the preview requires the `agent-code` layout to be the active Herdr layout when the script runs.
