@@ -1,0 +1,62 @@
+// The workspace's saved state, bucketed by space. Switching spaces switches that space's own
+// editor tabs, picked view and panel layout instead of mixing every space into one list.
+// Pure: reading and writing localStorage stays in main.js, so this is checkable on its own.
+//
+// A bucket is { view, sidebar, split, diffSplit, historyHeight, folds, tabs, active }.
+// `tabs` carries only what can be saved; the editor state, text and diff rows are dropped and
+// read again when the tab is shown. Old single-bucket data is kept under "*" until a space
+// claims it on first load, so an upgrade brings the currently open editor into that space.
+
+const VIEWS = ["files", "changes"];
+const SIDEBAR = 268, DIFF_DEFAULT = 0.5, DIFF_MIN = 0.18, DIFF_MAX = 0.82;
+export const STORE = "ac-workspace.v1";
+
+export function blank() {
+  return { view: "files", sidebar: SIDEBAR, split: true, diffSplit: DIFF_DEFAULT, historyHeight: null, folds: {}, tabs: [], active: null };
+}
+
+function clean(v) {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return blank();
+  const ratio = Number(v.diffSplit);
+  return {
+    view: VIEWS.includes(v.view) ? v.view : "files",
+    sidebar: Number(v.sidebar) || SIDEBAR,
+    split: v.split !== false,
+    diffSplit: ratio >= DIFF_MIN && ratio <= DIFF_MAX ? ratio : DIFF_DEFAULT,
+    historyHeight: Number(v.historyHeight) > 0 ? Number(v.historyHeight) : null,
+    folds: v.folds && typeof v.folds === "object" && !Array.isArray(v.folds) ? v.folds : {},
+    tabs: Array.isArray(v.tabs) ? v.tabs.filter((t) => t && typeof t.path === "string").map((t) => ({ ...t, state: null, text: null, saved: null, rows: null, pairs: null })) : [],
+    active: typeof v.active === "string" ? v.active : null,
+  };
+}
+
+// Turn the raw localStorage string into { v: 2, spaces: { [spaceId]: bucket } }.
+export function readBuckets(raw) {
+  let v;
+  try { v = JSON.parse(raw ?? "{}"); } catch { v = {}; }
+  if (!v || typeof v !== "object" || Array.isArray(v)) v = {};
+  if (v.v === 2 && v.spaces && typeof v.spaces === "object" && !Array.isArray(v.spaces)) return { v: 2, spaces: v.spaces };
+  const legacy = v.tabs !== undefined || v.view !== undefined ? v : null;
+  return { v: 2, spaces: legacy ? { "*": legacy } : {} };
+}
+
+// The state for `id`, claiming the migrated legacy bucket for the first space that asks.
+export function loadBucket(buckets, id) {
+  let raw = buckets.spaces[id];
+  if (!raw && buckets.spaces["*"]) {
+    raw = buckets.spaces["*"];
+    buckets.spaces[id] = raw;
+    delete buckets.spaces["*"];
+  }
+  return clean(raw);
+}
+
+// Save one bucket without touching the others. Runtime fields go away before the string write.
+export function saveBucket(buckets, id, state) {
+  const tabs = (state.tabs ?? []).map(({ state: _state, text: _text, saved: _saved, rows: _rows, pairs: _pairs, ...rest }) => rest);
+  buckets.spaces[id] = {
+    view: state.view, sidebar: state.sidebar, split: state.split, diffSplit: state.diffSplit,
+    historyHeight: state.historyHeight, folds: state.folds, tabs, active: state.active,
+  };
+  return buckets;
+}

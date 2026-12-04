@@ -57,5 +57,25 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
   assert.strictEqual(t.dirOf("/a/b/c.js"), "/a/b");
   assert.deepStrictEqual(t.ancestorsOf("/a", "/a/b/c/d.js"), ["/a/b", "/a/b/c"]);
 
-  console.log("ok: model and tree");
+  // The store keeps one workspace per space: tabs, view and active tab don't leak.
+  const storeCode = read("store.js").replace(/^import .*$/gm, "").replace(/^export /gm, "");
+  const s = new Function(storeCode + "\nreturn { readBuckets, loadBucket, saveBucket, blank };")();
+  assert.deepStrictEqual(s.readBuckets(null), { v: 2, spaces: {} });
+  // Old single-bucket data migrates to the first space that asks for it.
+  const legacy = JSON.stringify({ view: "changes", tabs: [{ path: "old.js" }], active: "old.js" });
+  const migrated = s.readBuckets(legacy);
+  assert.strictEqual(s.loadBucket(migrated, "spaceA").view, "changes");
+  assert.deepStrictEqual(s.loadBucket(migrated, "spaceA").tabs.map((t) => t.path), ["old.js"]);
+  assert.deepStrictEqual(s.loadBucket(migrated, "spaceB").tabs, []);
+  // Saving one space leaves the other's tabs alone.
+  const b = s.blank();
+  b.tabs = [{ key: "file:a", path: "a.js", state: { no: "save me" }, text: "x", saved: "x" }];
+  b.active = "file:a";
+  s.saveBucket(migrated, "spaceB", b);
+  assert.deepStrictEqual(s.loadBucket(migrated, "spaceB").tabs.map((t) => t.key), ["file:a"]);
+  assert.deepStrictEqual(s.loadBucket(migrated, "spaceB").tabs[0].state, null);
+  assert.deepStrictEqual(s.loadBucket(migrated, "spaceA").tabs.map((t) => t.path), ["old.js"]);
+  assert.strictEqual(s.loadBucket(migrated, "spaceA").view, "changes");
+
+  console.log("ok: model, tree and store");
 })();

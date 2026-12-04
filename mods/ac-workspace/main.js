@@ -4,8 +4,9 @@
 // is the vendored git-graph column in graph/, whose pressed commit spreads its files out under it.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Editor, EditorState, Scrollbar, v_virtual_list } from "gpui-base";
-import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, notify, nextCommand, checking, props, setShared, openOverlay } from "herdr";
+import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, notify, nextCommand, checking, props, setShared, openOverlay, spaces } from "herdr";
 import { location, placeKey, gitError } from "./model.js";
+import { STORE, readBuckets, loadBucket, saveBucket } from "./store.js";
 import * as git from "./git.js";
 import { listFolder, joinPath, nameOf, dirOf } from "./tree.js";
 import { Graph, graphHooks, KEYS } from "./graph/graph.js";
@@ -23,7 +24,6 @@ const VIEWS = [
 const SIDEBAR = 268, SIDEBAR_MIN = 140, SIDEBAR_MAX = 640, SPLIT = 1, DIFF_ROW = 19, TREE_ROW = 23, MAX_TEXT = 800000;
 // The share of the editor a side-by-side diff gives the old side, dragged between these bounds.
 const DIFF_DEFAULT = 0.5, DIFF_MIN = 0.18, DIFF_MAX = 0.82;
-const STORE = "ac-workspace.v1";
 
 // The Editor's languages that color something (the Files mod's set); anything else is plain.
 const LANGUAGES = {
@@ -39,24 +39,16 @@ const IMAGES = new Set(["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico"
 
 const zoomOf = () => Number(settings()?.zoom) || 1;
 
-// The tabs, kept in localStorage so a restart brings back the editor a person left: a view,
-// its tabs, and which was showing. What each tab reads (text, diff rows, the editor's state)
-// is not kept; it is read again when the tab is shown.
-//   diff:   {kind, key, path, root, on, commit, uncommitted, status, subject, short, source, file}
-//   file:   {kind, key, path, on}
-function loadTabs() {
-  try {
-    const v = JSON.parse(localStorage.getItem(STORE) ?? "{}");
-    const ratio = Number(v.diffSplit);
-    return { view: VIEWS.some((x) => x.id === v.view) ? v.view : "files", sidebar: Number(v.sidebar) || SIDEBAR,
-      split: v.split !== false, diffSplit: ratio >= DIFF_MIN && ratio <= DIFF_MAX ? ratio : DIFF_DEFAULT,
-      historyHeight: Number(v.historyHeight) > 0 ? Number(v.historyHeight) : null, folds: v.folds && typeof v.folds === "object" ? v.folds : {}, tabs: Array.isArray(v.tabs) ? v.tabs.filter((t) => t && typeof t.path === "string").map((t) => ({ ...t, state: null, text: null, saved: null, rows: null, pairs: null })) : [], active: typeof v.active === "string" ? v.active : null };
-  } catch { return { view: "files", sidebar: SIDEBAR, split: true, diffSplit: DIFF_DEFAULT, historyHeight: null, folds: {}, tabs: [], active: null }; }
-}
+// The current space's id. Each space keeps its own view, editor tabs, active tab and panel
+// layout in localStorage, so switching spaces shows that space's editor, not a shared pile.
+const spaceId = () => spaces().find((s) => s.active)?.id ?? "*no-space";
 
 class Workspace extends View {
   init(_props, cx) {
-    const saved = loadTabs();
+    // Tabs and view are per space: load this one's bucket, swapping it on a space change.
+    this.buckets = (() => { try { return readBuckets(localStorage.getItem(STORE)); } catch { return readBuckets(null); } })();
+    this.space = spaceId();
+    const saved = this.adopt(this.space);
     this.view = saved.view; this.sidebar = saved.sidebar; this.split = saved.split; this.folds = saved.folds;
     this.diffSplit = saved.diffSplit; this.historyHeight = saved.historyHeight || null;
     this.tabs = saved.tabs; this.active = saved.active;
@@ -108,9 +100,30 @@ class Workspace extends View {
 
   // ---- persistence
 
+  // Take the saved state for a space out of the buckets, claiming the migrated legacy
+  // bucket for the first space that asks for it.
+  adopt(id) { return loadBucket(this.buckets, id); }
+
   keep() {
-    const tabs = this.tabs.map(({ state, text, saved, rows, pairs, ...rest }) => rest);
-    try { localStorage.setItem(STORE, JSON.stringify({ view: this.view, sidebar: this.sidebar, split: this.split, diffSplit: this.diffSplit, folds: this.folds, historyHeight: this.historyHeight, tabs, active: this.active })); } catch {}
+    saveBucket(this.buckets, this.space, { view: this.view, sidebar: this.sidebar, split: this.split, diffSplit: this.diffSplit, folds: this.folds, historyHeight: this.historyHeight, tabs: this.tabs, active: this.active });
+    try { localStorage.setItem(STORE, JSON.stringify(this.buckets)); } catch {}
+  }
+
+  // Called from render(): the active space changed, so leave this space's editor as it was
+  // (text stays in its tabs, only the retained editor is released) and bring the new one's back.
+  switchSpace(cx) {
+    this.keep();
+    for (const tab of this.tabs) this.closeState(tab);
+    this.space = spaceId();
+    const saved = this.adopt(this.space);
+    this.view = saved.view; this.sidebar = saved.sidebar; this.split = saved.split; this.folds = saved.folds;
+    this.diffSplit = saved.diffSplit; this.historyHeight = saved.historyHeight || null;
+    this.tabs = saved.tabs; this.active = saved.active;
+    setShared("ac-workspace.view", this.view);
+    this.selected = null; this.expanded = new Set(); this.folders = new Map();
+    this.nextAt = 0;
+    cx.spawn(async (cx) => this.openActive(cx));
+    cx.notify();
   }
 
   // A view picked from the tab bar's buttons (ac-tabs): the panel has no activity bar.
@@ -133,6 +146,7 @@ class Workspace extends View {
   // Its folder moved: everything read for the old one goes at once, and the new one is read
   // from the timer, so render() starts no work of its own.
   placeState(cx) {
+    if (spaceId() !== this.space) this.switchSpace(cx);
     const p = this.place(), key = placeKey(p);
     if (this.map !== key) {
       this.map = key;
@@ -820,6 +834,7 @@ export default class WorkspaceMod extends View {
     if (graphHooks.state === this.workspace) graphHooks.state = null;
     graphHooks.onDiff = graphHooks.showChanges = null;
     this.workspace.graph.dismissHover();
+    this.workspace.keep();
     for (const tab of this.workspace.tabs) this.workspace.closeState(tab);
   }
 }
