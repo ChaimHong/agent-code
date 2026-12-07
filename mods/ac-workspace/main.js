@@ -841,8 +841,10 @@ class Workspace extends View {
       const scale = (side === "right" ? rightMax : leftMax) || (side === "right" ? leftMax : rightMax);
       if (scale <= 0) return;
       cx.stop_propagation();
+      // macOS reports a left swipe as a positive X delta under natural scrolling, but the
+      // person expects to see what is to the right: negate it, as the shipped tab strips do.
       const d = (horizontal ? dx : dy) / zoomOf();
-      const next = Math.max(0, Math.min(1, tab.hx.progress + d / scale));
+      const next = Math.max(0, Math.min(1, tab.hx.progress - d / scale));
       if (next !== tab.hx.progress) { tab.hx.progress = next; cx.notify(); }
     };
     const hxL = tab.hx.left, hxR = tab.hx.right, progress = tab.hx.progress;
