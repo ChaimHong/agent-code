@@ -110,6 +110,39 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
   const badPick = JSON.stringify({ v: 2, spaces: { spaceD: { picked: { cwd: 7 } } } });
   assert.strictEqual(s.loadBucket(s.readBuckets(badPick), "spaceD").picked, null);
 
+  // Source control reads `status --porcelain=v2 -z`, which is the only form that names a
+  // rename's old path (v1 -z just leaves a bare second field). Each record kind is checked.
+  // git.js has three import lines: the first becomes the stubs, the rest go away.
+  let seenImport = false;
+  const gitCode = read("git.js").replace(/^import .*$/gm, () => (seenImport ? "" : (seenImport = true,
+    "const exec=null,readTextFile=null,home=null,"
+    + "UNCOMMITTED='*',displayColumns=()=>0,diffRows=()=>[],sideBySide=()=>[],untab=x=>x,"
+    + "findArgs=()=>[],parseFound=()=>[],unsearched=()=>false,REPO_STATUS=[],REMOTES=[],"
+    + "parseRepoStatus=()=>({}),parseRemotes=()=>[];"))).replace(/^export /gm, "");
+  const g = new Function(gitCode + "\nreturn { parseStatusV2 };")();
+  const one = (raw) => g.parseStatusV2(raw)[0];
+  // A plain edit: X is the index, Y the worktree, and the path starts at the 8th field.
+  assert.deepStrictEqual(one("1 .M N... 100644 100644 100644 abc abc f.txt\0"),
+    { path: "f.txt", status: "M", from: null, fresh: false, staged: false });
+  assert.strictEqual(one("1 M. N... 100644 100644 100644 abc abc f.txt\0").staged, true);
+  // A rename is kind 2: one extra field (the score) before the path, then the old path as
+  // the next NUL field. This is what a moved or renamed folder/file has to show as R.
+  assert.deepStrictEqual(one("2 R. N... 100644 100644 100644 abc abc R100 new.txt\0old.txt\0"),
+    { path: "new.txt", status: "R", from: "old.txt", fresh: false, staged: true });
+  // Renamed and edited: "RM", still one row, still both paths.
+  assert.deepStrictEqual(one("2 RM N... 100644 100644 100644 abc abc R090 sub/new.txt\0sub/old.txt\0"),
+    { path: "sub/new.txt", status: "R", from: "sub/old.txt", fresh: false, staged: true });
+  // A path with spaces survives (the path is everything after the fixed fields).
+  assert.strictEqual(one("1 .M N... 100644 100644 100644 abc abc my dir/a b.txt\0").path, "my dir/a b.txt");
+  // Untracked counts as added; a conflict is one record with three modes before the path.
+  assert.deepStrictEqual(one("? u.txt\0"), { path: "u.txt", status: "A", fresh: true, staged: false });
+  assert.strictEqual(one("u UU N... 100644 100644 100644 100644 a b c both.txt\0").path, "both.txt");
+  assert.strictEqual(one("u UU N... 100644 100644 100644 100644 a b c both.txt\0").status, "U");
+  // A delete stays a delete (it used to be read as C by matching letters in the wrong order).
+  assert.strictEqual(one("1 .D N... 100644 100644 100644 abc abc gone.txt\0").status, "D");
+  // Branch headers carry no file: they are skipped, so the list starts at the first change.
+  assert.deepStrictEqual(g.parseStatusV2("# branch.oid abc\0# branch.head main\0? u.txt\0").map((f) => f.path), ["u.txt"]);
+
   // A repository scan walks three levels down and reports what sits in them, the folder
   // itself not among them (main.js puts it in front of the list).
   const repoCode = read("graph/repos.js").replace(/^import .*$/m, "const READ = [];").replace(/^export /gm, "");

@@ -44,16 +44,27 @@ export function parseFound(root, stdout, max = 500) {
 }
 
 // Everything a row shows, in one git call: manygit needs six to eight.
-export const REPO_STATUS = [...READ, "status", "--porcelain=v2", "--branch", "-z", "--no-renames", "--untracked-files=normal"];
+// Renames are paired (no --no-renames), so a moved file counts once: the row's number then
+// matches the file count the Changes list shows for the same repository. A kind "2" record
+// carries its old path as the next NUL field, which the loop below steps over.
+export const REPO_STATUS = [...READ, "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal"];
 
 export function parseRepoStatus(stdout) {
   // head: HEAD's hash (null before the first commit); staged: changes already in the index.
   // gone: the upstream is configured but no longer exists (git prints no branch.ab).
   const s = { branch: null, detached: false, head: null, upstream: null, gone: false, ahead: 0, behind: 0, dirty: 0, staged: 0 };
   let counted = false;
-  for (const rec of stdout.split("\0")) {
+  const records = stdout.split("\0");
+  for (let i = 0; i < records.length; i++) {
+    const rec = records[i];
     if (!rec) continue;
-    if (!rec.startsWith("# ")) { s.dirty++; if (/^[12] [^.]/.test(rec)) s.staged++; continue; }
+    if (!rec.startsWith("# ")) {
+      s.dirty++;
+      // "2" is a rename/copy: its old path is the next field, not a change of its own.
+      if (rec[0] === "2") i++;
+      if (/^[12] [^.]/.test(rec)) s.staged++;
+      continue;
+    }
     const [key, ...rest] = rec.slice(2).split(" "), value = rest.join(" ");
     if (key === "branch.oid") s.head = /^[0-9a-f]{40,64}$/.test(value) ? value : null;
     else if (key === "branch.head") { s.detached = value === "(detached)"; s.branch = s.detached ? null : value; }

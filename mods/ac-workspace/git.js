@@ -7,7 +7,10 @@ import { findArgs, parseFound, unsearched, REPO_STATUS, REMOTES, parseRepoStatus
 // Reads write nothing under .git (no index refresh or lock, no fsmonitor cookie),
 // so a folder watch never wakes for the workspace's own reads.
 export const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
-const STATUS = ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"];
+// v2, not v1: a rename is one record with its own "2 XY ... path\0origPath" shape (v1 -z
+// gives "R  new\0old\0", a bare second field), and v2 names the rename score. Without
+// --no-renames Git pairs a moved or renamed file, which is what VS Code's R row shows.
+const STATUS = ["status", "--porcelain=v2", "-z", "--untracked-files=all"];
 const MAX_FILES = 1000, MAX_ROWS = 20000;
 // Ask Git for the whole file as context, not the three lines around a change: the tab shows
 // the complete file with the changed rows highlighted, so the edit can be read in its place.
@@ -62,33 +65,67 @@ export async function readRepositoryRows(paths, on) {
 
 /** A repository's changed files against HEAD (or the index, before the first commit),
  *  with their line counts: what the Source control view lists. */
+/** `git status --porcelain=v2 -z` as rows, in the order Git printed them.
+ *  One record per line/field, except a rename or copy (`2 ...`) which carries the path it
+ *  came from as the very next NUL-terminated field, and a conflict (`u ...`) which is one
+ *  line. Everything else (`# branch.*`) is skipped here: readRepositoryRows reads those. */
+export function parseStatusV2(stdout) {
+  const fields = stdout.split("\0");
+  const out = [];
+  for (let i = 0; i < fields.length; i++) {
+    const line = fields[i];
+    if (!line || line.startsWith("# ")) continue;
+    if (line.startsWith("? ")) { out.push({ path: line.slice(2), status: "A", fresh: true, staged: false }); continue; }
+    if (line.startsWith("! ")) continue; // ignored
+    const kind = line[0], parts = line.split(" ");
+    // "1 XY sub mH mI mW hH hI path": the path starts at field 8 (a path may hold spaces).
+    // "2 XY sub mH mI mW hH hI Xscore path": one field more, the score before the path.
+    // "u XY sub m1 m2 m3 mW h1 h2 h3 path": three modes and hashes more before the path.
+    const at = kind === "2" ? 9 : kind === "u" ? 10 : 8;
+    const xy = parts[1] ?? "", path = parts.slice(at).join(" ");
+    if (kind === "u") { out.push({ path, status: "U", fresh: false, staged: false }); continue; }
+    if (kind !== "1" && kind !== "2") continue;
+    // A rename or copy carries the path it came from as the next NUL field.
+    const from = kind === "2" ? fields[++i] ?? null : null;
+    // X is the index's letter, Y the worktree's; either side can hold the rename/copy, and
+    // a conflict was handled above. "M" is the fallback for a plain unstaged edit.
+    const letter = xy.split("").find((c) => "RCDA".includes(c));
+    const status = letter ?? "M";
+    out.push({ path, status, from, fresh: false, staged: xy[0] !== "." });
+  }
+  return out;
+}
+
 export async function readChanges(root, on) {
   const git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
   const status = await git(STATUS);
   if (status.code !== 0) throw new Error(status.stderr || "git status failed");
-  const entries = status.stdout.split("\0").filter(Boolean), shown = entries.slice(0, MAX_FILES);
-  const tracked = shown.some((e) => !e.startsWith("??"));
+  const all = parseStatusV2(status.stdout), shown = all.slice(0, MAX_FILES);
+  const tracked = shown.some((f) => !f.fresh);
   const hasHead = tracked && (await git(["rev-parse", "--verify", "HEAD"])).code === 0;
   const stats = {};
+  // -M so a renamed file is two paths with one score rather than a delete plus an add.
   const results = !tracked ? [] : hasHead
-    ? [await git(["diff", "HEAD", "--numstat", "-z", "--no-renames"])]
-    : [await git(["diff", "--cached", "--numstat", "-z", "--no-renames"]), await git(["diff", "--numstat", "-z", "--no-renames"])];
+    ? [await git(["diff", "HEAD", "--numstat", "-z", "-M"])]
+    : [await git(["diff", "--cached", "--numstat", "-z", "-M"]), await git(["diff", "--numstat", "-z", "-M"])];
   for (const result of results) {
     if (result.code !== 0) throw new Error(result.stderr);
-    for (const entry of result.stdout.split("\0")) {
-      const [a, d, ...parts] = entry.split("\t");
-      if (!parts.length) continue;
-      const path = parts.join("\t"), old = stats[path] ?? { add: 0, del: 0 };
-      stats[path] = { add: old.add + (Number(a) || 0), del: old.del + (Number(d) || 0), binary: a === "-" };
+    const fields = result.stdout.split("\0");
+    for (let i = 0; i < fields.length; i++) {
+      const parts = fields[i].split("\t");
+      if (parts.length < 3) continue;
+      const [a, d] = parts;
+      // A rename's numstat is "1\t0\t" with an empty third field, then the old path and the
+      // new one as their own NUL fields. A plain entry keeps its path in the third field.
+      let path;
+      if (parts[2] === "") { path = fields[i + 2]; i += 2; } else path = parts.slice(2).join("\t");
+      if (!path) continue;
+      const prev = stats[path] ?? { add: 0, del: 0 };
+      stats[path] = { add: prev.add + (Number(a) || 0), del: prev.del + (Number(d) || 0), binary: a === "-" };
     }
   }
-  const files = shown.map((entry) => {
-    const xy = entry.slice(0, 2), path = entry.slice(3), fresh = xy === "??";
-    const conflict = xy.includes("U") || xy === "AA" || xy === "DD";
-    const status = conflict ? "U" : xy.includes("D") ? "D" : fresh || xy.includes("A") ? "A" : "M";
-    return { path, status, fresh, staged: !fresh && xy[0] !== " " && xy[0] !== "?", ...(stats[path] ?? { add: 0, del: 0 }) };
-  });
-  return { files, hasHead, limited: entries.length > MAX_FILES };
+  const files = shown.map((f) => ({ ...f, ...(stats[f.path] ?? { add: 0, del: 0 }) }));
+  return { files, hasHead, limited: all.length > MAX_FILES };
 }
 
 /** Head against one file: a changed file's text diff, or a new file read as all added. */
@@ -100,7 +137,10 @@ export async function worktreeDiff(root, on, file, hasHead) {
     const lines = text.slice(0, 400000).replace(/\n$/, "").split("\n"), body = lines.slice(0, MAX_ROWS);
     return { lines: [`@@ -0,0 +1,${countLines(text)} @@`, ...body.map((l) => `+${l}`)], truncated: lines.length > MAX_ROWS, add: body.length };
   }
-  const r = await exec("git", [...READ, "diff", ...(hasHead ? ["HEAD"] : []), ...CONTEXT, "--no-ext-diff", "--no-textconv", "--no-color", "--", file.path], { cwd: root, on });
+  // A renamed file is asked for as both paths, with -M so Git pairs them: naming only the new
+  // one would compare it against nothing and come back as an all-added file.
+  const paths = file.from && file.from !== file.path ? ["--", file.from, file.path] : ["--", file.path];
+  const r = await exec("git", [...READ, "diff", ...(hasHead ? ["HEAD"] : []), "-M", ...CONTEXT, "--no-ext-diff", "--no-textconv", "--no-color", ...paths], { cwd: root, on });
   if (r.code !== 0) throw new Error(r.stderr);
   const all = r.stdout.replace(/\n$/, "").split("\n"), first = all.findIndex((l) => l.startsWith("@@"));
   if (first < 0) return { lines: [file.binary ? "Binary file changed" : "No text diff available"], truncated: false };
@@ -114,18 +154,22 @@ export async function commitDetails(root, on, commit) {
   const body = await git(["show", "-s", "--format=%an%x1f%ae%x1f%cn%x1f%ct%x1f%B", commit.hash]);
   if (body.code !== 0) throw new Error(body.stderr.trim());
   const [author, email, committer, committed, message] = body.stdout.split("\x1f");
+  // -M: a commit that only moved a file shows one R row, not a delete and an add.
   const base = commit.parents.length
-    ? ["diff", "--no-renames", "--no-ext-diff", commit.parents[0], commit.hash]
-    : ["diff-tree", "--root", "--no-commit-id", "-r", "--no-renames", commit.hash];
+    ? ["diff", "-M", "--no-ext-diff", commit.parents[0], commit.hash]
+    : ["diff-tree", "--root", "--no-commit-id", "-r", "-M", commit.hash];
   const [status, numstat] = await Promise.all([git([...base, "--name-status"]), git([...base, "--numstat"])]);
   const stats = new Map();
   for (const line of numstat.stdout.split("\n").filter(Boolean)) {
     const [a, d, ...path] = line.split("\t");
     stats.set(path.join("\t"), { add: Number(a) || 0, del: Number(d) || 0, binary: a === "-" });
   }
+  // A rename's name-status line is "R100\told\tnew": the new path is the one to open.
   const files = status.stdout.split("\n").filter(Boolean).map((line) => {
-    const [s, ...path] = line.split("\t"), p = path.join("\t");
-    return { path: p, status: s[0], ...(stats.get(p) ?? { add: 0, del: 0 }) };
+    const [s, ...path] = line.split("\t");
+    const moved = s[0] === "R" || s[0] === "C";
+    const p = moved ? path[1] : path.join("\t");
+    return { path: p, status: s[0], ...(moved ? { from: path[0] } : {}), ...(stats.get(p) ?? { add: 0, del: 0 }) };
   });
   return { author, email, committer, committed: Number(committed), message: (message ?? "").trim(), files: files.slice(0, 500), more: Math.max(0, files.length - 500) };
 }

@@ -35,7 +35,9 @@
      顶部标题栏不放 Pull/Push，也不放刷新：刷新统一在 Repositories 节头（`refreshAll()`：
      重扫列表 + 重读每行状态 + 重读 Changes + 让 History 重读）。
   2. **Changes**（可折叠，标题带 `N` 与 `+a -d`）：变更行（状态、目录变暗、文件名、
-     `+n -n`），自带滚动条。
+     `+n -n`），自带滚动条。状态字母来自 `git status --porcelain=v2`：`M` 改、`A` 新增/
+     未跟踪、`D` 删、`U` 冲突、`R` 重命名（复制是 `C`）。**重命名显示成一类两行高的条目：
+     新路径 + 下面一行灰的旧路径**，没有 `+0 -0`（`-M` 让 Git 配对，不是删+增两条）。
   3. 一条**可拖的横线**，上下分配 Changes 与 History 的高度；某一节折叠时另一节占满剩余空间。
   4. **History**（可折叠）：git-graph 的提交图（All branches / Current / Remotes、图列、
      描述、Date），列表自带滚动条。**点一行提交 → 在该行下展开/收起它改的文件列表**；
@@ -123,6 +125,8 @@
    两节都能折叠，拖横线能明显改变两节高度，两节内容多了各自出滚动条。
    在一个多仓库目录（例如 `xxd2025/server`，子目录 `proto` 是独立仓库）里，Repositories 会把
    根仓库和 `proto`、`configs`、`database/framework` 都列出来并带各自分支；
+   每行右侧的数字是**未提交文件数**（重命名算 1 个，与 Changes 的条数一致），
+   它自己会更新：15 秒读一次，本地仓库另外监听 `<repo>/.git`，因此提交/切换分支立即反映。
    点 `proto` 后 Changes 和 History 都变成 proto 的（History 顶部提交换成 proto 的 HEAD），
    Files 树不变；下面出现 *Follow the focused folder*，点了就回到跟随焦点目录。
    每一行右侧有自己的 ↓Pull / ↑Push，点 `configs` 的 ↓ 只会动 configs，不会动当前钉着的仓库。

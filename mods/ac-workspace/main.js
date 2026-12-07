@@ -58,6 +58,8 @@ class Workspace extends View {
     this.tabs = saved.tabs; this.active = saved.active; this.picked = saved.picked ?? null;
     // Source control's repository list: scanned folders and each repository's git status.
     this.repos = []; this.repoStatus = {}; this.scanning = false;
+    // The rows' own auto-refresh: one timer and one <repo>/.git watch per scan.
+    this.rowsWatched = new Set(); this.readingRows = false;
     this.filesRoot = null;
     this.handle = cx.focus_handle();
     // One list drives both lines of an aligned diff, so it keeps one scroll handle: jumping to
@@ -89,6 +91,16 @@ class Workspace extends View {
     this.graph = new Graph();
     this.graph.init(cx);
     cx.timer.every(800, (cx) => this.poll(cx));
+    // The repository rows read their own dirty counts and ahead/behind: nothing else watches
+    // them. 15 s, paused while the window is in the background, as the changed files are.
+    cx.timer.every(15000, (cx) => {
+      if (!this.scannedKey || this.readingRows) return;
+      if (window()?.active === false) return;
+      this.readingRows = true;
+      cx.spawn(async (cx) => {
+        try { await this.readRepoRows(cx); } finally { this.readingRows = false; }
+      });
+    });
     // `ac-workspace.show:<files|changes|editor>` (the tab bar's view buttons),
     // `ac-workspace.save` and `ac-workspace.close-tab` (keys.json), `ac-workspace.commit`.
     cx.spawn(async (cx) => {
@@ -240,14 +252,8 @@ class Workspace extends View {
         if (this.scanning !== key) return;
         this.repos = repos; this.scannedKey = key; this.repoError = null;
         cx.notify();
-        const statuses = {};
-        for (const bucket of [{ on: p.on, repos: repos.filter((r) => !r.pinned) },
-                              { on: this.picked?.on ?? null, repos: repos.filter((r) => r.pinned) }]) {
-          if (!bucket.repos.length) continue;
-          Object.assign(statuses, await git.readRepositoryRows(bucket.repos.map((r) => r.path), bucket.on));
-        }
-        if (this.scanning !== key) return;
-        this.repoStatus = statuses;
+        await this.readRepoRows(cx);
+        if (this.scannedKey === key) this.watchRepoDirs(cx);
       } catch (e) {
         if (this.scanning === key) this.repoError = String(e?.message ?? e);
       } finally {
@@ -255,6 +261,46 @@ class Workspace extends View {
         cx.notify();
       }
     });
+  }
+
+  // Every row's status, one `git status` each, on the machine its folder is on. Kept in one
+  // place so the scan, the timer and the .git watchers all read the same way.
+  async readRepoRows(cx) {
+    const p = this.place(), repos = this.repos ?? [], key = placeKey(p);
+    const statuses = {};
+    for (const bucket of [{ on: p.on, repos: repos.filter((r) => !r.pinned) },
+                          { on: this.picked?.on ?? null, repos: repos.filter((r) => r.pinned) }]) {
+      if (!bucket.repos.length) continue;
+      Object.assign(statuses, await git.readRepositoryRows(bucket.repos.map((r) => r.path), bucket.on));
+    }
+    if (placeKey(this.place()) !== key) return;
+    this.repoStatus = statuses;
+    cx.notify();
+  }
+
+  // The rows' dirty counts and ahead/behind read on their own: a 15 s timer, plus a
+  // <repo>/.git watch on this machine so a commit or checkout shows at once. Reads skip when
+  // the window is in the background, as the changed-files list does.
+  // Local repositories only: another machine's .git cannot be watched from here. Started
+  // beside each scan (this copy's init task), so the loop outlives the scan that found them.
+  watchRepoDirs(cx) {
+    for (const repo of this.repos ?? []) {
+      if (repo.pinned && this.picked?.on) continue;
+      if (this.rowsWatched.has(repo.path)) continue;
+      this.rowsWatched.add(repo.path);
+      const key = this.scannedKey;
+      cx.spawn(async (cx) => {
+        try {
+          for (;;) {
+            await watchFolder(`${repo.path}/.git`);
+            if (this.scannedKey !== key) break;
+            if (!(this.repos ?? []).some((r) => r.path === repo.path)) break;
+            if (!this.readingRows) { this.readingRows = true; try { await this.readRepoRows(cx); } finally { this.readingRows = false; } }
+          }
+        } catch { /* a worktree's .git is a file: the timer covers it */ }
+        this.rowsWatched.delete(repo.path);
+      });
+    }
   }
 
   // ---- reading
@@ -287,6 +333,7 @@ class Workspace extends View {
       this.folders = new Map(); this.expanded = new Set(); this.selected = null;
       this.ready = false; this.nextAt = 0;
       this.repos = []; this.repoStatus = {}; this.scannedKey = null; this.repoSkipped = false;
+      this.rowsWatched = new Set();
       this.watch(p, filesKey, cx);
     }
     if (this.repoKey !== key) { this.repoKey = key; this.root = null; this.changes = []; this.ready = false; }
@@ -887,13 +934,19 @@ class Workspace extends View {
     };
     const row = (f) => {
       const parts = f.path.split("/"), name = parts.pop();
-      const color = f.status === "A" ? t.ansi2 : f.status === "D" || f.status === "U" ? t.ansi1 : t.blocked;
-      return h_flex().id(`ws-c-${f.path}`).h(23).flex_none().px(10).gap(6).items_center().cursor_pointer()
+      // R (renamed) reads like VS Code's: the new path with the old one under it, and no
+      // +0 -0 counts (a pure rename has none to show).
+      const moved = f.status === "R" && f.from;
+      const color = f.status === "A" ? t.ansi2 : f.status === "D" || f.status === "U" ? t.ansi1
+        : f.status === "R" ? t.accent : t.blocked;
+      return h_flex().id(`ws-c-${f.path}`).h(moved ? 30 : 23).flex_none().px(10).gap(6).items_center().cursor_pointer()
         .when(this.selected === f.path, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
         .on_click((_e, cx) => this.openWorktreeDiff(f, cx))
         .child(div().w(11).flex_none().text_size(10.5).text_color(color).child(f.status))
-        .child(h_flex().flex_1().min_w(0).child(div().text_color(t.dim).truncate().text_size(11.5).child(parts.length ? parts.join("/") + "/" : ""))
-          .child(div().min_w(0).truncate().text_size(11.5).text_color(t.foreground).child(name)))
+        .child(v_flex().flex_1().min_w(0).gap(0)
+          .child(h_flex().flex_1().min_w(0).child(div().text_color(t.dim).truncate().text_size(11.5).child(parts.length ? parts.join("/") + "/" : ""))
+            .child(div().min_w(0).truncate().text_size(11.5).text_color(t.foreground).child(name)))
+          .when(Boolean(moved), (el) => el.child(div().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(f.from))))
         .when(f.add > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi2).child(`+${f.add}`)))
         .when(f.del > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi1).child(`-${f.del}`)));
     };
