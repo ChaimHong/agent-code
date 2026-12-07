@@ -4,7 +4,7 @@
 // is the vendored git-graph column in graph/, whose pressed commit spreads its files out under it.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Editor, EditorState, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
-import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, notify, nextCommand, checking, props, shared, setShared, openOverlay, pickFolder, spaces } from "herdr";
+import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, notify, nextCommand, checking, props, shared, setShared, openOverlay, pickFolder, spaces, appHome } from "herdr";
 import { location, placeKey, gitError, needsEditor, tokenize, familyOf } from "./model.js";
 import { STORE, readBuckets, loadBucket, saveBucket } from "./store.js";
 import * as git from "./git.js";
@@ -766,10 +766,12 @@ class Workspace extends View {
         .when(Boolean(counts && st.ahead > 0), (e) => e.child(div().text_size(10.5).text_color(t.ansi2).child(`\u2191${st.ahead}`)))
         .when(Boolean(counts && st.behind > 0), (e) => e.child(div().text_size(10.5).text_color(t.ansi1).child(`\u2193${st.behind}`)))
         .child(div().flex_none().max_w(140).truncate().text_size(10.5).text_color(st?.error ? t.ansi1 : t.muted).child(detail))
+        // A row whose status hasn't been read (or errored, or is detached) has no Pull/Push
+        // to offer: rowSyncButton answers null there, and children() rejects a null child.
         .when(Boolean(open), (e) => e.children([
           this.rowSyncButton(r.path, "pull", st, t),
           this.rowSyncButton(r.path, "push", st, t),
-        ]));
+        ].filter(Boolean)));
     };
     const follow = h_flex().id("ws-repo-follow").h(23).flex_none().pl(14).pr(8).gap(6).items_center().cursor_pointer()
       .hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.pickRepo(null, cx))
@@ -1328,7 +1330,34 @@ export default class WorkspaceMod extends View {
     this.workspace.init(_props, cx);
   }
 
-  render(cx) { return this.role ? this.role.render(cx) : this.workspace.render(cx); }
+  // A render that throws used to leave Herdr's red "could not be re-rendered" banner with no
+  // way to learn what broke: Herdr keeps only the message, and the throw never reached a log.
+  // This writes the failure where it can be read afterwards — shared state as
+  // `ac-workspace.error`, and the last line of `<appHome>/ac-workspace-error.log` — then draws
+  // the panel's place with the message and stack, so the next one names its own line.
+  // Reach the record without touching the window:
+  //   herdr-app do mod.open --name ac-workspace  (the panel shows it), or
+  //   python3 -c 'import json;print(json.load(open("shared.json"))["ac-workspace.error"])',
+  render(cx) {
+    if (this.role) return this.role.render(cx);
+    try { return this.workspace.render(cx); }
+    catch (e) {
+      const stack = String(e?.stack ?? e);
+      const record = { at: new Date().toISOString(), message: String(e?.message ?? e), stack };
+      if (!checking()) {
+        try { setShared("ac-workspace.error", record); } catch {}
+        // A file too: shared state is easy to overwrite, a log's last line is not.
+        try { writeTextFile(`${appHome()}/ac-workspace-error.log`, `${record.at}\n${record.message}\n${stack}\n`, null).catch(() => {}); } catch {}
+      }
+      return v_flex().size_full().p(12).gap(8).bg(theme().background).text_color(theme().foreground)
+        .child(div().text_size(12.5).font_semibold().text_color(theme().ansi1).child("ac-workspace could not render"))
+        .child(div().text_size(12).child(record.message))
+        .child(div().flex_1().min_h(0).overflow_y_scrollbar()
+          .child(TextView.markdown("ac-workspace-error", "```\n" + stack + "\n```").selectable(true).scrollable(false).text_size(11)))
+        .child(div().text_size(10.5).text_color(theme().dim)
+          .child(`Also in shared state as ac-workspace.error, and appended to ${appHome()}/ac-workspace-error.log`));
+    }
+  }
 
   async close(cx) {
     if (this.role) return;

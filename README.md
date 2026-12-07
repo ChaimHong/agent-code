@@ -134,3 +134,50 @@ To publish changes:
 ```
 
 It checks every mod, runs the unit test, reloads the mods, refreshes `preview.png` from the running Herdr window, syncs keys, commits and pushes. Republishing the preview requires the `agent-code` layout to be the active Herdr layout when the script runs.
+
+## Debugging a mod that misbehaves (read this first)
+
+Three traps cost real hours here; all of them look like "the code I wrote did nothing".
+
+**1. `mods/` is symlinked, and Herdr's watcher does not follow symlinks.** Editing a file
+under this repo does *not* hot-reload the running window. `herdr-app check` passing proves
+the file is *valid*, not that the window is *running it*. After every change:
+
+```sh
+./reload.sh          # switches layouts and back, forcing each mod to re-init()
+```
+
+Symptom it was forgotten: you change a colour or add a button, take a screenshot, and the
+old UI is still there. Before concluding "my change is broken", check that it is even loaded.
+
+**2. A `null` child kills the whole panel.** `children([])` throws
+`child(value) expects an element, a string, or an entity from cx.new(Class, props)` on a
+`null`/`undefined` child, and the entire render fails. All the person sees is Herdr's red
+"This view could not be re-rendered; showing the last version that worked" — for one frame,
+cleared by the next successful render. That transient banner is the tell.
+
+Always `children(list.filter(Boolean))` when any element may answer `null`. Also never call
+`cx.notify()` during render, and never start a host call there.
+
+**3. The red banner never says what threw.** So `WorkspaceMod.render()` wraps the real
+render in try/catch and, on throw, writes `{at, message, stack}` to shared state
+`ac-workspace.error` and to `<appHome>/ac-workspace-error.log`, then draws an error page with
+the selectable stack in place of the panel. Reading it:
+
+```sh
+cat ~/.config/herdr-app/ac-workspace-error.log
+```
+
+The stack names `main.js?v=NN:line:col` — the exact throw site. Copy this try/catch shape into
+any other mod that shows the banner; without it the banner is a dead end.
+
+**Method notes that saved time:**
+
+- Verify a UI claim with `herdr-app shot /tmp/x.png` then read the PNG. Crop with
+  `python3 -c 'from PIL import Image; Image.open("/tmp/x.png").crop((a,b,c,d)).save("/tmp/y.png")'`
+  — full-window shots are too small to read a 10px button.
+- A whole-layout swap (`layout.switch`) forces every mod to re-init, which is also the only
+  reliable way to prove a render bug is gone rather than merely not-yet-triggered.
+- To reproduce a panel state without a mouse (osascript needs Accessibility permission it may
+  not have), temporarily call the opening method from a timer in `init` and reload — then
+  remove it. Never leave such a call in.
