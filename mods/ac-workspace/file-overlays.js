@@ -1,0 +1,185 @@
+// The Files view's own overlays, opened as overlays of this mod with props { role }:
+//   role: "file-name"  -> the new file / new folder / rename name dialog
+//   role: "file-menu"  -> the tree row's right-click menu
+// They run the change and then tell the live workspace to refresh via `run`, so
+// the tree, the open tabs and the disk stay in step.
+import { div, svg } from "gpui-kit";
+import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { props, closeOverlay, openOverlay, theme, run, notify } from "herdr";
+import { nameOf, joinPath } from "./tree.js";
+import { checkName, createEntry, renameEntry } from "./file-actions.js";
+
+const ICON = (name) => `mods/ac-workspace/icons/${name}.svg`;
+
+function tell(event) {
+  run("ac-workspace.fileevent:" + JSON.stringify(event));
+}
+
+// ---- the name dialog
+
+export class FileName {
+  init(cx) {
+    const p = props() ?? {};
+    this.action = p.action; // "new-file" | "new-folder" | "rename"
+    this.parent = p.parent; // folder the item sits in (rename: its current parent)
+    this.from = p.path; // rename: the full old path
+    this.on = p.on ?? null;
+    const value = this.action === "rename" ? (p.name ?? "") : "";
+    this.input = InputState.new({ value });
+    this.input.on("change", (_e, cx) => { this.error = null; cx.notify(); });
+    this.input.on("submit", (_e, cx) => this.confirm(cx));
+    this.handle = cx.focus_handle();
+    if (value) this.input.set_selected_range({ start: 0, end: value.length });
+    this.input.focus();
+    cx.timer.after(500, () => this.input.focus());
+  }
+
+  confirm(cx) {
+    if (this.busy) return;
+    const p = props() ?? {};
+    const name = this.input.value().trim();
+    const problem = checkName(name);
+    if (problem) { this.error = problem; cx.notify(); return; }
+    const path = joinPath(this.parent, name);
+    if (this.action === "rename" && path === this.from) { closeOverlay(p.overlay); return; }
+    this.busy = true; this.error = null; cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        if (this.action === "rename") {
+          await renameEntry(this.from, path, this.on);
+          tell({ op: "rename", from: this.from, path, parent: this.parent, on: this.on });
+        } else {
+          const isDir = this.action === "new-folder";
+          await createEntry(path, isDir, this.on);
+          tell({ op: "new", path, parent: this.parent, dir: isDir, on: this.on });
+        }
+        closeOverlay(p.overlay);
+      } catch (e) {
+        this.busy = false;
+        this.error = String(e?.message ?? e);
+        cx.notify();
+      }
+    });
+  }
+
+  render() {
+    const t = theme(), a = this.action;
+    const title = a === "rename" ? "Rename" : a === "new-folder" ? "New folder" : "New file";
+    const label = a === "rename" ? "New name" : "Name";
+    const button = (id, text, primary, action) => h_flex().id(id).h(32).px(14).items_center().rounded(8).border_1()
+      .border_color(primary ? t.solid : t.input).bg(primary ? t.solid : t.raised)
+      .text_color(primary ? t.solid_foreground : t.foreground).text_size(12.5).font_medium().cursor_pointer()
+      .hover((s) => s.opacity(0.88)).on_click(action).child(text);
+    return v_flex().id("ws-file-name").track_focus(this.handle).size_full().min_h(0).p(18)
+      .bg(t.popover).text_color(t.foreground).text_size(12.8)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") closeOverlay(props().overlay);
+        else return;
+        cx.stop_propagation();
+      })
+      .child(h_flex().items_center()
+        .child(div().flex_1().text_size(15).font_semibold().child(title))
+        .child(div().text_size(11).text_color(t.dim).child("Esc")))
+      .child(div().pt(8).pb(2).text_size(11.5).text_color(t.dim)
+        .child(`In ${props()?.parentLabel ?? nameOf(this.parent) ?? this.parent}`))
+      .child(div().pt(12).pb(6).text_size(11.5).text_color(t.dim).child(label))
+      .child(Input.new(this.input).h(36).px(10).rounded(9).border_1().border_color(t.input)
+        .bg(t.background).text_size(12.8).text_color(t.foreground))
+      .when(Boolean(this.error), (el) => el.child(div().pt(10).text_size(12).text_color(t.ansi1).child(this.error)))
+      .child(div().flex_1())
+      .child(h_flex().pt(16).gap(8).justify_end()
+        .child(button("wsfn-cancel", "Cancel", false, () => closeOverlay(props().overlay)))
+        .child(button("wsfn-ok", this.busy ? "Working…" : (a === "rename" ? "Rename" : "Create"), true, (_e, cx) => this.confirm(cx))));
+  }
+}
+
+// ---- the right-click menu
+
+function items(target) {
+  const tg = target ?? {};
+  const atDir = Boolean(tg.dir);
+  return [
+    { id: "new-file", label: "New File…", icon: "file-plus" },
+    { id: "new-folder", label: "New Folder…", icon: "folder-plus" },
+    { sep: true },
+    { id: "rename", label: "Rename…", icon: "rename" },
+    { id: "copy", label: "Copy Path", icon: "copy" },
+    { sep: true },
+    { id: "delete", label: "Delete", icon: "trash", danger: true },
+  ];
+}
+
+export class FileMenu {
+  init(cx) {
+    const p = props() ?? {};
+    this.target = p.target ?? {};
+    this.items = items(this.target);
+    this.at = -1;
+    this.handle = cx.focus_handle();
+    this.handle.focus();
+  }
+
+  openName(action, cx) {
+    const p = props() ?? {}, tg = this.target;
+    closeOverlay(p.overlay);
+    openOverlay({ mod: "ac-workspace", kind: "dialog", width: 400, height: 230,
+      props: { role: "file-name", action, parent: tg.parent, path: tg.path, name: tg.name,
+        on: p.on ?? null, root: p.root, parentLabel: tg.parentLabel } });
+  }
+
+  remove(cx) {
+    const p = props() ?? {}, tg = this.target;
+    closeOverlay(p.overlay);
+    const event = { op: "delete", path: tg.path, parent: tg.parent, on: p.on ?? null };
+    openOverlay({ mod: "confirm", kind: "dialog", width: 420, height: 190, props: {
+      title: `Delete ${nameOf(tg.path)}?`,
+      detail: tg.dir ? "This removes the folder and everything inside it from disk." : "This removes the file from disk.",
+      command: { name: `ac-workspace.filedelete:${JSON.stringify(event)}` },
+    } });
+  }
+
+  choose(i, cx) {
+    const it = this.items[i], p = props() ?? {}, tg = this.target;
+    if (!it || it.sep || this.busy) return;
+    if (it.id === "new-file") return this.openName("new-file", cx);
+    if (it.id === "new-folder") return this.openName("new-folder", cx);
+    if (it.id === "rename") return this.openName("rename", cx);
+    if (it.id === "copy") {
+      cx.write_to_clipboard(tg.path);
+      closeOverlay(p.overlay);
+      notify({ title: "Path copied", body: tg.path, level: "success", timeout: 2000 });
+      return;
+    }
+    if (it.id === "delete") return this.remove(cx);
+  }
+
+  move(step) {
+    const n = this.items.length;
+    for (let k = 1; k <= n; k++) {
+      const i = (this.at + step * k + n * 2) % n;
+      if (!this.items[i].sep) { this.at = i; return; }
+    }
+  }
+
+  render(cx) {
+    const t = theme();
+    return v_flex().id("ws-file-menu").track_focus(this.handle).w_full().min_h(0).p(5)
+      .bg(t.popover).text_size(12.8)
+      .on_key_down((e, cx) => {
+        if (e.key === "down") this.move(1);
+        else if (e.key === "up") this.move(-1);
+        else if (e.key === "enter") this.choose(this.at, cx);
+        else if (e.key === "escape") closeOverlay(props().overlay);
+        else return;
+        cx.stop_propagation(); cx.notify();
+      })
+      .children(this.items.map((it, i) => it.sep
+        ? div().mx(7).my(4).h(1).flex_none().bg(t.border)
+        : h_flex().id(`wsm-${i}`).h(30).flex_none().px(8).gap(9).rounded(7).items_center().cursor_pointer()
+          .text_color(it.danger ? t.ansi1 : t.foreground)
+          .when(i === this.at, (el) => el.bg(t.selected)).hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => this.choose(i, cx))
+          .child(svg(ICON(it.icon)).size(14).flex_none().text_color(it.danger ? t.ansi1 : t.muted))
+          .child(div().flex_1().min_w(0).truncate().child(it.label))));
+  }
+}

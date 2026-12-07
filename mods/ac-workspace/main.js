@@ -4,11 +4,14 @@
 // is the vendored git-graph column in graph/, whose pressed commit spreads its files out under it.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Editor, EditorState, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
-import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, notify, nextCommand, checking, props, shared, setShared, openOverlay, spaces } from "herdr";
+import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, notify, nextCommand, checking, props, shared, setShared, openOverlay, pickFolder, spaces } from "herdr";
 import { location, placeKey, gitError, needsEditor, tokenize, familyOf } from "./model.js";
 import { STORE, readBuckets, loadBucket, saveBucket } from "./store.js";
 import * as git from "./git.js";
+import { syncOf } from "./graph/repos.js";
 import { listFolder, joinPath, nameOf, dirOf } from "./tree.js";
+import { FileName, FileMenu } from "./file-overlays.js";
+import { removeEntry } from "./file-actions.js";
 import { Graph, graphHooks, KEYS } from "./graph/graph.js";
 import { perform, openDialog } from "./graph/act.js";
 import GraphRole from "./graph/role.js";
@@ -52,7 +55,10 @@ class Workspace extends View {
     const saved = this.adopt(this.space);
     this.view = saved.view; this.sidebar = saved.sidebar; this.split = saved.split; this.folds = saved.folds;
     this.diffSplit = saved.diffSplit; this.historyHeight = saved.historyHeight || null;
-    this.tabs = saved.tabs; this.active = saved.active;
+    this.tabs = saved.tabs; this.active = saved.active; this.picked = saved.picked ?? null;
+    // Source control's repository list: scanned folders and each repository's git status.
+    this.repos = []; this.repoStatus = {}; this.scanning = false;
+    this.filesRoot = null;
     this.handle = cx.focus_handle();
     // One list drives both lines of an aligned diff, so it keeps one scroll handle: jumping to
     // the first changed row moves the pair into view without the two sides drifting apart.
@@ -67,8 +73,6 @@ class Workspace extends View {
     this.map = null;
     this.busy = "";
     this.note = null;
-    // The current branch's sync state for the Source control Pull/Push buttons.
-    this.sync = { branch: null, head: null, upstream: null, ahead: 0, behind: 0, gone: false, remotes: [] };
     // A git action (commit here, or pull/push from the graph) stamps this; refresh our view too.
     this.seenChange = shared(KEYS.changed);
     // What the tab bar's view buttons light up, and what a press there asks for (its
@@ -99,6 +103,8 @@ class Workspace extends View {
         else if (what === "open") { if (arg) this.openFile(arg, cx); }
         // A file under a commit in the history, opened as a diff tab in the editor.
         else if (what === "diff") { try { this.openDiff(JSON.parse(arg), cx); } catch { /* a malformed press */ } }
+        else if (what === "fileevent") { try { this.fileEvent(JSON.parse(arg), cx); } catch { /* a malformed press */ } }
+        else if (what === "filedelete") { try { this.deleteEntry(JSON.parse(arg), cx); } catch { /* a malformed press */ } }
         else continue;
         cx.notify();
       }
@@ -116,7 +122,7 @@ class Workspace extends View {
   adopt(id) { return loadBucket(this.buckets, id); }
 
   keep() {
-    saveBucket(this.buckets, this.space, { view: this.view, sidebar: this.sidebar, split: this.split, diffSplit: this.diffSplit, folds: this.folds, historyHeight: this.historyHeight, tabs: this.tabs, active: this.active });
+    saveBucket(this.buckets, this.space, { view: this.view, sidebar: this.sidebar, split: this.split, diffSplit: this.diffSplit, folds: this.folds, historyHeight: this.historyHeight, tabs: this.tabs, active: this.active, picked: this.picked });
     try { localStorage.setItem(STORE, JSON.stringify(this.buckets)); } catch {}
   }
 
@@ -129,12 +135,12 @@ class Workspace extends View {
     const saved = this.adopt(this.space);
     this.view = saved.view; this.sidebar = saved.sidebar; this.split = saved.split; this.folds = saved.folds;
     this.diffSplit = saved.diffSplit; this.historyHeight = saved.historyHeight || null;
-    this.tabs = saved.tabs; this.active = saved.active;
+    this.tabs = saved.tabs; this.active = saved.active; this.picked = saved.picked ?? null;
+    this.repos = []; this.repoStatus = {}; this.scannedKey = null; this.repoSkipped = false;
     // Different space, different diffs: a key reused here must still jump to its first change.
     this.jumpedTabs.clear();
     setShared("ac-workspace.view", this.view);
     this.selected = null; this.expanded = new Set(); this.folders = new Map();
-    this.sync = { branch: null, head: null, upstream: null, ahead: 0, behind: 0, gone: false, remotes: [] };
     this.nextAt = 0;
     cx.spawn(async (cx) => this.openActive(cx));
     // No cx.notify() here: render() calls switchSpace() during the render phase, and a
@@ -159,6 +165,10 @@ class Workspace extends View {
   // ---- where the tab works
 
   place() { return location(); }
+  // The repository the Source control view works in: the picked one when set, else
+  // whatever repository the focused folder belongs to. Files keeps using `place()`.
+  repoPlace() { return this.picked ?? this.place(); }
+
   // Its folder moved: everything read for the old one goes at once, and the new one is read
   // from the timer, so render() starts no work of its own.
   placeState(cx) {
@@ -168,10 +178,83 @@ class Workspace extends View {
       this.map = key;
       this.changes = []; this.root = null; this.hasHead = false; this.error = null; this.limited = false;
       this.folders = new Map(); this.expanded = new Set(); this.selected = null;
-      this.sync = { branch: null, head: null, upstream: null, ahead: 0, behind: 0, gone: false, remotes: [] };
-      this.ready = false; this.nextAt = 0;
+        this.ready = false; this.nextAt = 0;
+      // A picked repository follows its space, not the focused folder; leaving the
+      // folder still scans the repository list for that folder anew.
+      this.repos = []; this.repoStatus = {};
     }
     return p;
+  }
+
+  // Pick a repository from the Source control list (or "Follow folder" to clear it).
+  // Changes and History read from here; Files does not. The choice is kept per space.
+  pickRepo(picked, cx) {
+    this.picked = picked && typeof picked.cwd === "string" ? { cwd: picked.cwd, on: picked.on ?? null } : null;
+    this.keep();
+    // Files keeps its tree: only what Source control reads comes back empty.
+    this.root = null; this.changes = []; this.hasHead = false; this.error = null; this.limited = false;
+    this.selected = null; this.ready = false; this.nextAt = 0;
+    this.scannedKey = null; this.repos = []; this.repoStatus = {};
+    this.graph.folder = this.picked?.cwd ?? null;
+    this.graph.on = this.picked?.on ?? null;
+    this.graph.opened = null;
+    this.graph.refresh(cx, true);
+    this.scanRepos(cx, true);
+    this.refresh(cx, true);
+    cx.notify();
+  }
+
+  // The one refresh: the repository list (folders and every row's status) and, under it, the
+  // pinned repository's changed files. The history reads itself (its .git watch) but a failed
+  // read leaves it stale, so it is asked too.
+  refreshAll(cx) {
+    this.repos = []; this.repoStatus = {}; this.scannedKey = null;
+    this.scanRepos(cx, true);
+    this.nextAt = 0;
+    this.refresh(cx, true);
+    this.graph.refresh(cx, true);
+    cx.notify();
+  }
+
+  // The repository list: the focused folder itself and its Git children, three levels down.
+  // Read one status per found repository; rows arrive as each call finishes.
+  scanRepos(cx, force = false) {
+    const p = this.place(), key = placeKey(p);
+    if (!force && (this.scanning === key || this.scannedKey === key)) return;
+    this.scanning = key;
+    // A person's home folder (and /, /Users) is too big to walk, and on macOS walking it asks
+    // for Documents and Downloads. The list says so instead of searching, and still shows the
+    // repository the panel pinned.
+    this.repoSkipped = !git.shouldScan(p.cwd, p.on);
+    cx.spawn(async (cx) => {
+      try {
+        const root = await git.repository(p.cwd, p.on);
+        // The folder itself when it is a repository, then what `find` finds below it.
+        const found = this.repoSkipped ? [] : await git.scanRepositories(root ?? p.cwd, p.on);
+        const repos = root ? [{ path: root, name: nameOf(root) ?? root, group: "" }, ...found.filter((r) => r.path !== root)] : [...found];
+        // A pinned repository outside this folder still belongs in the list: it is what the
+        // Changes and History beside it are reading.
+        if (this.picked && !repos.some((r) => r.path === this.picked.cwd)) {
+          repos.unshift({ path: this.picked.cwd, name: nameOf(this.picked.cwd) ?? this.picked.cwd, group: "", pinned: true });
+        }
+        if (this.scanning !== key) return;
+        this.repos = repos; this.scannedKey = key; this.repoError = null;
+        cx.notify();
+        const statuses = {};
+        for (const bucket of [{ on: p.on, repos: repos.filter((r) => !r.pinned) },
+                              { on: this.picked?.on ?? null, repos: repos.filter((r) => r.pinned) }]) {
+          if (!bucket.repos.length) continue;
+          Object.assign(statuses, await git.readRepositoryRows(bucket.repos.map((r) => r.path), bucket.on));
+        }
+        if (this.scanning !== key) return;
+        this.repoStatus = statuses;
+      } catch (e) {
+        if (this.scanning === key) this.repoError = String(e?.message ?? e);
+      } finally {
+        if (this.scanning === key) this.scanning = null;
+        cx.notify();
+      }
+    });
   }
 
   // ---- reading
@@ -182,6 +265,9 @@ class Workspace extends View {
     const p = this.place();
     if (placeKey(p) !== this.map) return this.refresh(cx, true);
     if (this.view !== "files" && this.view !== "changes") return;
+    // The list follows the focused folder; a picked repository keeps its own source.
+    // One scan per folder and machine; the Refresh button and a new pin ask for another.
+    if (this.scannedKey !== placeKey(p)) this.scanRepos(cx);
     // Nothing is read until the workspace has something to show; after that, not while the
     // window is in the background.
     if (this.ready && window()?.active === false) return;
@@ -190,34 +276,42 @@ class Workspace extends View {
   }
 
   refresh(cx, force = false) {
-    const p = this.place(), key = placeKey(p);
+    const p = this.place(), key = placeKey(this.repoPlace());
     // Nothing to read without a folder: said once, and no Git call is made for it.
     if (!p.cwd) { this.error = "No folder: focus a terminal in a repository."; this.ready = true; this.reading = false; return; }
-    if (key !== this.map || !this.map) {
-      this.map = key; this.root = null; this.changes = []; this.hasHead = false; this.error = null; this.limited = false;
+    // Files keeps the tree it already lists; only Source control's read starts over.
+    const used = this.repoPlace();
+    const filesKey = placeKey(p);
+    if (filesKey !== this.map) {
+      this.map = filesKey; this.root = null; this.filesRoot = null; this.changes = []; this.hasHead = false; this.error = null; this.limited = false;
       this.folders = new Map(); this.expanded = new Set(); this.selected = null;
-      this.ready = false;
-      this.watch(p, key, cx);
+      this.ready = false; this.nextAt = 0;
+      this.repos = []; this.repoStatus = {}; this.scannedKey = null; this.repoSkipped = false;
+      this.watch(p, filesKey, cx);
     }
+    if (this.repoKey !== key) { this.repoKey = key; this.root = null; this.changes = []; this.ready = false; }
     if (this.reading) return;
     this.reading = true;
     this.nextAt = Date.now() + 10000;
-    const on = p.on;
+    const on = used.on, map = this.map;
     cx.spawn(async (cx) => {
       try {
-        const root = await git.repository(p.cwd, on);
-        if (this.map !== key) return;
+        // Files reads the focused folder's repository; Source control reads the picked one,
+        // which falls back to that same repository when nothing is picked.
+        const folderRoot = await git.repository(p.cwd, on);
+        if (map !== this.map || placeKey(this.repoPlace()) !== key) return;
+        this.filesRoot = folderRoot;
+        const root = this.picked ? this.picked.cwd : folderRoot;
         this.root = root;
-        if (!root) { this.error = "Not a Git repository."; this.changes = []; this.ready = true; return; }
+        if (!root) { this.error = "Select a repository below, or focus a terminal in one."; this.changes = []; this.ready = true; return; }
         this.error = null;
         const read = await git.readChanges(root, on);
-        if (this.map !== key) return;
+        if (map !== this.map || placeKey(this.repoPlace()) !== key) return;
         this.changes = read.files; this.hasHead = read.hasHead; this.limited = read.limited;
         this.ready = true;
-        if (this.map === key) this.sync = await git.readSync(root, on).catch(() => this.sync);
-        if (this.map === key && this.view === "files") this.loadFolder(root, key, cx);
+        if (map === this.map && this.view === "files" && folderRoot) this.loadFolder(folderRoot, map, cx);
       } catch (e) {
-        if (this.map === key) { this.error = String(e?.message ?? e); this.ready = true; }
+        if (map === this.map) { this.error = String(e?.message ?? e); this.ready = true; }
       } finally {
         // Always: a read that landed after the folder moved must not keep the next one waiting.
         this.reading = false;
@@ -465,7 +559,7 @@ class Workspace extends View {
   }
 
   async commit(cx) {
-    const message = this.commitInput.value().trim(), root = this.root, on = this.place().on;
+    const message = this.commitInput.value().trim(), root = this.root, on = this.repoPlace().on;
     if (!message || !root || this.busy) return;
     this.busy = "Committing…";
     cx.notify();
@@ -490,25 +584,71 @@ class Workspace extends View {
     });
   }
 
-  // Source control's Pull / Push buttons. Both go through the graph's own action chain:
-  // a confirm dialog (Push also picks the remote), stale-repo checks, a toast, and a refresh
-  // of the history and this view. Pull stays fast-forward-only, as the graph's menu does.
-  syncAction(kind, cx) {
-    const root = this.root, s = this.sync;
-    if (!root || this.busy || !s.remotes.length) return;
-    const ctx = { root, on: this.place().on, current: s.branch, head: s.head, branches: s.branch ? [s.branch] : [], remotes: s.remotes };
-    let action;
-    if (kind === "pull") {
-      if (!s.upstream || s.gone) { this.note = "No upstream to pull from. Push first to set one."; cx.notify(); return; }
-      action = { type: "pull", upstream: s.upstream };
-    } else {
-      if (!s.branch) { this.note = "No local branch to push (detached HEAD)."; cx.notify(); return; }
-      action = { type: "push", name: s.branch };
-    }
+  // A repository row's Pull / Push, for that row's repository (`path`), which may not be the
+  // one the panel has pinned. Both go through the graph's own action chain: a confirm dialog
+  // (Push also picks the remote), stale-repo checks, a toast, and a refresh of the history and
+  // this view. Pull stays fast-forward-only, as the graph's menu does.
+  syncRepository(path, kind, st, cx) {
+    if (!path || this.busy) return;
+    const remotes = st?.remotes ?? [];
+    if (!st || !st.branch || st.error || st.detached) return;
+    if (kind === "pull" ? (!st.upstream || st.gone) : !remotes.length) return;
+    const on = this.repoPlace().on;
+    const ctx = { root: path, on, current: st.branch, head: st.head, branches: [st.branch], remotes };
+    const action = kind === "pull" ? { type: "pull", upstream: st.upstream } : { type: "push", name: st.branch };
     // The dialog calls perform on confirm; perform stamps KEYS.changed, which our poll
     // watches, so both the history and this Source control list refresh themselves.
     if (openDialog(action, ctx)) return;
     cx.spawn(async (cx) => { await perform(action, {}, ctx); });
+  }
+
+  // ---- file changes (new / rename / delete), reported by the Files view's overlays
+
+  // A change under root: drop the parent's cached listing and read it again. A
+  // new file also gets a tab; a new folder is expanded so its child shows.
+  fileEvent(ev, cx) {
+    if (!ev || !this.map) return;
+    const parent = ev.parent, key = this.map;
+    this.folders.delete(parent);
+    this.loadFolder(parent, key, cx);
+    if (ev.op === "rename") {
+      // An open file that was renamed keeps its tab, now pointing at the new path.
+      const from = ev.from, to = ev.path;
+      for (const tab of this.tabs) if (tab.kind === "file" && tab.path === from) {
+        tab.path = to;
+        const fresh = `file:${tab.on ?? ""}:${to}`;
+        if (this.active === tab.key) this.active = fresh;
+        tab.key = fresh;
+      }
+    }
+    if (ev.op === "new") {
+      if (ev.dir) { this.expanded.add(ev.path); this.loadFolder(ev.path, key, cx); }
+      else this.openFile(ev.path, cx);
+    }
+    this.selected = this.filesRoot && ev.path.startsWith(this.filesRoot) ? ev.path.slice(this.filesRoot.length + 1) : null;
+    this.keep();
+    cx.notify();
+  }
+
+  deleteEntry(ev, cx) {
+    if (!ev) return;
+    cx.spawn(async (cx) => {
+      try {
+        await removeEntry(ev.path, ev.on ?? null);
+        const parent = ev.parent;
+        // Close any tabs that pointed at the deleted file or something inside it.
+        const gone = this.tabs.filter((t) => t.kind === "file" && (t.path === ev.path || t.path.startsWith(ev.path + "/")));
+        for (const t of gone) this.closeTab(t.key, cx);
+        this.folders.delete(parent);
+        this.loadFolder(parent, this.map, cx);
+        if (this.selected && joinPath(this.filesRoot ?? "", this.selected).startsWith(ev.path)) this.selected = null;
+        notify({ title: "Deleted", body: nameOf(ev.path), level: "success", timeout: 2500 });
+        this.keep();
+      } catch (e) {
+        notify({ title: "Couldn't delete", body: String(e?.message ?? e), level: "error" });
+      }
+      cx.notify();
+    });
   }
 
   // ---- the tree
@@ -525,7 +665,7 @@ class Workspace extends View {
 
   // Clicking a file in Source control or History reveals it in the tree.
   reveal(path, cx) {
-    const root = this.root;
+    const root = this.filesRoot;
     if (root) {
       for (const dir of ancestorsOf(root, path)) { this.expanded.add(dir); this.loadFolder(dir, this.map, cx); }
     }
@@ -549,22 +689,130 @@ class Workspace extends View {
       .tooltip(label).accessibility_label(label).on_click(action).child(svg(ICON(icon)).size(13));
   }
 
-  syncButton(id, icon, label, kind, count, t) {
-    const on = Boolean(this.root) && this.sync.remotes.length > 0 && !this.busy;
+  // Source control's repository list, above the commit box: the focused folder and every Git
+  // repository up to three levels below it, each row its branch and what is uncommitted. A
+  // press pins Changes and History to that repository; "Follow folder" lets go of it again.
+  repositoryList(t, cx) {
+    const open = this.folds?.repos !== false;
+    const p = this.place(), picked = this.picked, repos = this.repos ?? [];
+    const current = picked?.cwd ?? this.root;
+    const trail = h_flex().flex_none().gap(1).items_center()
+      .child(this.iconButton("ws-repo-add", "folder-plus", "Open folder…", (_e, cx) => this.pickRepositoryFolder(cx)))
+      .child(this.iconButton("ws-repo-refresh", "refresh", "Refresh", (_e, cx) => this.refreshAll(cx)));
+    const heading = h_flex().id("ws-sec-repos").h(24).flex_none().px(10).gap(5).items_center()
+      .child(svg(ICON(`chevron-${open ? "down" : "right"}`)).size(10).flex_none().text_color(t.dim))
+      .child(div().text_size(11).font_semibold().text_color(t.muted).child(`Repositories${repos.length ? `  ${repos.length}` : ""}`))
+      .child(div().flex_1())
+      .child(trail);
+    const row = (r) => {
+      const here = r.path === current, label = r.path === p.cwd ? "." : (r.group ? `${r.group}/${r.name}` : r.name);
+      const st = this.repoStatus?.[r.path], sync = syncOf(st, null);
+      const counts = st && !st.error && ["ahead", "behind", "diverged"].includes(sync.kind);
+      // A repository whose status hasn't been read yet says so, rather than showing nothing.
+      const detail = !st ? "…" : st.error ? "!" : st.detached ? "detached" : (st.branch ?? "no commits");
+      return h_flex().id(`ws-repo-${r.path}`).h(23).flex_none().pl(14).pr(8).gap(6).items_center().cursor_pointer()
+        .when(here, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
+        .tooltip(r.path).on_click((_e, cx) => this.pickRepo({ cwd: r.path, on: p.on ?? null }, cx))
+        .child(svg(ICON("folder")).size(12).flex_none().text_color(here ? t.accent : t.muted))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(here ? t.accent : t.foreground).child(label))
+        .when(Boolean(st?.dirty), (e) => e.child(div().size(6).rounded(3).flex_none().bg(t.blocked)).child(div().text_size(10.5).text_color(t.blocked).child(String(st.dirty))))
+        .when(Boolean(counts && st.ahead > 0), (e) => e.child(div().text_size(10.5).text_color(t.ansi2).child(`\u2191${st.ahead}`)))
+        .when(Boolean(counts && st.behind > 0), (e) => e.child(div().text_size(10.5).text_color(t.ansi1).child(`\u2193${st.behind}`)))
+        .child(div().flex_none().max_w(140).truncate().text_size(10.5).text_color(st?.error ? t.ansi1 : t.muted).child(detail))
+        .when(Boolean(open), (e) => e.children([
+          this.rowSyncButton(r.path, "pull", st, t),
+          this.rowSyncButton(r.path, "push", st, t),
+        ]));
+    };
+    const follow = h_flex().id("ws-repo-follow").h(23).flex_none().pl(14).pr(8).gap(6).items_center().cursor_pointer()
+      .hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.pickRepo(null, cx))
+      .child(svg(ICON("refresh")).size(11).flex_none().text_color(t.muted))
+      .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.muted).child("Follow the focused folder"));
+    const empty = !repos.length;
+    return v_flex().flex_none().border_b(1).border_color(t.border)
+      .child(heading)
+      .when(open, (e) => e
+        .child(v_flex().id("ws-repos").flex_none().h(Math.min(160, repos.length * 23 + 4)).overflow_y_scrollbar().pb(2)
+          .children(repos.map(row))
+          .when(empty, (el) => el.child(div().px(14).py(6).text_size(11).text_color(t.dim).child(this.scanning
+            ? "Searching for repositories…"
+            : this.repoSkipped ? "This folder is too big to search. Open a repository below."
+            : "No Git repository here, up to three folders down.")))))
+      .when(open && Boolean(picked), (e) => e.child(follow));
+  }
+
+  // A folder picked from the system's picker joins the list, pinned as the repository in use.
+  pickRepositoryFolder(cx) {
+    cx.spawn(async (cx) => {
+      const folder = await pickFolder({ prompt: "Open a Git repository" }).catch(() => null);
+      if (!folder) return;
+      const on = this.place().on ?? null;
+      const root = await git.repository(folder, on);
+      if (!root) { this.note = `${nameOf(folder) ?? folder} isn't a Git repository.`; cx.notify(); return; }
+      if (!this.repos.some((r) => r.path === root)) this.repos = [...this.repos, { path: root, name: nameOf(root) ?? root, group: "" }];
+      const statuses = await git.readRepositoryRows([root], on);
+      this.repoStatus = { ...this.repoStatus, ...statuses };
+      this.pickRepo({ cwd: root, on }, cx);
+    });
+  }
+
+  // A repository row's own Pull / Push. `path` names the repository, so a press never depends
+  // on which one the panel happens to have pinned: the row's repository is what moves.
+  rowSyncButton(path, kind, st, t) {
+    if (!st || st.error || st.detached) return null;
+    const ahead = st.ahead ?? 0, behind = st.behind ?? 0;
+    const label = !st.upstream
+      ? (st.hasRemote ? `Push ${st.branch}` : "No remote to push to")
+      : kind === "pull" ? (behind ? `Pull ${behind} behind` : `Pull ${st.branch}`) : (ahead ? `Push ${ahead} ahead` : `Push ${st.branch}`);
+    const count = kind === "pull" ? behind : ahead;
+    // Pull needs an upstream that still exists; Push needs a branch and somewhere to send it.
+    const on = Boolean(st.branch) && (kind === "pull" ? Boolean(st.upstream) && !st.gone : st.hasRemote);
     const countColor = kind === "pull" ? t.ansi1 : t.ansi2;
-    return div().id(id).h(22).flex_none().flex().items_center().justify_center().px(4).gap(2).rounded(5)
+    return div().id(`ws-repo-${kind}-${path}`).h(20).flex_none().flex().items_center().justify_center().px(3).gap(2).rounded(5)
       .text_color(on ? (count > 0 ? countColor : t.muted) : t.dim)
       .when(on, (e) => e.hover((s) => s.bg(t.hover).text_color(t.foreground)).cursor_pointer())
       .tooltip(label).accessibility_label(label)
-      .on_click((_e, cx) => this.syncAction(kind, cx))
-      .child(svg(ICON(icon)).size(13))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => { if (on) this.syncRepository(path, kind, st, cx); })
+      .child(svg(ICON(kind === "pull" ? "fetch" : "push")).size(12))
       .when(count > 0, (e) => e.child(div().text_size(10).text_color(countColor).child(count > 99 ? "99+" : String(count))));
   }
 
+  // The folder a new item goes in: the selected row if it's a folder, else the
+  // selected file's parent, else the repository root.
+  newItemParent() {
+    const root = this.filesRoot;
+    if (!root) return null;
+    if (this.selected) {
+      const full = joinPath(root, this.selected);
+      const selectedRow = (this.folders.get(dirOf(full))?.entries ?? []).find((e) => joinPath(dirOf(full), e.name) === full);
+      if (selectedRow?.dir) return full;
+      return dirOf(full) || root;
+    }
+    return root;
+  }
+
+  openNewItem(action, cx) {
+    const parent = this.newItemParent();
+    if (!parent) return;
+    openOverlay({ mod: "ac-workspace", kind: "dialog", width: 400, height: 230,
+      props: { role: "file-name", action, parent, on: this.place().on ?? null, root: this.filesRoot, parentLabel: nameOf(parent) ?? parent } });
+  }
+
+  collapseAll(cx) {
+    this.expanded = new Set();
+    for (const key of this.folders.keys()) if (key !== this.filesRoot) this.folders.delete(key);
+    cx.notify();
+  }
+
   fileTree(t, cx) {
-    const root = this.root, key = this.map;
-    const head = this.sidebarHead(t, root ? nameOf(root) : "No folder",
-      this.iconButton("ws-tree-refresh", "refresh", "Refresh", (_e, cx) => { this.folders = new Map(); this.expanded = new Set(); this.nextAt = 0; this.refresh(cx, true); cx.notify(); }));
+    const root = this.filesRoot, key = this.map;
+    const trail = h_flex().flex_none().gap(1).items_center()
+      .child(this.iconButton("ws-new-file", "file-plus", "New File", (_e, cx) => this.openNewItem("new-file", cx)))
+      .child(this.iconButton("ws-new-folder", "folder-plus", "New Folder", (_e, cx) => this.openNewItem("new-folder", cx)))
+      .child(this.iconButton("ws-tree-refresh", "refresh", "Refresh", (_e, cx) => { this.folders = new Map(); this.nextAt = 0; this.refresh(cx, true); cx.notify(); }))
+      .child(this.iconButton("ws-collapse", "collapse-all", "Collapse Folders", (_e, cx) => this.collapseAll(cx)));
+    const head = this.sidebarHead(t, root ? nameOf(root) : "No folder", root ? trail : null);
     if (!root) {
       return v_flex().flex_1().min_h(0).child(head)
         .child(v_flex().flex_1().min_h(0).items_center().justify_center().p(16).gap(6)
@@ -592,6 +840,15 @@ class Workspace extends View {
           if (r.dir) this.toggleFolder(r.path, key, cx);
           else { this.selected = r.rel; this.openFile(r.path, cx); }
         })
+        .on_mouse_down("right", (e, cx) => {
+          cx.stop_propagation();
+          this.selected = r.rel;
+          const parent = r.dir ? r.path : dirOf(r.path) || root;
+          openOverlay({ mod: "ac-workspace", kind: "popup", at: "pointer", width: 210, height: 214,
+            props: { role: "file-menu", root, on: this.place().on ?? null,
+              target: { path: r.path, rel: r.rel, name: r.name, dir: r.dir, parent, parentLabel: nameOf(parent) ?? parent } } });
+          cx.notify();
+        })
         .child(r.dir ? svg(ICON(`chevron-${r.open ? "down" : "right"}`)).size(10).flex_none().text_color(t.dim) : div().w(10).flex_none())
         .child(svg(ICON(r.dir ? "folder" : "file")).size(12).flex_none().text_color(r.dir ? t.muted : color ?? t.dim))
         .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(r.dir ? t.foreground : color ?? t.muted).child(r.name))
@@ -613,12 +870,11 @@ class Workspace extends View {
   // give one more room than the other; both scroll when their contents don't fit.
   changesView(t, cx) {
     const files = this.changes ?? [], add = files.reduce((n, f) => n + f.add, 0), del = files.reduce((n, f) => n + f.del, 0);
-    const syncTrail = h_flex().flex_none().gap(2).items_center()
-      .child(this.syncButton("ws-pull", "fetch", this.sync.behind ? `Pull (${this.sync.behind} behind)` : "Pull", "pull", this.sync.behind, t))
-      .child(this.syncButton("ws-push", "push", this.sync.ahead ? `Push (${this.sync.ahead} ahead)` : "Push", "push", this.sync.ahead, t))
-      .child(this.iconButton("ws-changes-refresh", "refresh", "Refresh", (_e, cx) => { this.nextAt = 0; this.refresh(cx, true); }));
-    const head = this.sidebarHead(t, "Source control", syncTrail);
+    // Pull and Push belong to a repository, so each row of the list carries its own, and the
+    // one refresh on the Repositories heading reads the list and the Changes under it.
+    const head = this.sidebarHead(t, "Source control", null);
     const fold = (id) => this.folds?.[id] !== false;
+    const repoList = this.repositoryList(t, cx);
     const bar = (id, title, extra) => {
       const open = fold(id);
       return h_flex().id(`ws-sec-${id}`).h(24).flex_none().px(10).gap(5).items_center().cursor_pointer()
@@ -661,12 +917,15 @@ class Workspace extends View {
         .when(Boolean(this.note), (e) => e.child(div().px(8).py(3).text_size(10.5).text_color(t.ansi1).child(this.note))))
       .child(Scrollbar.vertical("ws-changes").absolute().inset_0());
     // The two sections share the sidebar's height: each list gets the room the drag leaves it
+    const openRepoList = this.folds?.repos !== false;
     // and scrolls when its rows don't fit. History keeps a small floor (toolbar and a few rows);
     // Changes can fold down to its heading. When either is folded, the other takes all the room.
-    const room = Math.max(90, (this.columnHeight ?? 600) - 34 - 46 - 24 - 24 - (SPLIT + 1));
+    const room = Math.max(90, (this.columnHeight ?? 600) - 34 - 46 - 24 - 24 - (SPLIT + 1)
+      - (openRepoList ? 30 + Math.min(160, (this.repos?.length ?? 0) * 23 + 4) + (this.picked ? 23 : 0) : 0));
     const clampHistory = (h) => Math.round(Math.max(120, Math.min(Math.max(120, room - 24), h)));
     const historyH = clampHistory(this.historyHeight || room * 0.45);
     return v_flex().flex_1().min_h(0).child(head)
+      .child(repoList)
       .when(changesOpen, (e) => e
         .child(commitBox)
         .child(bar("changes", `Changes${files.length ? `  ${files.length}` : ""}`, counts))
@@ -688,7 +947,7 @@ class Workspace extends View {
   openWorktreeDiff(f, cx) {
     if (!this.root) return;
     this.selected = f.path;
-    this.openDiff({ root: this.root, on: this.place().on, path: f.path, file: f, status: f.status,
+    this.openDiff({ root: this.root, on: this.repoPlace().on, path: f.path, file: f, status: f.status,
       subject: "Uncommitted changes", short: "work" }, cx);
   }
 
@@ -1006,6 +1265,9 @@ export default class WorkspaceMod extends View {
   // `_props`: the first argument shadows the `props()` import, so it is left unread.
   init(_props, cx) {
     const role = props()?.role;
+    // The Files view's own overlays: the name dialog and the row's right-click menu.
+    if (role === "file-name") { this.role = new FileName(); this.role.init(cx); return; }
+    if (role === "file-menu") { this.role = new FileMenu(); this.role.init(cx); return; }
     // The graph's own overlays (its menus, the dialogs its actions ask, its update window and
     // its settings).
     if (role) { this.role = new GraphRole(); this.role.init(_props, cx); return; }

@@ -101,5 +101,26 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
   assert.deepStrictEqual(s.loadBucket(migrated, "spaceA").tabs.map((t) => t.path), ["old.js"]);
   assert.strictEqual(s.loadBucket(migrated, "spaceA").view, "changes");
 
+  // The picked repository is per space: kept across a restart, and a malformed one drops.
+  const picker = s.blank();
+  picker.picked = { cwd: "/repo/proto", on: "vps" };
+  s.saveBucket(migrated, "spaceC", picker);
+  assert.deepStrictEqual(s.loadBucket(migrated, "spaceC").picked, { cwd: "/repo/proto", on: "vps" });
+  assert.strictEqual(s.loadBucket(migrated, "spaceB").picked, null);
+  const badPick = JSON.stringify({ v: 2, spaces: { spaceD: { picked: { cwd: 7 } } } });
+  assert.strictEqual(s.loadBucket(s.readBuckets(badPick), "spaceD").picked, null);
+
+  // A repository scan walks three levels down and reports what sits in them, the folder
+  // itself not among them (main.js puts it in front of the list).
+  const repoCode = read("graph/repos.js").replace(/^import .*$/m, "const READ = [];").replace(/^export /gm, "");
+  const r = new Function(repoCode + "\nreturn { findArgs, parseFound, depthOf };")();
+  const args = r.findArgs("/w", 3);
+  assert.deepStrictEqual(args.slice(0, 5), ["-H", "/w", "-mindepth", "1", "-maxdepth"]);
+  assert.strictEqual(args[5], "4", "three folders down, plus its .git");
+  assert.ok(args.includes("node_modules") && args.includes("Library"), "pruned folders stay pruned");
+  assert.deepStrictEqual(r.parseFound("/w", ["/w/.git", "/w/proto/.git", "/w/database/framework/.git", ""].join("\n")),
+    [{ path: "/w/proto", name: "proto", group: "" },
+     { path: "/w/database/framework", name: "framework", group: "database" }]);
+
   console.log("ok: model, tree and store");
 })();

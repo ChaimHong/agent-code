@@ -24,7 +24,16 @@
 - **侧栏 · Files**：仓库名 + 刷新；下面是目录树（文件夹懒加载展开），被 Git 改过的文件
   按状态着色并显示 `M/A/D/U`。
 - **侧栏 · Source control**（和 VSCode 一样，提交、变更、历史在同一列，自上而下）：
-  1. **提交框**：输入框 + Commit（⌘Enter 也可）；提交的是整个仓库（`git add -A`）。
+  0. **Repositories**（可折叠，标题右侧有「打开文件夹…」和**唯一的一个刷新**）：当前焦点目录**以及它下面
+     三层内**找到的所有 Git 仓库，每行「仓库名 / 未提交数 / ↑ahead ↓behind / 分支 /
+     该行自己的 ↓Pull ↑Push」。Pull/Push **只属于它那一行**，按的是那个仓库，跟面板当前
+     钉着哪个无关（置灰规则：Pull 需要上游且未 gone，Push 需要有 remote、非 detached）。
+     点一行把它固定为 Source control 读的仓库（Changes、提交、History 图一起切过去）；
+     固定后下面多一行 *Follow the focused folder* 放开。选择**按 space 记**（跨重启保留）。
+     当前文件夹本身就是仓库时，第一行显示为 `.`。Files 视图不看这个固定，始终跟着焦点目录。
+  1. **提交框**：输入框 + Commit（⌘Enter 也可）；提交的是当前选中的仓库（`git add -A`）。
+     顶部标题栏不放 Pull/Push，也不放刷新：刷新统一在 Repositories 节头（`refreshAll()`：
+     重扫列表 + 重读每行状态 + 重读 Changes + 让 History 重读）。
   2. **Changes**（可折叠，标题带 `N` 与 `+a -d`）：变更行（状态、目录变暗、文件名、
      `+n -n`），自带滚动条。
   3. 一条**可拖的横线**，上下分配 Changes 与 History 的高度；某一节折叠时另一节占满剩余空间。
@@ -61,7 +70,7 @@
 |---|---|
 | `main.js` | 工作区本体：两个视图（文件树 / 源码管理+历史）、标签栏、编辑器、提交框、分隔线拖动、读写、命令通道 |
 | `model.js` | 纯函数：工作目录定位、宽字符列宽、tab 展开、unified 行编号、左右对齐 |
-| `git.js` | git 读取：仓库根、变更列表、未提交 diff、提交详情、提交内单文件 diff |
+| `git.js` | git 读取：仓库根、变更列表、未提交 diff、提交详情、提交内单文件 diff、**仓库列表扫描**（`scanRepositories` / `readRepositoryRows`） |
 | `tree.js` | 目录列举（本地 `sh`，远端/Windows 走 PowerShell）、路径工具 |
 | `graph/` | **git-graph mod 的 vendored 拷贝**（原 `ac-git-graph`），见下 |
 | `_tests/check.cjs` | `model.js` / `tree.js` 的断言（`node mods/ac-workspace/_tests/check.cjs`） |
@@ -77,6 +86,8 @@
    `onDiff`（点了文件 → 交给工作区开 diff 标签）、`showChanges`（"Show in Changes panel" → 切到 Source control）。
    提交行的点击由 `Graph.pick()` 自己 toggle `expanded`，`listRows()` 把该文件列表插到那一行下面。
 3. `update.js` 的 `CHECK = false`：不再每天去 GitHub 查它自己的新版本（它是被嵌进来的一份）。
+4. `graph.js` 的 `location(folder, on)` 多收一个 `on`（仓库所在机器），`init` 里存 `this.on`，
+   `key()`/`refresh()` 用它。工作区把选中的仓库（可能在其他机器）交给它时用得到。
 
 **升级 git-graph 时**：把新版拷进 `graph/`，重做上面几处，再 `herdr-app check mods/ac-workspace`。
 
@@ -108,8 +119,13 @@
    `node mods/ac-workspace/_tests/check.cjs` 输出 `ok: model and tree`。
 2. 右侧面板没有活动栏，`ac-tabs` 右上角两个图标能切换 Files / Source control 并收起/展开面板。
 3. Files 树能展开/收起文件夹、点文件在右边开出正文标签。
-4. Source control 自上而下是：提交框、Changes 列表、可拖横线、History 图；
+4. Source control 自上而下是：Repositories 列表、提交框、Changes 列表、可拖横线、History 图；
    两节都能折叠，拖横线能明显改变两节高度，两节内容多了各自出滚动条。
+   在一个多仓库目录（例如 `xxd2025/server`，子目录 `proto` 是独立仓库）里，Repositories 会把
+   根仓库和 `proto`、`configs`、`database/framework` 都列出来并带各自分支；
+   点 `proto` 后 Changes 和 History 都变成 proto 的（History 顶部提交换成 proto 的 HEAD），
+   Files 树不变；下面出现 *Follow the focused folder*，点了就回到跟随焦点目录。
+   每一行右侧有自己的 ↓Pull / ↑Push，点 `configs` 的 ↓ 只会动 configs，不会动当前钉着的仓库。
 5. 侧栏与编辑器之间的竖线可拖；双栏 diff 中间的线可拖、双击恢复各半，比例跨重启保留。
 6. 点 Changes 一行 → 右边开**完整文件**的左右双栏 diff（行号不重叠，未改动行也在），打开即停在第一处改动；
    分隔条默认居中、可拖、双击恢复各半；`◫/▤` 切单双栏；双栏时每侧底部有自己的横滚动条，

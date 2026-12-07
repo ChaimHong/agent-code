@@ -1,8 +1,8 @@
 // Git reading for the workspace: the changed files of a repository, a commit's
 // files and message, and one file's diff text. No drawing; main.js execs it.
-import { exec, readTextFile } from "herdr";
+import { exec, readTextFile, home } from "herdr";
 import { UNCOMMITTED, displayColumns, diffRows, sideBySide, untab } from "./model.js";
-import { REPO_STATUS, REMOTES, parseRepoStatus, parseRemotes } from "./graph/repos.js";
+import { findArgs, parseFound, unsearched, REPO_STATUS, REMOTES, parseRepoStatus, parseRemotes } from "./graph/repos.js";
 
 // Reads write nothing under .git (no index refresh or lock, no fsmonitor cookie),
 // so a folder watch never wakes for the workspace's own reads.
@@ -20,6 +20,44 @@ export async function repository(cwd, on) {
   if (!cwd) return null;
   const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => null);
   return top?.code === 0 ? top.stdout.trim() : null;
+}
+
+// Source control's repository list: the folder itself and every Git repository up to
+// three folders below it. `findArgs` prunes node_modules, hidden folders and the like;
+// a worktree's `.git` is a file and still matches -name.
+export const SCAN_DEPTH = 3;
+
+export function shouldScan(cwd, on) {
+  return Boolean(cwd) && !unsearched(cwd, on ? null : home());
+}
+
+export async function scanRepositories(cwd, on) {
+  if (!shouldScan(cwd, on)) return [];
+  const found = await exec("find", findArgs(cwd, SCAN_DEPTH), { on }).catch(() => ({ stdout: "" }));
+  return parseFound(cwd, found.stdout).map((r) => ({ path: r.path, name: r.name, group: r.group }));
+}
+
+// One status call per repository, eight at a time, for the list's branch, dirty count
+// and ahead/behind. A repository whose upstream is gone has no branch.ab, as in Manygit.
+export async function readRepositoryRows(paths, on) {
+  const rows = {};
+  let next = 0;
+  const read = async (path) => {
+    const [status, remotes] = await Promise.all([
+      exec("git", REPO_STATUS, { cwd: path, on }).catch(() => ({ code: 1, stdout: "" })),
+      exec("git", REMOTES, { cwd: path, on }).catch(() => ({ code: 1, stdout: "" })),
+    ]);
+    const st = status.code === 0 ? parseRepoStatus(status.stdout) : { error: "git status failed" };
+    const names = remotes.code === 0 ? parseRemotes(remotes.stdout).map((r) => r.name) : [];
+    st.hasRemote = names.length > 0;
+    // The row's own Pull/Push need to know where a push goes.
+    st.remotes = names;
+    rows[path] = st;
+  };
+  await Promise.all(Array.from({ length: Math.min(8, paths.length) }, async () => {
+    while (next < paths.length) await read(paths[next++]);
+  }));
+  return rows;
 }
 
 /** A repository's changed files against HEAD (or the index, before the first commit),
@@ -125,17 +163,6 @@ export function shapeDiff(lines) {
   }
   const gutter = Math.max(4, String(maxNumber).length);
   return { rows, pairs, widest, longest, leftWidest, rightWidest, gutter };
-}
-
-/** What the Source control Pull/Push buttons need: current branch, its upstream, how far
- *  ahead/behind it is, and the remotes to push to. Two read-only git calls, no mutations. */
-export async function readSync(root, on) {
-  const git = (args) => exec("git", args, { cwd: root, on });
-  const [status, remotes] = await Promise.all([git(REPO_STATUS), git(REMOTES)]);
-  const st = status.code === 0 ? parseRepoStatus(status.stdout) : null;
-  const names = remotes.code === 0 ? parseRemotes(remotes.stdout).map((r) => r.name) : [];
-  return { branch: st?.branch ?? null, head: st?.head ?? null, upstream: st?.upstream ?? null,
-    ahead: st?.ahead ?? 0, behind: st?.behind ?? 0, gone: st?.gone ?? false, remotes: names };
 }
 
 export { untab, MAX_ROWS, UNCOMMITTED };

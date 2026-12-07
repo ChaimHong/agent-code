@@ -37,12 +37,12 @@ function paneFrame(node) {
   return null;
 }
 
-function location(folder) {
-  if (folder) return { cwd: folder, on: null };
+function location(folder, on = null) {
+  if (folder) return { cwd: folder, on };
   const space = spaces().find((s) => s.active), f = focused();
   const pane = f?.pane ? panes().find((p) => p.pane === f.pane) : null;
-  const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
-  return { cwd: pane?.cwd || f?.cwd || space?.folder, on };
+  const on2 = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
+  return { cwd: pane?.cwd || f?.cwd || space?.folder, on: on2 };
 }
 
 const PAGE = 300, ROW = 24, LANE = 12, PAD = 6, DIFF_ROW = 20, FILE_H = 22, NOTE_H = 20;
@@ -168,6 +168,8 @@ const tagsShown = () => shared(KEYS.tags) === true;
 export class Graph {
   init(cx) {
     this.folder = props()?.folder ?? null;
+    // The machine `folder` is on, when the workspace pinned a picked repository.
+    this.on = null;
     // A scrollbar finds its list by name: each copy (panel, pane) needs its own.
     this.listId = `graph-rows-${Math.random().toString(36).slice(2)}`;
     this.diffId = `${this.listId}-diff`;
@@ -199,7 +201,7 @@ export class Graph {
     check();
   }
 
-  key() { return JSON.stringify(location(this.folder)); }
+  key() { return JSON.stringify(location(this.folder, this.on)); }
 
   reset() {
     this.dismissHover();
@@ -252,7 +254,7 @@ export class Graph {
   // load for the old one finds itself stale and drops its result.
   // timer: the 15 s re-read, which doesn't search a folder again that held no repositories.
   refresh(cx, full = true, timer = false) {
-    const { cwd, on } = location(this.folder), context = this.key();
+    const { cwd, on } = location(this.folder, this.on), context = this.key();
     if (context !== this.context) { this.enter(context); full = true; }
     if (!cwd) { this.state = "nofolder"; return; }
     // A repository opened from the Manygit list loads in place of the folder.
