@@ -11,7 +11,7 @@ const read = (name) => fs.readFileSync(path.join(here, "..", name), "utf8");
 
 // import-free checks: the module text, with its one Herdr import dropped.
 const model = read("model.js").replace(/^import .*$/m, "").replace(/^export /gm, "");
-const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, readDiff, displayColumns, untab, location, placeKey, gitError, needsEditor, tokenize, familyOf };")();
+const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, readDiff, displayColumns, untab, location, placeKey, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath };")();
 
 (async () => {
   const m = load(model);
@@ -154,6 +154,26 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
   assert.deepStrictEqual(r.parseFound("/w", ["/w/.git", "/w/proto/.git", "/w/database/framework/.git", ""].join("\n")),
     [{ path: "/w/proto", name: "proto", group: "" },
      { path: "/w/database/framework", name: "framework", group: "database" }]);
+
+  // A Markdown diff colors by what a row is, not by a language's keywords: a heading, a
+  // bullet, a quote, its inline marks — and a fenced block, which is the only part that
+  // depends on the rows above it.
+  assert.ok(m.isMarkdownPath("README.md") && m.isMarkdownPath("a/b/c.markdown") && !m.isMarkdownPath("a.js"));
+  const kinds = (text, fence) => m.markdownRow(text, fence).spans.map((s) => s.kind);
+  assert.deepStrictEqual(kinds("## Title"), ["keyword", null]);
+  assert.deepStrictEqual(kinds("- a `b` [c](d)"), ["punctuation", null, "string", null, "link"]);
+  assert.deepStrictEqual(kinds("> quoted"), ["comment", null]);
+  assert.deepStrictEqual(kinds("**bold** _em_"), ["strong", null, "emphasis"]);
+  // A fence opens on its own row, hands its contents to `code`, and closes on the next fence.
+  const open = m.markdownRow("```js");
+  assert.deepStrictEqual(open.spans.map((s) => s.kind), ["punctuation"]);
+  const body = m.markdownRow("const a = 1;", open.inFence);
+  assert.deepStrictEqual(body.spans, [{ kind: "code", text: "const a = 1;" }]);
+  assert.strictEqual(body.inFence, open.inFence, "the fence carries down the page");
+  assert.strictEqual(m.markdownRow("```", body.inFence).inFence, null, "and closes on the next fence");
+  // Every span joined is exactly the row, so the diff never drops or repeats a character.
+  const spans = m.markdownRow("### `x` **y** z").spans;
+  assert.strictEqual(spans.map((s) => s.text).join(""), "### `x` **y** z");
 
   console.log("ok: model, tree and store");
 })();

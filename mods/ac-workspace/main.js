@@ -3,9 +3,9 @@
 // editor that keeps every file and every diff it was given, each in its own tab. The history
 // is the vendored git-graph column in graph/, whose pressed commit spreads its files out under it.
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, Editor, EditorState, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, Editor, EditorState, TextView, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, notify, nextCommand, checking, props, shared, setShared, openOverlay, pickFolder, spaces, appHome } from "herdr";
-import { location, placeKey, gitError, needsEditor, tokenize, familyOf } from "./model.js";
+import { location, placeKey, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath } from "./model.js";
 import { STORE, readBuckets, loadBucket, saveBucket } from "./store.js";
 import * as git from "./git.js";
 import { syncOf } from "./graph/repos.js";
@@ -38,7 +38,11 @@ const LANGUAGES = {
   md: "markdown", markdown: "markdown", mdx: "markdown", svelte: "html", vue: "html", html: "html",
 };
 const languageOf = (path) => LANGUAGES[String(path ?? "").split(".").pop()?.toLowerCase() ?? ""] ?? null;
+// A Markdown tab opens as a rendered page, with the source a press away. A tab saved before
+// this existed has no `rendered` yet, so it reads the extension until it is toggled.
 const extOf = (path) => String(path ?? "").split(".").pop()?.toLowerCase() ?? "";
+const isMarkdown = (path) => ["md", "markdown", "mdx"].includes(extOf(path));
+const renderedMd = (tab) => isMarkdown(tab?.path) && tab.rendered !== false;
 const IMAGES = new Set(["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico"]);
 
 const zoomOf = () => Number(settings()?.zoom) || 1;
@@ -568,7 +572,7 @@ class Workspace extends View {
     const p = this.place(), key = `file:${p.on ?? ""}:${path}`;
     const had = this.tabs.find((t) => t.key === key);
     if (had) { this.pickTab(key, cx); return; }
-    const tab = { kind: "file", key, path, on: p.on, text: null, saved: null, state: null, error: null, preview: null };
+    const tab = { kind: "file", key, path, on: p.on, text: null, saved: null, state: null, error: null, preview: null, rendered: isMarkdown(path) };
     this.tabs = [...this.tabs, tab];
     this.active = key;
     this.keep();
@@ -1017,6 +1021,9 @@ class Workspace extends View {
     const colors = {
       keyword: t.ansi5, string: t.ansi6, comment: t.dim, function: t.ansi4, type: t.ansi3,
       number: t.ansi3, operator: t.muted, punctuation: t.dim,
+      // Markdown's own kinds: a fenced block reads as code, and the inline marks keep the
+      // reader's eye on what the line is about rather than on its punctuation.
+      code: t.ansi4, emphasis: t.ansi3, link: t.ansi6, strong: t.ansi5,
     };
     this.syntaxCache = { theme: t, colors };
     return colors;
@@ -1103,6 +1110,19 @@ class Workspace extends View {
     if (tab.error) return div().p(14).text_size(12).text_color(t.ansi1).child(tab.error);
     if (tab.rows === null) return div().p(14).text_size(12).text_color(t.dim).child("Reading the diff…");
     const rows = tab.rows, gutter = tab.gutter ?? 4, family = familyOf(tab.path);
+    // A Markdown diff reads row by row only for its fences: which rows are inside a ``` block
+    // depends on the rows above them, so the whole page is read once and each row keeps its
+    // spans. Every other language tokenizes a row on its own (see codeSpans).
+    if (isMarkdownPath(tab.path) && !tab.mdScanned) {
+      let fence = null;
+      for (const r of rows) {
+        if (!r.text && r.text !== "") { r.tokens = [{ kind: null, text: "" }]; continue; }
+        const read = markdownRow(r.text, fence);
+        r.tokens = read.spans;
+        fence = read.inFence;
+      }
+      tab.mdScanned = true;
+    }
     const list = this.split ? tab.pairs : rows;
     // A whole-file diff buries the first edit deep in the file. The same pattern the tab strip
     // uses: call scroll_to_item from render and again from the list's size signal with a notify,
@@ -1196,6 +1216,13 @@ class Workspace extends View {
         .child(svg(ICON("file")).size(12).flex_none().text_color(t.dim))
         .child(div().flex_1().min_w(0).truncate().text_size(11.5).child(div().text_color(t.dim).child(dir ? dir + "/" : "")).child(div().text_color(t.foreground).child(name)))
         .when(Boolean(tab.dirty), (e) => e.child(div().size(6).rounded(3).bg(t.accent)))
+        // A Markdown page reads as a page; the press shows the source (editable) instead.
+        .when(isMarkdown(tab.path) && !tab.preview && !tab.error, (e) => e.child(div().id("ws-md-mode").px(7).py(1).rounded(4).border_1()
+          .border_color(renderedMd(tab) ? t.accent : t.border).text_size(10).cursor_pointer()
+          .text_color(renderedMd(tab) ? t.accent : t.muted)
+          .tooltip(renderedMd(tab) ? "Showing the rendered page · click for the Markdown source" : "Showing the Markdown source · click for the rendered page")
+          .on_click((_e, cx) => { tab.rendered = !renderedMd(tab); cx.notify(); })
+          .child(renderedMd(tab) ? "Preview" : "Source")))
         .child(div().id("ws-save").px(7).py(1).rounded(4).border_1().border_color(tab.dirty ? t.accent : t.border).text_size(10)
           .text_color(tab.dirty ? t.accent : t.dim).cursor_pointer().tooltip("Save (⌘S)")
           .on_click((_e, cx) => this.write(tab, cx)).child(tab.readonly ? "Read-only" : tab.dirty ? "Save" : "Saved")));
@@ -1208,6 +1235,9 @@ class Workspace extends View {
       .child(div().font_family(mono).text_size(11.5).text_color(t.muted).child(tab.path));
     if (tab.preview === "binary") return div().p(14).text_size(12).text_color(t.dim).child("This is a binary file, so there's no text to show.");
     if (!tab.state) return div().p(14).text_size(12).text_color(t.dim).child("Reading the file…");
+    // A rendered page reads at the prose size, not at the code size the editor uses.
+    if (renderedMd(tab)) return div().id("ws-md").flex_1().min_h(0).overflow_y_scrollbar().px(18).py(14)
+      .child(TextView.markdown(`ws-md-${tab.key}`, String(tab.state.value() ?? "")).selectable(true).scrollable(false).text_size(13.5));
     return div().flex_1().min_h(0).overflow_hidden().p(4).child(Editor.new(tab.state).font_family(mono).text_size(size).size_full());
   }
 

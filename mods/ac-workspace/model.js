@@ -185,3 +185,60 @@ export function tokenize(text, family) {
   }
   return out;
 }
+
+// ---- Markdown, for a diff of a page
+
+// A Markdown row colors by what it is: a heading, a quote, a list bullet, a fenced code
+// block's contents, and inside a line its `code`, **strong**, _emphasis_ and [links](url).
+// There are no keywords to look up, so this is its own small reader rather than FAMILY's.
+const MD_EXT = new Set(["md", "markdown", "mdx"]);
+const MD_FENCE = /^\s*(```+|~~~+)/;
+const MD_HEADING = /^\s{0,3}(#{1,6})\s/;
+const MD_QUOTE = /^\s{0,3}>\s?/;
+const MD_BULLET = /^(\s*)([-*+]|\d{1,9}[.)])\s/;
+
+/** True for a path this reader handles. */
+export const isMarkdownPath = (path) => MD_EXT.has(String(path ?? "").split(".").pop()?.toLowerCase() ?? "");
+
+/** One Markdown line as spans, using the same `{ kind, text }` shape as `tokenize` so the
+ *  diff draws it with no special case. `inFence` is the fence the previous rows opened (or
+ *  null), and the returned `inFence` continues it: a fence is the one piece of Markdown that
+ *  spans rows, and a diff of a page should color a code block as a code block.
+ *
+ *  Only the opening fence's language matters, and only for saying "this is code": the code
+ *  inside is drawn in one color, because re-tokenizing it as another language would put a
+ *  second language's keywords in a Markdown diff and read as noise. */
+export function markdownRow(text, inFence = null) {
+  const fence = MD_FENCE.exec(text);
+  if (fence) return { spans: [{ kind: "punctuation", text }], inFence: inFence ? null : fence[1][0] };
+  if (inFence) {
+    // A block that closes on its own line ends the fence; anything else is code.
+    const closes = MD_FENCE.exec(text);
+    return { spans: [{ kind: "code", text }], inFence: closes ? null : inFence };
+  }
+  const out = [];
+  const push = (kind, slice) => { if (slice) out.push({ kind, text: slice }); };
+  let rest = text;
+  const heading = MD_HEADING.exec(rest);
+  if (heading) {
+    push("keyword", heading[0]);
+    rest = rest.slice(heading[0].length);
+  } else {
+    const quote = MD_QUOTE.exec(rest);
+    if (quote) { push("comment", quote[0]); rest = rest.slice(quote[0].length); }
+    const bullet = MD_BULLET.exec(rest);
+    if (bullet) { push("punctuation", bullet[0]); rest = rest.slice(bullet[0].length); }
+  }
+  // Inside the line: `code` first, then links, then the emphasis pairs around them, so a
+  // `code span` holding an asterisk is not read as emphasis.
+  const INLINE = /(`[^`]*`)|(\[[^\]]*\]\([^)]*\))|(\*\*[^*]+\*\*)|(__[^_]+__)|(\*[^*]+\*)|(_[^_]+_)/g;
+  let at = 0, m;
+  while ((m = INLINE.exec(rest))) {
+    push(null, rest.slice(at, m.index));
+    const kind = m[1] ? "string" : m[2] ? "link" : m[3] || m[4] ? "strong" : "emphasis";
+    push(kind, m[0]);
+    at = m.index + m[0].length;
+  }
+  push(null, rest.slice(at));
+  return { spans: out.length ? out : [{ kind: null, text }], inFence };
+}

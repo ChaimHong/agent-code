@@ -115,6 +115,47 @@
 - 泛型构建器（`buildElement("div")` 之类）里写 `min_w(0)` 时，注意只有 `flex_1` 的兄弟才会被压窄；
   侧栏/编辑器这两列必须各自 `flex_none`（侧栏）+ `flex_1 + min_w(0)`（编辑器），否则标签一多整页被撑宽。
 
+### `children()` 里绝不能有 `null`（这条让整个面板挂掉过两次）
+
+`children([])` 收到 `null` 或 `undefined` 会抛
+`child(value) expects an element, a string, or an entity from cx.new(Class, props)`，
+**整个 render 随之失败**，界面上只留 Herdr 那条红色
+“This view could not be re-rendered; showing the last version that worked”。
+它只显示一帧，下一个成功的 render 就把它盖掉了——所以看上去像“闪一下”“刷新一下就好”，
+极难复现，也查不到原因（Herdr 不把 render 抛错写进任何日志）。
+
+踩过两次：
+
+- `switchSpace()` 在 render 阶段调 `cx.notify()`（commit `3307f1a`）；
+- 仓库行 `children([...])` 里放了 `rowSyncButton()` 的返回值，而它对
+  “状态还没读到的仓库”返回 `null`——只要有一个仓库状态没回来，面板就红一帧。
+
+规则：
+
+1. **任何可能为空的子元素都要过滤**：`children(list.filter(Boolean))`，
+   或者干脆不写那个子元素（`.when(cond, ...)`）。
+2. **render 阶段不要 `cx.notify()`**，也不要起新的 host 调用；让定时器或异步回调去 notify。
+3. 包装器 `render()` 上留 try/catch（见下），别指望 Herdr 告诉你哪儿错了。
+
+### render 抛错时自己留痕（下次不必再翻一下午）
+
+`WorkspaceMod.render()` 把 `this.workspace.render(cx)` 包在 try/catch 里，抛错时：
+
+- 把 `{ at, message, stack }` 写进 shared state 的 `ac-workspace.error`；
+- 同时写 `<appHome>/ac-workspace-error.log`（shared 容易被覆盖，日志的最后一行不会）；
+- 把面板画成错误页：消息 + 可选中的完整调用栈 + 日志路径。
+
+查的时候：
+
+```sh
+cat ~/.config/herdr-app/ac-workspace-error.log
+# 或
+cd ~/.config/herdr-app && python3 -c 'import json;print(json.load(open("shared.json"))["ac-workspace.error"]["stack"])'
+```
+
+栈里的 `main.js?v=NN:行:列` 直接指到出错那一行。把这个 try/catch 形式抄给**任何**
+在 Herdr 里跑、又出现红条的 mod——没有它，那条红条永远不会告诉你是谁。
+
 ## 完成标准（Done when）
 
 1. `herdr-app check mods/ac-workspace` 与 `herdr-app check mods/ac-tabs` 通过；
