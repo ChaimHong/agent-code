@@ -3,9 +3,9 @@
 // editor that keeps every file and every diff it was given, each in its own tab. The history
 // is the vendored git-graph column in graph/, whose pressed commit spreads its files out under it.
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, Editor, EditorState, Scrollbar, v_virtual_list } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, Editor, EditorState, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, notify, nextCommand, checking, props, shared, setShared, openOverlay, spaces } from "herdr";
-import { location, placeKey, gitError, needsEditor } from "./model.js";
+import { location, placeKey, gitError, needsEditor, tokenize, familyOf } from "./model.js";
 import { STORE, readBuckets, loadBucket, saveBucket } from "./store.js";
 import * as git from "./git.js";
 import { listFolder, joinPath, nameOf, dirOf } from "./tree.js";
@@ -54,6 +54,12 @@ class Workspace extends View {
     this.diffSplit = saved.diffSplit; this.historyHeight = saved.historyHeight || null;
     this.tabs = saved.tabs; this.active = saved.active;
     this.handle = cx.focus_handle();
+    // One list drives both lines of an aligned diff, so it keeps one scroll handle: jumping to
+    // the first changed row moves the pair into view without the two sides drifting apart.
+    this.diffScroll = VirtualListScrollHandle.new();
+    // "Already jumped to the first change" is runtime only — a saved tab.jumped would keep
+    // every reopened diff stuck at the top on the next launch.
+    this.jumpedTabs = new Set();
     // The open repository's changed files, and per folder that has been listed.
     this.folders = new Map();
     this.expanded = new Set();
@@ -124,6 +130,8 @@ class Workspace extends View {
     this.view = saved.view; this.sidebar = saved.sidebar; this.split = saved.split; this.folds = saved.folds;
     this.diffSplit = saved.diffSplit; this.historyHeight = saved.historyHeight || null;
     this.tabs = saved.tabs; this.active = saved.active;
+    // Different space, different diffs: a key reused here must still jump to its first change.
+    this.jumpedTabs.clear();
     setShared("ac-workspace.view", this.view);
     this.selected = null; this.expanded = new Set(); this.folders = new Map();
     this.sync = { branch: null, head: null, upstream: null, ahead: 0, behind: 0, gone: false, remotes: [] };
@@ -293,6 +301,8 @@ class Workspace extends View {
     if (at < 0) return;
     const gone = this.tabs[at];
     if (gone.key === this.active) this.closeState(gone);
+    // A reopened diff starts at its first change again.
+    this.jumpedTabs.delete(key);
     this.tabs = this.tabs.filter((t) => t.key !== key);
     if (gone.key === this.active) {
       const next = this.tabs[at] ?? this.tabs[at - 1] ?? null;
@@ -364,6 +374,9 @@ class Workspace extends View {
 
   loadDiff(tab, cx) {
     const key = tab.key;
+    // A freshly opened diff starts at the left edge, including when a saved tab is reopened
+    // after launch: a persisted sideways offset would show empty gutter space on short lines.
+    tab.hx = { progress: 0, left: 0, right: 0 };
     cx.spawn(async (cx) => {
       try {
         let read;
@@ -372,7 +385,16 @@ class Workspace extends View {
         else read = await git.worktreeDiff(tab.root, tab.on, tab.file, tab.hasHead);
         if (!this.tabs.includes(tab)) return;
         const shape = git.shapeDiff(read.lines);
-        tab.rows = shape.rows; tab.pairs = shape.pairs; tab.width = shape.widest; tab.longest = shape.longest; tab.gutter = Math.max(4, shape.gutter);
+        tab.rows = shape.rows; tab.pairs = shape.pairs; tab.width = shape.widest; tab.longest = shape.longest;
+        tab.leftWidest = shape.leftWidest; tab.rightWidest = shape.rightWidest;
+        tab.gutter = Math.max(4, shape.gutter);
+        // A capped diff says so in the list, in both views, instead of ending mid-file as if
+        // that were the whole story. The tail is a plain row, so it colours with the code.
+        if (read.truncated) {
+          const note = { kind: "@", text: `… diff truncated at ${shape.rows.length} rows` };
+          tab.rows = [...tab.rows, note];
+          tab.pairs = [...tab.pairs, note];
+        }
         if (!tab.rows.length) { tab.rows = [{ kind: "", text: "No text changes in this file." }]; tab.pairs = tab.rows.map((r) => ({ kind: "pair", left: r, right: r })); }
         if (this.error) this.error = null;
       } catch (e) {
@@ -672,60 +694,172 @@ class Workspace extends View {
 
   // ---- the editor
 
-  diffRow({ kind, number, text }, t, size, gutter) {
-    if (kind === "@") return div().w_full().px(10).h(DIFF_ROW).flex_none().truncate().bg(t.raised).text_color(t.dim).child(text);
-    return h_flex().w_full().h(DIFF_ROW).flex_none().gap(8).when(kind === "+", (e) => e.bg(t.ansi2 + "18")).when(kind === "-", (e) => e.bg(t.ansi1 + "18"))
+  // Token colors for a diff row, resolved once per theme: the editor's own mapping would put a
+  // green string on a green added row and a red number on a red removed one, so strings use ansi6
+  // and numbers ansi3 here. An unknown kind (a name, a space) keeps the row's foreground and
+  // inherits the theme, which is also what a file with no language family gets.
+  syntaxColors(t) {
+    if (this.syntaxCache?.theme === t) return this.syntaxCache.colors;
+    const colors = {
+      keyword: t.ansi5, string: t.ansi6, comment: t.dim, function: t.ansi4, type: t.ansi3,
+      number: t.ansi3, operator: t.muted, punctuation: t.dim,
+    };
+    this.syntaxCache = { theme: t, colors };
+    return colors;
+  }
+
+  // One line's code as spans on a single row. `tokenize` splits a line on its own, so a token
+  // never crosses rows and the spans joined are exactly the original text. Drawing the spans as
+  // children of one h_flex (not a v_flex, not a list of rows) keeps a token beside the next one:
+  // stacking them is what made every token land on its own line over the gutter.
+  codeSpans(line, family, t) {
+    const spans = line.tokens ??= tokenize(line.text, family);
+    const colors = this.syntaxColors(t);
+    return h_flex().flex_none().children(spans.map((s) =>
+      div().flex_none().when(Boolean(colors[s.kind] ?? null), (e) => e.text_color(colors[s.kind])).child(s.text)));
+  }
+
+  hunkRow(text, t) {
+    return div().w_full().px(10).h(DIFF_ROW).flex_none().truncate().bg(t.raised).text_color(t.dim).child(text);
+  }
+
+  // A code row clips to its column and slides by `shift`: the gutter stays put while a long
+  // line is reached sideways. Spans are one h_flex (see codeSpans), so a token never stacks.
+  diffRow(row, t, size, gutter, family, shift, clipW) {
+    const { kind, number, text } = row;
+    if (kind === "@") return div().w(clipW).px(10).h(DIFF_ROW).flex_none().truncate().bg(t.raised).text_color(t.dim).child(text);
+    return h_flex().w(clipW).h(DIFF_ROW).flex_none().gap(8).overflow_hidden()
+      .when(kind === "+", (e) => e.bg(t.ansi2 + "18")).when(kind === "-", (e) => e.bg(t.ansi1 + "18"))
       .child(div().w(this.gutterWidth(gutter, size)).flex_none().text_right().text_color(t.dim).child(number === undefined ? "" : String(number)))
-      .child(div().flex_1().min_w(0).truncate().child(text));
+      .child(div().flex_none().ml(-shift).child(this.codeSpans(row, family, t)));
   }
 
   // How wide a line-number column is, in pixels: digits of this font size, and the gap after
   // them. The count is characters, so it is multiplied here rather than handed to w().
   gutterWidth(gutter, size) { return Math.ceil(gutter * size * 0.62) + 3; }
 
-  // One side of a pair: its line number, or blank where that side has no line. `w` is in the
-  // parent's measure (flex_1 here), so the number never takes the text's room.
-  sideCell(line, t, width) {
-    return h_flex().w_full().h(DIFF_ROW).gap(8)
+  // One side of a pair: its line number, or blank where that side has no line. The gutter stays
+  // fixed; the code slides by its own `shift` inside a clipped cell, like VS Code's split diff.
+  sideCell(line, t, width, family, shift) {
+    return h_flex().w_full().h(DIFF_ROW).gap(8).overflow_hidden()
       .child(div().w(width).flex_none().text_right().text_color(t.dim).child(line ? String(line.number) : ""))
-      .child(div().flex_1().min_w(0).truncate().child(line ? line.text : ""));
+      .child(div().flex_none().ml(-shift).child(line ? this.codeSpans(line, family, t) : div()));
   }
 
-  // A row of the aligned view: the old side and the new one, each half the editor and
-  // truncating its text, so a line's end is never pushed out of the column.
-  pairRow(row, t, size, gutter) {
-    if (row.kind === "@") return div().w_full().px(10).h(DIFF_ROW).flex_none().truncate().bg(t.raised).text_color(t.dim).child(row.text);
+  // A row of the aligned view: the old side and the new one, each its own share of the panel.
+  // Each side scrolls sideways on its own; one virtual list keeps the rows aligned vertically.
+  pairRow(row, t, size, gutter, family, leftW, rightW, leftShift, rightShift) {
+    if (row.kind === "@") return div().w(leftW + rightW).px(10).h(DIFF_ROW).flex_none().truncate().bg(t.raised).text_color(t.dim).child(row.text);
     const removed = row.left?.kind === "-", added = row.right?.kind === "+", width = this.gutterWidth(gutter, size);
-    // The old side keeps the share the divider was dragged to; the new side takes the rest. The
-    // hairline between them is drawn once over the whole list (see diffBody), not once per row.
-    const leftW = Math.round((this.editorWidth ?? 600) * this.diffSplit);
-    return h_flex().w_full().h(DIFF_ROW).flex_none()
-      .child(div().w(leftW).flex_none().h_full().px(4).when(removed, (e) => e.bg(t.ansi1 + "20")).child(this.sideCell(row.left, t, width)))
-      .child(div().flex_1().min_w(0).h_full().px(4)
-        .when(added, (e) => e.bg(t.ansi2 + "20")).child(this.sideCell(row.right, t, width)));
+    return h_flex().w(leftW + rightW).h(DIFF_ROW).flex_none()
+      .child(div().w(leftW).flex_none().h_full().px(4).when(removed, (e) => e.bg(t.ansi1 + "20")).child(this.sideCell(row.left, t, width, family, leftShift)))
+      .child(div().w(rightW).flex_none().h_full().px(4)
+        .when(added, (e) => e.bg(t.ansi2 + "20")).child(this.sideCell(row.right, t, width, family, rightShift)));
+  }
+
+  // A horizontal scrollbar for one side. Both sides share one progress (0..1), so a wheel
+  // gesture or a drag on either bar slides both at once — each by its own pixel distance,
+  // because the sides can have different line widths. The thumb width is the visible share.
+  hbar(id, x, w, contentW, viewW, progress, t) {
+    if (contentW <= viewW + 1) return div();
+    const thumbW = Math.max(18, Math.round(w * viewW / contentW));
+    const at = x + Math.round((w - thumbW) * Math.min(1, Math.max(0, progress)));
+    return div().absolute().left(at).bottom(2).w(thumbW).h(4).rounded(3).bg(t.dim).cursor_pointer()
+      .id(id).on_mouse_down("left", (e, cx) => {
+        cx.stop_propagation();
+        this.hbarDrag = { id, from: e.position.x, base: progress, w };
+        cx.notify();
+      })
+      .on_window_mouse_move((e, cx) => {
+        const d = this.hbarDrag;
+        if (!d || d.id !== id || e.pressed_button !== "left") return;
+        this.onHBar(Math.max(0, Math.min(1, d.base + (e.position.x - d.from) / d.w)), cx);
+      })
+      .on_window_mouse_up("left", (_e, cx) => { if (this.hbarDrag?.id === id) { this.hbarDrag = null; cx.notify(); } });
+  }
+
+  onHBar(progress, cx) {
+    const tab = this.tab();
+    if (!tab?.hx) return;
+    tab.hx.progress = progress;
+    cx.notify();
   }
 
   diffBody(tab, t, size, mono, cx) {
     if (tab.error) return div().p(14).text_size(12).text_color(t.ansi1).child(tab.error);
     if (tab.rows === null) return div().p(14).text_size(12).text_color(t.dim).child("Reading the diff…");
-    const rows = tab.rows, gutter = tab.gutter ?? 4;
-    // No minimum wider than the column: a long line is truncated in its cell, and the two
-    // sides always share the width the workspace has.
-    const minWidth = 240, splitX = Math.round((this.editorWidth ?? 600) * this.diffSplit);
-    return div().flex_1().min_h(0).relative().font_family(mono).text_size(size)
-      .child(div().id(`ws-diff-x-${tab.key}`).size_full().overflow_x_scrollbar()
-        .child(div().w_full().min_w(minWidth).h_full()
-          .child(v_virtual_list(`ws-diff-${tab.key}`, this.split ? tab.pairs.length : rows.length, DIFF_ROW, (i) => String(i),
-            (range) => (this.split ? tab.pairs : rows).slice(range.start, range.end)
-              .map((r) => this.split ? this.pairRow(r, t, size, gutter) : this.diffRow(r, t, size, gutter))).size_full())))
+    const rows = tab.rows, gutter = tab.gutter ?? 4, family = familyOf(tab.path);
+    const list = this.split ? tab.pairs : rows;
+    // A whole-file diff buries the first edit deep in the file. The same pattern the tab strip
+    // uses: call scroll_to_item from render and again from the list's size signal with a notify,
+    // because the handle only binds to the list after the first layout. Mark the tab only after
+    // that second call so a later git poll never yanks the scroll back. The mark is runtime
+    // only — a saved tab.jumped would stick every reopened diff at the top on the next launch.
+    const firstChange = () => list.findIndex((r) => r.kind === "-" || r.kind === "+"
+      || (r.kind === "pair" && (r.left?.kind === "-" || r.right?.kind === "+")));
+    if (this.active === tab.key && !this.jumpedTabs.has(tab.key)) {
+      const at = firstChange();
+      if (at >= 0) {
+        this.diffScroll.scroll_to_item(at, "center");
+        // Mark it here, not only in the size signal: render() runs on every notify, and an
+        // unmarked tab would re-center on this row after the person scrolled away to read.
+        this.jumpedTabs.add(tab.key);
+      }
+    }
+    // Fallback for the first layout, where the handle can still be unbound during render.
+    const armJump = (_size, cx) => {
+      if (this.jumpedTabs.has(tab.key)) return;
+      const at = firstChange();
+      if (at >= 0) { this.diffScroll.scroll_to_item(at, "center"); cx.notify(); }
+      this.jumpedTabs.add(tab.key);
+    };
+    // Columns keep the panel's width: a long line must not push the other side out of view.
+    // Both sides share one scroll progress (0..1): one gesture moves them together, but each
+    // converts that progress to its own pixel shift, so the wider side travels further.
+    const charW = size * 0.62, gw = this.gutterWidth(gutter, size), panel = this.editorWidth ?? 600;
+    const splitX = Math.round(panel * this.diffSplit);
+    const leftW = this.split ? splitX : panel, rightW = this.split ? panel - splitX : 0;
+    const leftContent = Math.max(0, gw + 8 + (tab.leftWidest ?? tab.width ?? 0) * charW + 8);
+    const rightContent = Math.max(0, gw + 8 + (tab.rightWidest ?? tab.width ?? 0) * charW + 8);
+    const unifiedContent = Math.max(0, gw + 8 + (tab.longest ?? tab.width ?? 0) * charW + 8);
+    const leftMax = Math.max(0, (this.split ? leftContent : unifiedContent) - leftW);
+    const rightMax = Math.max(0, rightContent - rightW);
+    tab.hx ??= { progress: 0, left: 0, right: 0 };
+    tab.hx.progress = Math.max(0, Math.min(1, tab.hx.progress ?? 0));
+    tab.hx.left = tab.hx.progress * leftMax;
+    tab.hx.right = tab.hx.progress * rightMax;
+    const wheel = (e, cx) => {
+      // A horizontal wheel/trackpad swipe slides the code with no modifier — just hover the
+      // diff, like vertical scrolling. A vertical wheel still scrolls the rows; Shift turns
+      // it sideways too. The same pattern the shipped tab strips use for either wheel axis.
+      const dx = e.delta?.x ?? 0, dy = e.delta?.y ?? 0;
+      const horizontal = Math.abs(dx) > Math.abs(dy);
+      if (!horizontal && !e.modifiers.shift) return;
+      const x = (e.local_position?.x ?? e.position.x) / zoomOf();
+      const side = this.split && x >= splitX ? "right" : "left";
+      // Scale by the hovered side's range; if that side has no overflow, use the other's.
+      const scale = (side === "right" ? rightMax : leftMax) || (side === "right" ? leftMax : rightMax);
+      if (scale <= 0) return;
+      cx.stop_propagation();
+      const d = (horizontal ? dx : dy) / zoomOf();
+      const next = Math.max(0, Math.min(1, tab.hx.progress + d / scale));
+      if (next !== tab.hx.progress) { tab.hx.progress = next; cx.notify(); }
+    };
+    const hxL = tab.hx.left, hxR = tab.hx.right, progress = tab.hx.progress;
+    return div().flex_1().min_h(0).relative().font_family(mono).text_size(size).on_scroll_wheel(wheel)
+      .child(v_virtual_list(`ws-diff-${tab.key}`, list.length, DIFF_ROW, (i) => String(i),
+        (range) => list.slice(range.start, range.end)
+          .map((r) => this.split ? this.pairRow(r, t, size, gutter, family, leftW, rightW, hxL, hxR)
+            : this.diffRow(r, t, size, gutter, family, hxL, leftW)))
+        .size_full().track_scroll(this.diffScroll).on_size_change(armJump))
       .child(Scrollbar.vertical(`ws-diff-${tab.key}`).viewport_from_layout().absolute().inset_0())
-      // One line over all the rows: dragged sideways, it trades width between old and new.
-      // Double-click resets it to half; the ratio is kept with the other layout choices.
+      // The divider and both bars are drawn over the list, so they stay put while code slides.
       .when(this.split, (e) => e.child(this.divider("ws-split-diff", "x", (dx, cx) => {
-        const w = this.editorWidth ?? 600;
-        const ratio = Math.round(Math.max(w * DIFF_MIN, Math.min(w * DIFF_MAX, (this.drag?.base ?? splitX) + dx)) / w * 1000) / 1000;
+        const ratio = Math.round(Math.max(panel * DIFF_MIN, Math.min(panel * DIFF_MAX, (this.drag?.base ?? splitX) + dx)) / panel * 1000) / 1000;
         if (ratio !== this.diffSplit) { this.diffSplit = ratio; cx.notify(); }
-      }, t, { at: splitX, base: splitX, reset: (cx) => { this.diffSplit = DIFF_DEFAULT; cx.notify(); } })));
+      }, t, { at: splitX, base: splitX, reset: (cx) => { this.diffSplit = DIFF_DEFAULT; cx.notify(); } })))
+      .child(this.hbar("left", 0, leftW, this.split ? leftContent : unifiedContent, leftW, progress, t))
+      .when(this.split, (e) => e.child(this.hbar("right", splitX, rightW, rightContent, rightW, progress, t)));
   }
 
   diffHeader(tab, t, cx) {

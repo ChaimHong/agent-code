@@ -8,7 +8,10 @@ import { REPO_STATUS, REMOTES, parseRepoStatus, parseRemotes } from "./graph/rep
 // so a folder watch never wakes for the workspace's own reads.
 export const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
 const STATUS = ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"];
-const MAX_FILES = 1000, MAX_ROWS = 3000;
+const MAX_FILES = 1000, MAX_ROWS = 20000;
+// Ask Git for the whole file as context, not the three lines around a change: the tab shows
+// the complete file with the changed rows highlighted, so the edit can be read in its place.
+const CONTEXT = ["--unified=1000000"];
 
 const countLines = (text) => text ? text.split("\n").length - Number(text.endsWith("\n")) : 0;
 
@@ -54,15 +57,17 @@ export async function readChanges(root, on) {
 export async function worktreeDiff(root, on, file, hasHead) {
   if (file.fresh || (!hasHead && file.status === "A")) {
     const text = await readTextFile(`${root}/${file.path}`, { on }).catch(() => null);
-    if (text === null) return { lines: ["Cannot preview this file (binary, too large, or unreadable)"] };
-    if (text.includes("\0")) return { lines: ["Binary file · no text diff"] };
-    const body = text.slice(0, 400000).replace(/\n$/, "").split("\n").slice(0, MAX_ROWS);
-    return { lines: [`@@ -0,0 +1,${countLines(text)} @@`, ...body.map((l) => `+${l}`)], add: body.length };
+    if (text === null) return { lines: ["Cannot preview this file (binary, too large, or unreadable)"], truncated: false };
+    if (text.includes("\0")) return { lines: ["Binary file · no text diff"], truncated: false };
+    const lines = text.slice(0, 400000).replace(/\n$/, "").split("\n"), body = lines.slice(0, MAX_ROWS);
+    return { lines: [`@@ -0,0 +1,${countLines(text)} @@`, ...body.map((l) => `+${l}`)], truncated: lines.length > MAX_ROWS, add: body.length };
   }
-  const r = await exec("git", [...READ, "diff", ...(hasHead ? ["HEAD"] : []), "--no-ext-diff", "--no-textconv", "--no-color", "--", file.path], { cwd: root, on });
+  const r = await exec("git", [...READ, "diff", ...(hasHead ? ["HEAD"] : []), ...CONTEXT, "--no-ext-diff", "--no-textconv", "--no-color", "--", file.path], { cwd: root, on });
   if (r.code !== 0) throw new Error(r.stderr);
   const all = r.stdout.replace(/\n$/, "").split("\n"), first = all.findIndex((l) => l.startsWith("@@"));
-  return { lines: first < 0 ? [file.binary ? "Binary file changed" : "No text diff available"] : all.slice(first, first + MAX_ROWS) };
+  if (first < 0) return { lines: [file.binary ? "Binary file changed" : "No text diff available"], truncated: false };
+  const body = all.slice(first);
+  return { lines: body.slice(0, MAX_ROWS), truncated: body.length > MAX_ROWS };
 }
 
 /** What `git show` gives a commit: its message, and the files it changed against its first parent. */
@@ -89,25 +94,37 @@ export async function commitDetails(root, on, commit) {
 
 /** One file of a commit against its first parent. */
 export async function commitDiff(root, on, commit, path) {
-  const opts = ["--no-color", "--no-ext-diff", "--no-textconv"];
+  const opts = ["--no-color", "--no-ext-diff", "--no-textconv", ...CONTEXT];
   const args = !commit.parents.length
     ? ["show", ...opts, "--format=", commit.hash, "--", path]
     : ["diff", ...opts, commit.parents[0], commit.hash, "--", path];
   const r = await exec("git", [...READ, ...args], { cwd: root, on });
   if (r.code !== 0) throw new Error(r.stderr);
   const all = r.stdout.replace(/\n$/, "").split("\n"), first = all.findIndex((l) => l.startsWith("@@"));
-  return { lines: first < 0 ? ["Binary file changed, or no text changes"] : all.slice(first, first + MAX_ROWS) };
+  if (first < 0) return { lines: ["Binary file changed, or no text changes"], truncated: false };
+  const body = all.slice(first);
+  return { lines: body.slice(0, MAX_ROWS), truncated: body.length > MAX_ROWS };
 }
 
-/** A diff's rows as both views (unified and side by side) and the widths they need. */
+/** A diff's rows as both views (unified and side by side) and the widths they need.
+ *  `leftWidest`/`rightWidest` size each side of the aligned view on its own, so a long line
+ *  on one side widens the tab (and is reached by scrolling) instead of being cut off. */
 export function shapeDiff(lines) {
   const rows = diffRows(lines), pairs = sideBySide(rows);
-  const widest = Math.max(0, ...pairs.flatMap((row) => row.kind === "pair"
-    ? [row.left, row.right].filter(Boolean).map((line) => displayColumns(line.text))
-    : [displayColumns(row.text)]));
-  const longest = Math.max(0, ...rows.map((row) => displayColumns(row.text)));
-  const gutter = Math.max(4, String(Math.max(0, ...rows.map((row) => row.number ?? 0))).length);
-  return { rows, pairs, widest, longest, gutter };
+  let widest = 0, longest = 0, leftWidest = 0, rightWidest = 0, maxNumber = 0;
+  for (const row of rows) {
+    const columns = displayColumns(row.text);
+    if (columns > longest) longest = columns;
+    if ((row.number ?? 0) > maxNumber) maxNumber = row.number;
+  }
+  for (const row of pairs) {
+    if (row.kind !== "pair") { widest = Math.max(widest, displayColumns(row.text)); continue; }
+    const left = row.left ? displayColumns(row.left.text) : 0, right = row.right ? displayColumns(row.right.text) : 0;
+    widest = Math.max(widest, left, right);
+    leftWidest = Math.max(leftWidest, left); rightWidest = Math.max(rightWidest, right);
+  }
+  const gutter = Math.max(4, String(maxNumber).length);
+  return { rows, pairs, widest, longest, leftWidest, rightWidest, gutter };
 }
 
 /** What the Source control Pull/Push buttons need: current branch, its upstream, how far

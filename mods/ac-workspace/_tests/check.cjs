@@ -11,7 +11,7 @@ const read = (name) => fs.readFileSync(path.join(here, "..", name), "utf8");
 
 // import-free checks: the module text, with its one Herdr import dropped.
 const model = read("model.js").replace(/^import .*$/m, "").replace(/^export /gm, "");
-const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, readDiff, displayColumns, untab, location, placeKey, gitError, needsEditor };")();
+const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, readDiff, displayColumns, untab, location, placeKey, gitError, needsEditor, tokenize, familyOf };")();
 
 (async () => {
   const m = load(model);
@@ -51,6 +51,23 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
   assert.strictEqual(m.needsEditor({ kind: "file", text: null, state: null }), false); // loadFile handles it
   assert.strictEqual(m.needsEditor({ kind: "diff", rows: [], state: null }), false);
   assert.strictEqual(m.needsEditor({ kind: "file", text: "", state: null, preview: "image" }), false);
+
+  // A diff colors the code as the editor does, so a row keeps its tokens beside its wash. The
+  // split is per row (no state carried), and a file we don't know draws plain.
+  assert.strictEqual(m.familyOf("a/b/main.go"), "go");
+  assert.strictEqual(m.familyOf("Makefile"), null);
+  assert.strictEqual(m.familyOf("x.png"), null);
+  assert.deepStrictEqual(m.tokenize("let x", null), [{ kind: null, text: "let x" }]);
+  const go = m.tokenize("func (t *Tx) Run() { return nil }", "go");
+  assert.deepStrictEqual(go.filter((s) => s.kind === "keyword").map((s) => s.text), ["func", "return", "nil"]);
+  assert.strictEqual(go.find((s) => s.kind === "function").text, "Run");
+  // Every span, joined back, is the line it came from: nothing is dropped or reordered.
+  for (const line of ['a := "b" + 12 // c', "  x\ty  ", "/* z */ (q)", "CONST_NAME, mixed3", "s = 'it" + "\\'" + "s'"])
+    for (const family of ["go", "js", "python", "sql"])
+      assert.strictEqual(m.tokenize(line, family).map((s) => s.text).join(""), line, `${family}: ${line}`);
+  assert.strictEqual(m.tokenize("x # tail", "python").at(-1).kind, "comment");
+  assert.strictEqual(m.tokenize("x -- tail", "sql").at(-1).kind, "comment");
+  assert.strictEqual(m.tokenize('x = "unclosed', "js").at(-1).kind, "string");
 
   // Git's words without its hints.
   assert.strictEqual(m.gitError({ code: 1, stdout: "", stderr: "hint: no\nfatal: bad\n" }), "fatal: bad");
