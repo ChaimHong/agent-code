@@ -1392,11 +1392,160 @@ class Workspace extends View {
   // never crosses rows and the spans joined are exactly the original text. Drawing the spans as
   // children of one h_flex (not a v_flex, not a list of rows) keeps a token beside the next one:
   // stacking them is what made every token land on its own line over the gutter.
-  codeSpans(line, family, t) {
+  codeSpans(line, family, t, selRange = null) {
     const spans = line.tokens ??= tokenize(line.text, family);
     const colors = this.syntaxColors(t);
-    return h_flex().flex_none().children(spans.map((s) =>
-      div().flex_none().when(Boolean(colors[s.kind] ?? null), (e) => e.text_color(colors[s.kind])).child(s.text)));
+    if (!selRange) {
+      return h_flex().flex_none().children(spans.map((s) =>
+        div().flex_none().when(Boolean(colors[s.kind] ?? null), (e) => e.text_color(colors[s.kind])).child(s.text)));
+    }
+    const selBg = t.accent + "45";
+    const children = [];
+    let pos = 0;
+    for (const s of spans) {
+      const end = pos + s.text.length;
+      const color = colors[s.kind] ?? null;
+      const push = (text, selected) => {
+        if (!text) return;
+        children.push(div().flex_none()
+          .when(Boolean(color), (e) => e.text_color(color))
+          .when(selected, (e) => e.bg(selBg))
+          .child(text));
+      };
+      if (!selRange || selRange.to <= pos || selRange.from >= end) {
+        push(s.text, false);
+      } else {
+        const a = Math.max(pos, selRange.from) - pos, b = Math.min(end, selRange.to) - pos;
+        push(s.text.slice(0, a), false);
+        push(s.text.slice(a, b), true);
+        push(s.text.slice(b), false);
+      }
+      pos = end;
+    }
+    if (!children.length && selRange && selRange.from <= 0 && selRange.to >= 0) {
+      children.push(div().flex_none().w(6).h(DIFF_ROW).bg(selBg));
+    }
+    return h_flex().flex_none().children(children);
+  }
+
+  diffLineAt(tab, rowIdx, side) {
+    if (this.split) {
+      const r = tab.pairs?.[rowIdx];
+      return !r || r.kind === "@" ? null : (side === "left" ? r.left : r.right) ?? null;
+    }
+    const r = tab.rows?.[rowIdx];
+    return !r || r.kind === "@" ? null : r;
+  }
+
+  colAtX(text, localX, codeOffsetX, shift, charW) {
+    const x = Math.max(0, localX - codeOffsetX + shift);
+    let acc = 0;
+    for (let i = 0; i < text.length; ) {
+      const cp = text.codePointAt(i), step = cp > 0xffff ? 2 : 1;
+      const wide = (cp >= 0x1100 && cp <= 0x115f) || (cp >= 0x2e80 && cp <= 0xa4cf)
+        || (cp >= 0xac00 && cp <= 0xd7a3) || (cp >= 0xf900 && cp <= 0xfaff)
+        || (cp >= 0xfe10 && cp <= 0xfe6f) || (cp >= 0xff00 && cp <= 0xff60) || (cp >= 0xffe0 && cp <= 0xffe6);
+      const cols = cp === 9 ? 4 : wide ? 2 : 1;
+      const w = cols * charW;
+      if (x < acc + w * 0.5) return i;
+      acc += w;
+      i += step;
+    }
+    return text.length;
+  }
+
+  wordBounds(text, col) {
+    const isWord = (ch) => /[\w\p{L}\p{N}]/u.test(ch);
+    let a = Math.min(col, text.length), b = a;
+    if (a > 0 && (a === text.length || !isWord(text[a])) && isWord(text[a - 1])) a--;
+    if (!isWord(text[a] ?? "")) return [col, col];
+    b = a + 1;
+    while (a > 0 && isWord(text[a - 1])) a--;
+    while (b < text.length && isWord(text[b])) b++;
+    return [a, b];
+  }
+
+  normalizeSel(sel) {
+    const { anchor, focus } = sel;
+    const forward = anchor.row < focus.row || (anchor.row === focus.row && anchor.col <= focus.col);
+    return { side: sel.side, start: forward ? anchor : focus, end: forward ? focus : anchor };
+  }
+
+  selRangeForRow(tab, rowIdx, side, textLen) {
+    const sel = tab.sel;
+    if (!sel || sel.side !== side) return null;
+    const { start, end } = this.normalizeSel(sel);
+    if (start.row === end.row && start.col === end.col) return null;
+    if (rowIdx < start.row || rowIdx > end.row) return null;
+    const from = rowIdx === start.row ? Math.min(start.col, textLen) : 0;
+    const to = rowIdx === end.row ? Math.min(end.col, textLen) : textLen;
+    return from <= to ? { from, to } : null;
+  }
+
+  diffHit(tab, e, splitX, gw, hxL, hxR, charW, forcedSide = null) {
+    const local = e.local_position ?? (e.bounds
+      ? { x: e.position.x - e.bounds.x, y: e.position.y - e.bounds.y } : null);
+    if (!local) return null;
+    const list = this.split ? tab.pairs : tab.rows;
+    if (!list?.length) return null;
+    const lx = local.x / zoomOf();
+    let ly = local.y / zoomOf(), scrollY = 0;
+    try {
+      const offY = Math.abs(this.diffScroll.offset()?.y ?? 0);
+      const contentH = this.diffScroll.content_size()?.height ?? 0;
+      const viewH = this.diffScroll.viewport_size()?.height ?? 0;
+      const scale = contentH > 0 ? (list.length * DIFF_ROW) / contentH : (1 / zoomOf());
+      scrollY = offY * scale;
+      if (e.bounds?.height > 0 && viewH > 0) ly = (local.y / e.bounds.height) * (viewH * scale);
+    } catch {}
+    const rowIdx = Math.max(0, Math.min(list.length - 1, Math.floor((ly + scrollY) / DIFF_ROW)));
+    const side = forcedSide ?? (this.split ? (lx >= splitX ? "right" : "left") : "unified");
+    const line = this.diffLineAt(tab, rowIdx, side);
+    const text = line?.text ?? "";
+    const cellX = side === "right" ? lx - splitX : lx;
+    const codeOffsetX = this.split ? (4 + gw + 8) : (gw + 8);
+    const shift = side === "right" ? hxR : hxL;
+    const col = this.colAtX(text, cellX, codeOffsetX, shift, charW);
+    return { rowIdx, side, text, col };
+  }
+
+  copyDiffSelection(cx) {
+    const tab = this.tab();
+    if (!tab || tab.kind !== "diff" || !tab.sel) return false;
+    const { side, start, end } = this.normalizeSel(tab.sel);
+    if (start.row === end.row && start.col === end.col) return false;
+    const lines = [];
+    for (let r = start.row; r <= end.row; r++) {
+      const line = this.diffLineAt(tab, r, side);
+      if (!line) continue;
+      const text = line.text ?? "";
+      const from = r === start.row ? Math.min(start.col, text.length) : 0;
+      const to = r === end.row ? Math.min(end.col, text.length) : text.length;
+      lines.push(text.slice(from, to));
+    }
+    if (!lines.length) return false;
+    cx.write_to_clipboard(lines.join("\n"));
+    return true;
+  }
+
+  selectAllDiff(cx) {
+    const tab = this.tab();
+    if (!tab || tab.kind !== "diff") return false;
+    const list = this.split ? tab.pairs : tab.rows;
+    if (!list?.length) return false;
+    const side = this.split ? (tab.sel?.side === "left" ? "left" : "right") : "unified";
+    let first = -1, last = -1, lastLen = 0;
+    for (let i = 0; i < list.length; i++) {
+      const line = this.diffLineAt(tab, i, side);
+      if (!line) continue;
+      if (first < 0) first = i;
+      last = i;
+      lastLen = (line.text ?? "").length;
+    }
+    if (first < 0) return false;
+    tab.sel = { side, anchor: { row: first, col: 0 }, focus: { row: last, col: lastLen } };
+    cx.notify();
+    return true;
   }
 
   hunkRow(text, t) {
@@ -1405,13 +1554,15 @@ class Workspace extends View {
 
   // A code row clips to its column and slides by `shift`: the gutter stays put while a long
   // line is reached sideways. Spans are one h_flex (see codeSpans), so a token never stacks.
-  diffRow(row, t, size, gutter, family, shift, clipW) {
+  diffRow(tab, rowIdx, row, t, size, gutter, family, shift, clipW) {
     const { kind, number, text } = row;
     if (kind === "@") return div().w(clipW).px(10).h(DIFF_ROW).flex_none().truncate().bg(t.raised).text_color(t.dim).child(text);
+    const gw = this.gutterWidth(gutter, size);
+    const sel = this.selRangeForRow(tab, rowIdx, "unified", (text ?? "").length);
     return h_flex().w(clipW).h(DIFF_ROW).flex_none().gap(8).overflow_hidden()
       .when(kind === "+", (e) => e.bg(t.ansi2 + "18")).when(kind === "-", (e) => e.bg(t.ansi1 + "18"))
-      .child(div().w(this.gutterWidth(gutter, size)).flex_none().text_right().text_color(t.dim).child(number === undefined ? "" : String(number)))
-      .child(div().flex_none().ml(-shift).child(this.codeSpans(row, family, t)));
+      .child(div().w(gw).flex_none().text_right().text_color(t.dim).child(number === undefined ? "" : String(number)))
+      .child(div().flex_none().ml(-shift).child(this.codeSpans(row, family, t, sel)));
   }
 
   // How wide a line-number column is, in pixels: digits of this font size, and the gap after
@@ -1420,21 +1571,22 @@ class Workspace extends View {
 
   // One side of a pair: its line number, or blank where that side has no line. The gutter stays
   // fixed; the code slides by its own `shift` inside a clipped cell, like VS Code's split diff.
-  sideCell(line, t, width, family, shift) {
+  sideCell(tab, rowIdx, side, line, t, width, family, shift) {
+    const sel = line ? this.selRangeForRow(tab, rowIdx, side, (line.text ?? "").length) : null;
     return h_flex().w_full().h(DIFF_ROW).gap(8).overflow_hidden()
       .child(div().w(width).flex_none().text_right().text_color(t.dim).child(line ? String(line.number) : ""))
-      .child(div().flex_none().ml(-shift).child(line ? this.codeSpans(line, family, t) : div()));
+      .child(div().flex_none().ml(-shift).child(line ? this.codeSpans(line, family, t, sel) : div()));
   }
 
   // A row of the aligned view: the old side and the new one, each its own share of the panel.
   // Each side scrolls sideways on its own; one virtual list keeps the rows aligned vertically.
-  pairRow(row, t, size, gutter, family, leftW, rightW, leftShift, rightShift) {
+  pairRow(tab, rowIdx, row, t, size, gutter, family, leftW, rightW, leftShift, rightShift) {
     if (row.kind === "@") return div().w(leftW + rightW).px(10).h(DIFF_ROW).flex_none().truncate().bg(t.raised).text_color(t.dim).child(row.text);
     const removed = row.left?.kind === "-", added = row.right?.kind === "+", width = this.gutterWidth(gutter, size);
     return h_flex().w(leftW + rightW).h(DIFF_ROW).flex_none()
-      .child(div().w(leftW).flex_none().h_full().px(4).when(removed, (e) => e.bg(t.ansi1 + "20")).child(this.sideCell(row.left, t, width, family, leftShift)))
+      .child(div().w(leftW).flex_none().h_full().px(4).when(removed, (e) => e.bg(t.ansi1 + "20")).child(this.sideCell(tab, rowIdx, "left", row.left, t, width, family, leftShift)))
       .child(div().w(rightW).flex_none().h_full().px(4)
-        .when(added, (e) => e.bg(t.ansi2 + "20")).child(this.sideCell(row.right, t, width, family, rightShift)));
+        .when(added, (e) => e.bg(t.ansi2 + "20")).child(this.sideCell(tab, rowIdx, "right", row.right, t, width, family, rightShift)));
   }
 
   // A horizontal scrollbar for one side. Both sides share one progress (0..1), so a wheel
@@ -1540,13 +1692,41 @@ class Workspace extends View {
       const next = Math.max(0, Math.min(1, tab.hx.progress - d / scale));
       if (next !== tab.hx.progress) { tab.hx.progress = next; cx.notify(); }
     };
-    const hxL = tab.hx.left, hxR = tab.hx.right, progress = tab.hx.progress;
-    return div().flex_1().min_h(0).relative().font_family(mono).text_size(size).on_scroll_wheel(wheel)
-      .on_mouse_down("left", () => { if (!this.findOpen) this.handle.focus(); })
+    const hxL = tab.hx.left, hxR = tab.hx.right, progress = tab.hx.progress, selCharW = size * 0.6;
+    return div().flex_1().min_h(0).relative().font_family(mono).text_size(size).cursor_text().on_scroll_wheel(wheel)
+      .on_mouse_down("left", (e, cx) => {
+        if (!this.findOpen) this.handle.focus();
+        const hit = this.diffHit(tab, e, splitX, gw, hxL, hxR, selCharW);
+        if (!hit) return;
+        const { rowIdx, side, text, col } = hit;
+        if (e.click_count >= 3) {
+          tab.sel = { side, anchor: { row: rowIdx, col: 0 }, focus: { row: rowIdx, col: text.length } };
+          this.diffDrag = null;
+        } else if (e.click_count === 2) {
+          const [a, b] = this.wordBounds(text, col);
+          tab.sel = { side, anchor: { row: rowIdx, col: a }, focus: { row: rowIdx, col: b } };
+          this.diffDrag = null;
+        } else if (e.modifiers?.shift && tab.sel && tab.sel.side === side) {
+          tab.sel = { side, anchor: tab.sel.anchor, focus: { row: rowIdx, col } };
+          this.diffDrag = { tabKey: tab.key, side };
+        } else {
+          tab.sel = { side, anchor: { row: rowIdx, col }, focus: { row: rowIdx, col } };
+          this.diffDrag = { tabKey: tab.key, side };
+        }
+        cx.notify();
+      })
+      .on_mouse_move((e, cx) => {
+        if (!this.diffDrag || this.diffDrag.tabKey !== tab.key) return;
+        if (e.pressed_button !== "left") { this.diffDrag = null; return; }
+        const hit = this.diffHit(tab, e, splitX, gw, hxL, hxR, selCharW, this.diffDrag.side);
+        if (!hit) return;
+        tab.sel = { side: hit.side, anchor: tab.sel?.anchor ?? { row: hit.rowIdx, col: hit.col }, focus: { row: hit.rowIdx, col: hit.col } };
+        cx.notify();
+      })
       .child(v_virtual_list(`ws-diff-${tab.key}`, list.length, DIFF_ROW, (i) => String(i),
         (range) => list.slice(range.start, range.end)
-          .map((r) => this.split ? this.pairRow(r, t, size, gutter, family, leftW, rightW, hxL, hxR)
-            : this.diffRow(r, t, size, gutter, family, hxL, leftW)))
+          .map((r, offset) => this.split ? this.pairRow(tab, range.start + offset, r, t, size, gutter, family, leftW, rightW, hxL, hxR)
+            : this.diffRow(tab, range.start + offset, r, t, size, gutter, family, hxL, leftW)))
         .size_full().track_scroll(this.diffScroll).on_size_change(armJump))
       .child(Scrollbar.vertical(`ws-diff-${tab.key}`).viewport_from_layout().absolute().inset_0())
       // The divider and both bars are drawn over the list, so they stay put while code slides.
@@ -1694,10 +1874,13 @@ class Workspace extends View {
       : this.view === "search" ? this.searchView(t, cx) : this.changesView(t, cx);
     return h_flex().id("ws").size_full().min_w(0).min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground)
       .track_focus(this.view === "search" ? this.searchHandle : this.handle)
+      .on_window_mouse_up("left", () => { this.diffDrag = null; })
       // Esc closes the file's find widget even when the keyboard drifted back to the editor
       // (the widget's own handler stops propagation when it has focus, so no double close).
       .on_key_down((e, cx) => {
         if (this.findOpen && e.keystroke === "escape") { this.closeFind(cx); cx.stop_propagation(); }
+        else if ((e.keystroke === "cmd-c" || e.keystroke === "ctrl-c") && this.copyDiffSelection(cx)) { cx.stop_propagation(); }
+        else if ((e.keystroke === "cmd-a" || e.keystroke === "ctrl-a") && this.selectAllDiff(cx)) { cx.stop_propagation(); }
       })
       // Each column says its own size: the sidebar keeps the width it was dragged to, and the
       // editor takes what is left (min_w(0)), or a strip of tabs would hold the page wider.
