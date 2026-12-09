@@ -41,8 +41,9 @@ export default class Tabs extends View {
     cx.spawn(async (cx) => {
       for (;;) {
         const command = await nextCommand();
-        if (command === "files") this.toggleView("files");
-        else if (command === "changes") this.toggleView("changes");
+        if (command === "files") this.toggleView("files", cx);
+        else if (command === "changes") this.toggleView("changes", cx);
+        else if (command === "search") this.toggleView("search", cx);
         else continue;
         cx.notify();
       }
@@ -51,12 +52,19 @@ export default class Tabs extends View {
 
   // Show the right panel on a view, or hide it when that view is already showing.
   // Shared by the tab-bar buttons and the keyboard shortcuts.
-  toggleView(view) {
+  toggleView(view, cx) {
     const root = layout(), panel = find(root, "panel");
     if (!panel) return;
     const showing = shared("ac-workspace.view");
     if (!panel.hidden && showing === view) run("layout.hide", { id: "panel" });
-    else { run("layout.show", { id: "panel" }); run(`ac-workspace.show:${view}`); }
+    else {
+      run("layout.show", { id: "panel" });
+      run(`ac-workspace.show:${view}`);
+      // Search lives in an editor: hand it the keyboard so Cmd+Shift+F lands the caret in
+      // the box. The panel sits right of the panes, so pane.go walks the keyboard onto it
+      // (a block's Input only takes focus while its pane holds the keyboard).
+      if (view === "search" && cx?.timer) cx.timer.after(80, () => run("pane.go", { direction: "right" }));
+    }
   }
 
   // One tab per wheel notch. A touchpad or smooth-scrolling mouse sends many
@@ -163,7 +171,7 @@ export default class Tabs extends View {
       return h_flex().id(`panel-${view}`).h(26).px(8).gap(5).flex_none().items_center().rounded(6)
         .text_size(12).bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted)
         .hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
-        .on_click(() => this.toggleView(view)).child(svg(icon).size(14)).child(label);
+        .on_click((_e, cx) => this.toggleView(view, cx)).child(svg(icon).size(14)).child(label);
     };
     return h_flex().size_full().min_w(0).px(10).pl(lightsPadding).gap(3).items_center().bg(t.chrome).border_b(1).border_color(t.border)
       .on_mouse_up("left", () => { this.pressed = null; })
@@ -177,7 +185,8 @@ export default class Tabs extends View {
       .when(find(root, "panel-body")?.content?.mod === "ac-workspace", el => el
         .child(h_flex().h(26).px(6).gap(2).flex_none().items_center().rounded(6).bg(t.chrome)
           .child(panelButton("files", "", "mods/ac-workspace/icons/folder.svg"))
-          .child(panelButton("changes", "", "mods/ac-workspace/icons/commit.svg"))))
+          .child(panelButton("changes", "", "mods/ac-workspace/icons/commit.svg"))
+          .child(panelButton("search", "", "mods/ac-workspace/icons/search.svg"))))
       .when(w?.buttons, el => el.child(button("minimize", w.platform === "windows" ? svg("mods/ac-tabs/win-min.svg").size(16) : "−", () => run("window.minimize")))
         .child(button("maximize", w.platform === "windows" ? svg(`mods/ac-tabs/${w.maximized ? "win-restore" : "win-max"}.svg`).size(16) : "□", () => run("window.maximize")))
         .child(button("close-window", w.platform === "windows" ? svg("mods/ac-tabs/win-close.svg").size(16) : svg("mods/pane/close.svg").size(13), () => run("window.close"))));

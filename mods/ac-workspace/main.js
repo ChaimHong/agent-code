@@ -4,7 +4,7 @@
 // is the vendored git-graph column in graph/, whose pressed commit spreads its files out under it.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Editor, EditorState, TextView, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
-import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, notify, nextCommand, checking, props, shared, setShared, openOverlay, pickFolder, spaces, appHome } from "herdr";
+import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, notify, nextCommand, checking, props, shared, setShared, openOverlay, pickFolder, spaces, appHome } from "herdr";
 import { location, placeKey, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath } from "./model.js";
 import { STORE, readBuckets, loadBucket, saveBucket } from "./store.js";
 import * as git from "./git.js";
@@ -13,6 +13,7 @@ import { listFolder, joinPath, nameOf, dirOf } from "./tree.js";
 import { FileName, FileMenu } from "./file-overlays.js";
 import { removeEntry } from "./file-actions.js";
 import { Graph, graphHooks, KEYS } from "./graph/graph.js";
+import * as search from "./search.js";
 import { perform, openDialog } from "./graph/act.js";
 import GraphRole from "./graph/role.js";
 
@@ -22,6 +23,7 @@ const ICON = (name) => `mods/ac-workspace/icons/${name}.svg`;
 const VIEWS = [
   { id: "files", label: "Files", icon: "folder" },
   { id: "changes", label: "Source control", icon: "commit" },
+  { id: "search", label: "Search", icon: "search" },
 ];
 // The sidebar's width (dragged between SIDEBAR_MIN and SIDEBAR_MAX), and the hairlines between
 // the workspace's columns and sections, which can be dragged too.
@@ -66,6 +68,8 @@ class Workspace extends View {
     this.rowsWatched = new Set(); this.readingRows = false;
     this.filesRoot = null;
     this.handle = cx.focus_handle();
+    this.searchHandle = cx.focus_handle();
+    this.findHandle = cx.focus_handle();
     // One list drives both lines of an aligned diff, so it keeps one scroll handle: jumping to
     // the first changed row moves the pair into view without the two sides drifting apart.
     this.diffScroll = VirtualListScrollHandle.new();
@@ -84,6 +88,29 @@ class Workspace extends View {
     // What the tab bar's view buttons light up, and what a press there asks for (its
     // `ac-workspace.show:<view>` command lands in nextCommand below).
     setShared("ac-workspace.view", this.view);
+    // Directory search (the Search view) and the editor's find bar: both keep their own
+    // queries and options; a search task is cancelled on the next keystroke or folder change.
+    this.searchInput = InputState.new({ placeholder: "Search files by content" });
+    this.searchInput.on("change", (_e, cx) => this.runSearch(cx));
+    this.searchInput.on("submit", (_e, cx) => this.runSearch(cx, true));
+    this.findInput = InputState.new({ placeholder: "Find" });
+    this.findInput.on("change", (_e, cx) => this.runFind(cx, false));
+    this.findInput.on("submit", (_e, cx) => this.findNext(cx));
+    this.searchToken = null; this.searchGroups = []; this.searchHits = 0; this.searchFiles = 0;
+    this.searchError = null; this.searching = false;
+    // The three options (case / whole word / regex), as VS Code's find widget.
+    this.searchOpts = search.blankOptions(); this.findOpts = search.blankOptions();
+    this.searchScope = null; // a folder picked with "Find in folder" narrows the search
+    this.focusSearchPending = false;
+    this.findOpen = false; this.findMatches = []; this.findAt = 0;
+    // Editor's underlying Input/Editor key context binds cmd-f/ctrl-f and swallows them
+    // before mod:ac-workspace sees them; override it under acEditor so Cmd+F opens findBar.
+    cx.bind_keys([
+      { keystroke: "cmd-f", action: "ac_workspace_find", context: "acEditor > Input" },
+      { keystroke: "ctrl-f", action: "ac_workspace_find", context: "acEditor > Input" },
+      { keystroke: "cmd-f", action: "ac_workspace_find", context: "acEditor > Editor" },
+      { keystroke: "ctrl-f", action: "ac_workspace_find", context: "acEditor > Editor" },
+    ]);
     this.commitInput = InputState.new({ placeholder: "Message (⌘Enter commits every change)" });
     this.commitInput.on("submit", (_e, cx) => this.commit(cx));
     this.commitInput.on("change", (_e, cx) => cx.notify());
@@ -99,7 +126,7 @@ class Workspace extends View {
     // them. 15 s, paused while the window is in the background, as the changed files are.
     cx.timer.every(15000, (cx) => {
       if (!this.scannedKey || this.readingRows) return;
-      if (window()?.active === false) return;
+      if (typeof window !== "undefined" && window.is_window_active && !window.is_window_active()) return;
       this.readingRows = true;
       cx.spawn(async (cx) => {
         try { await this.readRepoRows(cx); } finally { this.readingRows = false; }
@@ -110,12 +137,21 @@ class Workspace extends View {
     cx.spawn(async (cx) => {
       for (;;) {
         const command = await nextCommand(), at = command.indexOf(":"), what = at < 0 ? command : command.slice(0, at), arg = command.slice(at + 1);
-        if (what === "show") this.show(arg, cx);
+        if (what === "show") { if (arg === "search") this.searchScope = null; this.show(arg, cx); }
+        // `pane.go` handed this mod the keyboard (mod.json focusable): take it, then the box.
+        else if (what === "focus") {
+          const rootH = this.view === "search" ? this.searchHandle : this.handle;
+          rootH.focus();
+          for (const ms of [60, 200, 450]) cx.timer.after(ms, () => { rootH.focus(); if (this.view === "search") { this.searchInput.focus(); if (window.focus_next) window.focus_next(); } });
+        }
+        else if (what === "search-in") { this.searchScope = arg || null; this.show("search", cx); }
         else if (what === "refresh") { this.refresh(cx, true); }
         else if (what === "save") this.saveActive(cx);
         else if (what === "close-tab") { if (this.active) this.maybeClose(this.active, cx); }
         else if (what === "close-unconfirmed") this.closeTab(arg, cx);
         else if (what === "commit") this.commit(cx);
+        else if (what === "find") this.openFind(cx);
+        else if (what === "search") this.show("search", cx);
         else if (what === "open") { if (arg) this.openFile(arg, cx); }
         // A file under a commit in the history, opened as a diff tab in the editor.
         else if (what === "diff") { try { this.openDiff(JSON.parse(arg), cx); } catch { /* a malformed press */ } }
@@ -172,11 +208,39 @@ class Workspace extends View {
     this.handle.focus();
     setShared("ac-workspace.view", view);
     this.keep();
-    // Read now rather than at the next 800 ms tick: switching to Source control should answer.
+    // Search reads when the query changes; the other views read at once.
+    if (view === "search") {
+      this.runSearch(cx);
+      // cmd-shift-f / a view button should land the caret in the search box, ready to
+      // type. The Input only exists after this render, so ask searchView() to focus it.
+      this.focusSearchPending = true;
+    } else this.poll(cx);
     this.nextAt = 0;
-    this.poll(cx);
     cx.notify();
   }
+
+  // Move the keyboard into a text box inside this layout block. A block's Input only takes
+  // the keyboard while its pane has it, so focus the root/box handle first, then let the
+  // window walk onto the box's tab stop (window.focus_next). Retried because the box is
+  // drawn by the frame that asked for it. This is the one path that reliably puts the caret in.
+  grabText(input, cx, rootH, ms = [60, 200, 450]) {
+    const h = rootH ?? this.searchHandle;
+    h.focus();
+    for (const t of ms) cx.timer.after(t, () => {
+      h.focus();
+      // The box takes the keyboard last: a `focus_next()` AFTER `input.focus()` walks the
+      // keyboard onto the next tab stop and blurs the box again, so typing and Esc land
+      // nowhere. Let the window settle onto the box's tab stop first, then focus it.
+      if (window.focus_next) window.focus_next();
+      input.focus();
+    });
+  }
+
+  // Put the caret in the search box. A layout block's Input only holds the keyboard while
+  // this mod's pane has it, so the root handle is focused first and the box retried a few
+  // ticks later, once the widget is laid out (an overlay gets the keyboard for free; a
+  // block gets it from pane.go or a press, which the search button/keys do first).
+  armFocusSearch(cx) { this.grabText(this.searchInput, cx, this.searchHandle); }
 
   // ---- where the tab works
 
@@ -192,6 +256,7 @@ class Workspace extends View {
     const p = this.place(), key = placeKey(p);
     if (this.map !== key) {
       this.map = key;
+      this.cancelSearch();
       this.changes = []; this.root = null; this.hasHead = false; this.error = null; this.limited = false;
       this.folders = new Map(); this.expanded = new Set(); this.selected = null;
         this.ready = false; this.nextAt = 0;
@@ -314,13 +379,15 @@ class Workspace extends View {
     if (changed !== this.seenChange) { this.seenChange = changed; this.nextAt = 0; }
     const p = this.place();
     if (placeKey(p) !== this.map) return this.refresh(cx, true);
-    if (this.view !== "files" && this.view !== "changes") return;
+    // Search needs the repository root resolved once too, so a search opened
+    // before the Files view can still find the Git root rather than a subfolder.
+    if (this.view !== "files" && this.view !== "changes" && this.view !== "search") return;
     // The list follows the focused folder; a picked repository keeps its own source.
     // One scan per folder and machine; the Refresh button and a new pin ask for another.
     if (this.scannedKey !== placeKey(p)) this.scanRepos(cx);
     // Nothing is read until the workspace has something to show; after that, not while the
     // window is in the background.
-    if (this.ready && window()?.active === false) return;
+    if (this.ready && typeof window !== "undefined" && window.is_window_active && !window.is_window_active()) return;
     if (Date.now() < (this.nextAt ?? 0)) return;
     this.refresh(cx);
   }
@@ -465,6 +532,22 @@ class Workspace extends View {
     this.keep();
   }
 
+  // Keep keyboard focus inside the workspace when a tab becomes active: diff tabs and
+  // rendered Markdown pages have no mounted Editor, and a newly created EditorState may
+  // not be mounted until the next frame.
+  focusTab(tab, cx) {
+    this.handle.focus();
+    if (tab?.kind === "file" && tab.state && !renderedMd(tab) && !this.findOpen) {
+      tab.state.focus();
+      if (cx?.timer) {
+        const key = tab.key;
+        for (const ms of [30, 120]) cx.timer.after(ms, () => {
+          if (this.active === key && tab.state && !renderedMd(tab) && !this.findOpen) tab.state.focus();
+        });
+      }
+    }
+  }
+
   // Opening it reads what the tab needs: a file's text, or a diff's lines.
   openActive(cx) {
     const tab = this.tab();
@@ -474,7 +557,8 @@ class Workspace extends View {
     // sits at "Reading the file…" with cached text and no editor forever.
     else if (needsEditor(tab)) this.makeEditor(tab);
     if (tab.kind === "diff" && tab.rows === null && !tab.error) this.loadDiff(tab, cx);
-    if (tab.kind === "file" && tab.state) tab.state.focus();
+    this.focusTab(tab, cx);
+    if (this.findOpen) this.runFind(cx);
   }
 
   loadFile(tab, cx) {
@@ -489,7 +573,12 @@ class Workspace extends View {
         tab.saved = tab.text;
         tab.truncated = text.length > MAX_TEXT;
         tab.preview = null;
-        if (this.active === key) this.makeEditor(tab);
+        if (this.active === key) {
+          this.makeEditor(tab);
+          // Give the keyboard to the workspace/editor, not the terminal it was opened from.
+          this.focusTab(tab, cx);
+          if (this.findOpen) this.runFind(cx);
+        }
       } catch (e) {
         if (this.tabs.includes(tab)) tab.error = String(e?.message ?? e);
       }
@@ -726,6 +815,160 @@ class Workspace extends View {
     cx.notify();
   }
 
+  // ---- search (the Search view and the editor's find bar)
+
+  // A folder change invalidates a running search and its results.
+  cancelSearch() {
+    search.cancel(this.searchToken);
+    this.searchToken = null; this.searching = false;
+    this.searchGroups = []; this.searchHits = 0; this.searchFiles = 0; this.searchError = null;
+  }
+
+  runSearch(cx, force = false) {
+    const query = this.searchInput.value().trim();
+    search.cancel(this.searchToken);
+    this.searchToken = search.token();
+    this.searchGroups = []; this.searchHits = 0; this.searchFiles = 0; this.searchError = null;
+    if (!query) { this.searching = false; cx.notify(); return; }
+    const place = this.place();
+    let searchRoot = this.searchScope ?? this.filesRoot ?? this.root ?? place.cwd;
+    if (!searchRoot) { this.searchError = "Focus a terminal in a repository first."; cx.notify(); return; }
+    const scoped = Boolean(this.searchScope), opts = { ...this.searchOpts };
+    // Home, / and /Users are too big to walk (and on macOS ask for Documents/Downloads):
+    // refuse unless the person scoped the search to a folder from the tree.
+    if (!scoped && !git.shouldScan(place.cwd, place.on ?? null)) {
+      this.searchError = "Focus a terminal inside a repository, or right-click a folder → Find in Folder.";
+      this.searching = false; cx.notify(); return;
+    }
+    this.searching = true;
+    cx.notify();
+    const token = this.searchToken;
+    // A short debounce keeps a fast typist from launching one ripgrep per keystroke. Use
+    // cx.timer (a host timer) — a plain setTimeout's callback never fires in this sandbox.
+    const run = (cx) => {
+      if (this.searchToken !== token || token.cancelled) return;
+      cx.spawn(async (cx) => {
+        // Without an explicit folder, widen to the repository root so a search
+        // opened from a subfolder still covers the whole project.
+        if (!scoped) {
+          try {
+            const resolved = await git.repository(place.cwd, place.on ?? null);
+            if (resolved && !token.cancelled) searchRoot = resolved;
+          } catch { /* the folder itself is still a fine search root */ }
+        }
+        if (this.searchToken !== token || token.cancelled) return;
+        let found;
+        try { found = await search.searchDirectory(searchRoot, place.on ?? null, query, opts, token); }
+        catch (e) { this.searchError = String(e?.message ?? e); this.searching = false; cx.notify(); return; }
+        if (!found || this.searchToken !== token) return;
+        this.searchGroups = found.groups; this.searchHits = found.hits; this.searchFiles = found.files;
+        this.searchError = found.error ?? (found.truncated ? "Showing the first " + String(found.hits) + " results" : null);
+        this.searching = false;
+        cx.notify();
+      });
+    };
+    if (force) run(cx);
+    else cx.timer.after(220, (cx) => run(cx));
+  }
+
+  openSearchResult(hit, cx) {
+    this.openFile(hit.path, cx);
+    // The editor's state is built after the file is read: poll with a host timer (40 ×
+    // 60 ms, capped) until the tab's editor exists, then land the caret on the match.
+    const tries = { n: 0 };
+    const attempt = (cx) => {
+      const tab = this.tabs.find((t) => t.path === hit.path && t.kind === "file");
+      if (!tab?.state) {
+        if (++tries.n < 40) cx.timer.after(60, (cx) => attempt(cx));
+        return;
+      }
+      const text = tab.state.value(), lines = text.split("\n");
+      // Line start offset, then the match's own column within that line: `ranges` are
+      // relative to the line, so add them to the line start (not to col-1 as well).
+      let lineStart = 0;
+      for (let i = 1; i < hit.line && i <= lines.length; i++) lineStart += lines[i - 1].length + 1;
+      const r = hit.ranges && hit.ranges[0];
+      const start = lineStart + (r ? r.start : Math.max(0, hit.col - 1));
+      const end = lineStart + (r ? r.end : Math.max(0, hit.col - 1));
+      if (start <= text.length) {
+        // Select the matched characters so they light up, and follow the caret.
+        tab.state.set_selected_range({ start, end });
+        tab.state.focus();
+      }
+      cx.notify();
+    };
+    cx.timer.after(30, (cx) => attempt(cx));
+    cx.notify();
+  }
+
+  // The editor's find bar: a plain case-insensitive literal search over the active
+  // tab's text (a file's EditorState, or a diff's cached rows), like VS Code's Ctrl+F.
+  openFind(cx) {
+    const tab = this.tab();
+    if (!tab) return;
+    this.findOpen = true;
+    this.runFind(cx);
+    // Give up the editor's keyboard so the box can take it (an open Editor holds focus).
+    if (tab.state) tab.state.blur();
+    cx.notify();
+    this.grabText(this.findInput, cx, this.findHandle, [80, 220, 500, 800]);
+  }
+
+  closeFind(cx) {
+    this.findOpen = false; this.findMatches = []; this.findAt = 0;
+    // Editor's underlying Input/Editor key context binds cmd-f/ctrl-f and swallows them
+    // before mod:ac-workspace sees them; override it under acEditor so Cmd+F opens findBar.
+    cx.bind_keys([
+      { keystroke: "cmd-f", action: "ac_workspace_find", context: "acEditor > Input" },
+      { keystroke: "ctrl-f", action: "ac_workspace_find", context: "acEditor > Input" },
+      { keystroke: "cmd-f", action: "ac_workspace_find", context: "acEditor > Editor" },
+      { keystroke: "ctrl-f", action: "ac_workspace_find", context: "acEditor > Editor" },
+    ]);
+    this.focusTab(this.tab(), cx);
+    cx.notify();
+  }
+
+  findText() {
+    const tab = this.tab();
+    if (!tab) return null;
+    if (tab.kind === "file") return tab.state ? tab.state.value() : (tab.text ?? null);
+    if (tab.kind === "diff" && tab.rows) return tab.rows.map((r) => r.text ?? "").join("\n");
+    return null;
+  }
+
+  runFind(cx, focusEditor = false) {
+    const query = this.findInput.value();
+    const text = this.findText();
+    this.findMatches = query && text ? search.findAll(text, query, { ...this.findOpts }) : [];
+    // Keep the match nearest the caret when a toggle changes the set: start at the first.
+    this.findAt = this.findMatches.length ? 0 : -1;
+    // While typing, keep the keyboard in the find box: focusing the editor here
+    // would swallow every character after the first.
+    if (this.findAt >= 0) this.gotoFind(cx, focusEditor);
+    cx.notify();
+  }
+
+  // Select the current match so the editor paints it (the kit's Editor highlights only the
+  // selection), and follow it into view. For diffs, scroll the virtual list to its row.
+  gotoFind(cx, focusEditor = false) {
+    const tab = this.tab(), m = this.findMatches[this.findAt];
+    if (!tab || !m) return;
+    if (tab.kind === "file" && tab.state) {
+      tab.state.set_selected_range({ start: m.start, end: m.end });
+      if (focusEditor) tab.state.focus();
+    } else if (tab.kind === "diff") {
+      const where = search.offsetLine(this.findText() ?? "", m.start).line - 1;
+      if (where >= 0) this.diffScroll.scroll_to_item(where, "center");
+    }
+    cx.notify();
+  }
+
+  findNext(cx, back = false) {
+    if (!this.findMatches.length) return;
+    this.findAt = (this.findAt + (back ? -1 : 1) + this.findMatches.length) % this.findMatches.length;
+    this.gotoFind(cx);
+  }
+
   // ---- drawing
 
   sidebarHead(t, title, trail) {
@@ -914,6 +1157,122 @@ class Workspace extends View {
           .when(empty, (e) => e.child(div().p(8).text_size(11).text_color(t.dim)
             .child(this.folders.get(root)?.loading ? "Loading…" : this.folders.get(root)?.error ?? "This folder is empty."))))
         .child(Scrollbar.vertical("ws-tree").absolute().inset_0()));
+  }
+
+  // A query box with VS Code's three options (Aa / ab / .*), an optional folder scope, then
+  // the matches grouped by file: one row per match, the matched characters highlighted. A
+  // press opens the file at that line and selects the match.
+  searchView(t, cx) {
+    const input = div().id("ws-search-input").flex_1().min_w(0).h(29).px(8).flex().items_center().rounded(6).border_1()
+      .border_color(this.searchHandle.is_focused() ? t.accent : t.input)
+      .track_focus(this.searchHandle).tab_index(0)
+      .on_mouse_down("left", (_e, cx) => { this.searchHandle.focus(); this.searchInput.focus(); cx.stop_propagation(); })
+      .child(Input.new(this.searchInput).h_full().text_size(11.5).text_color(t.foreground));
+    const opt = (o) => {
+      const on = Boolean(this.searchOpts[o.id]);
+      return div().id("ws-search-" + o.id).size(22).flex_none().flex().items_center().justify_center().rounded(5)
+        .cursor_pointer().text_size(o.glyph === "Aa" ? 10 : 11)
+        .text_color(on ? t.accent : t.muted).bg(on ? t.selected : t.raised)
+        .tooltip(o.tip).accessibility_label(o.label)
+        .on_click((_e, cx) => { this.searchOpts = { ...this.searchOpts, [o.id]: !on }; this.runSearch(cx, true); cx.notify(); })
+        .child(o.glyph);
+    };
+    const box = h_flex().flex_none().p(8).gap(5)
+      .child(input)
+      .children(search.OPTIONS.map(opt));
+    // "Find in folder" leaves a scope: name it above the list, with an X to widen back.
+    const scope = this.searchScope
+      ? h_flex().flex_none().h(24).px(8).gap(5).items_center().bg(t.raised).border_b(1).border_color(t.border)
+        .child(svg(ICON("folder")).size(11).text_color(t.accent))
+        .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.muted).tooltip(this.searchScope).child(this.searchScope))
+        .child(div().size(16).flex_none().flex().items_center().justify_center().rounded(4).cursor_pointer()
+          .text_size(10).text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("Search the whole repository")
+          .on_click((_e, cx) => { this.searchScope = null; this.runSearch(cx, true); cx.notify(); }).child("×"))
+      : div();
+    // One matched line, its matched characters painted like VS Code's whole-line feel:
+    // the runs of plain text keep the row colour, each match gets an accent wash.
+    const lineRow = (hit) => {
+      const text = hit.text ?? "";
+      const runs = [];
+      let at = 0;
+      for (const r of hit.ranges ?? []) {
+        if (r.start > at) runs.push(div().flex_none().child(text.slice(at, r.start)));
+        runs.push(div().flex_none().rounded(2).bg(t.accent + "33").text_color(t.foreground).child(text.slice(r.start, r.end)));
+        at = r.end;
+      }
+      if (at < text.length) runs.push(div().flex_none().child(text.slice(at)));
+      const shown = runs.length ? runs : [div().flex_none().child(text)];
+      return h_flex().id("ws-search-hit-" + hit.line + "-" + hit.col).h(21).flex_none().pl(22).pr(8).gap(8).items_center().cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => this.openSearchResult(hit, cx))
+        .child(div().w(34).flex_none().text_right().text_size(10).text_color(t.dim).child(String(hit.line)))
+        .child(h_flex().flex_1().min_w(0).overflow_hidden().text_size(11.5).text_color(t.muted).children(shown));
+    };
+    // A file heading: its name, dimmed folders, and how many matches it holds.
+    const fileGroup = (g) => {
+      const header = h_flex().h(24).flex_none().px(8).gap(6).items_center()
+        .child(svg(ICON("file")).size(12).flex_none().text_color(t.dim))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.foreground).tooltip(g.path).child(g.name))
+        .child(div().size(18).flex_none().flex().items_center().justify_center().rounded(9).bg(t.raised).text_size(10).text_color(t.muted).child(String(g.hits.length)));
+      return v_flex().flex_none().child(header).children(g.hits.map(lineRow));
+    };
+    const list = v_flex().absolute().inset_0().overflow_y_scrollbar().py(2);
+    if (this.searchGroups.length) {
+      list.children(this.searchGroups.map(fileGroup));
+    } else {
+      list.child(div().p(10).text_size(11).text_color(t.dim).child(
+        this.searchError ?? (this.searching ? "Searching…" : this.searchInput.value().trim() ? "No results." : "Search the files under the focused folder.")));
+    }
+    const summary = this.searchHits
+      ? div().flex_none().px(9).py(4).text_size(10.5).text_color(t.dim)
+        .child(String(this.searchHits) + " results in " + String(this.searchFiles) + " files")
+      : div();
+    const body = v_flex().id("ws-search-results").flex_1().min_h(0).relative().child(list)
+      .on_size_change((_s, cx) => {
+        if (!this.focusSearchPending) return;
+        this.focusSearchPending = false;
+        this.armFocusSearch(cx);
+      });
+    return v_flex().flex_1().min_h(0).child(this.sidebarHead(t, "Search", null)).child(box).child(scope).child(summary).child(body);
+  }
+
+  // VS Code's find widget: a small floating bar in the editor's top-right corner. It
+  // searches the active tab's text (the EditorState for files, the cached rows for diffs),
+  // selects the current match (the editor paints the selection) and walks them with Enter.
+  findBar(t, cx, top = 69) {
+    const count = this.findMatches.length;
+    const at = this.findAt < 0 ? 0 : this.findAt + 1;
+    const btn = (id, label, action, active) => div().id(id).h(22).px(5).flex_none().flex().items_center().justify_center()
+      .rounded(4).text_size(10.5).cursor_pointer().text_color(active ? t.accent : t.muted)
+      .when(active, (el) => el.bg(t.selected))
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .on_click(action).child(label);
+    const opt = (o) => {
+      const on = Boolean(this.findOpts[o.id]);
+      return btn("ws-find-" + o.id, o.glyph, (_e, cx) => {
+        this.findOpts = { ...this.findOpts, [o.id]: !on }; this.runFind(cx); cx.notify();
+      }, on).tooltip(o.tip).accessibility_label(o.label);
+    };
+    return h_flex().absolute().top(top).right(10)
+      .h(34).px(8).gap(4).items_center()
+      .rounded(8).border_1().border_color(t.border).bg(t.popover).shadow_md()
+      .id("ws-findbar").key_context("acFind")
+      .on_key_down((e, cx) => {
+        // Enter walks forward, Shift+Enter back — the box keeps the keyboard either way.
+        if (e.keystroke === "escape") { this.closeFind(cx); cx.stop_propagation(); }
+        else if (e.keystroke === "shift-enter") { this.findNext(cx, true); cx.stop_propagation(); }
+      })
+      .child(div().id("ws-find-input").w(170).h(22).px(6).flex_none().flex().items_center().rounded(4).border_1()
+        .border_color(this.findHandle.is_focused() ? t.accent : t.input).track_focus(this.findHandle).tab_index(0)
+        .on_mouse_down("left", (_e, cx) => { this.findHandle.focus(); this.findInput.focus(); cx.stop_propagation(); })
+        .child(Input.new(this.findInput).h_full().text_size(11.5).text_color(t.foreground)))
+      .child(div().text_size(10).text_color(this.findInput.value() && !count ? t.ansi1 : t.dim).flex_none().min_w(30)
+        .child(count ? String(at) + "/" + String(count) : (this.findInput.value() ? "0" : "")))
+      .children(search.OPTIONS.map(opt))
+      .child(btn("ws-find-prev", "↑", (_e, cx) => this.findNext(cx, true)))
+      .child(btn("ws-find-next", "↓", (_e, cx) => this.findNext(cx)))
+      .child(btn("ws-find-close", "×", (_e, cx) => this.closeFind(cx)));
   }
 
   // Source control, as VS Code's: the commit box, the changed files, and below them the history
@@ -1183,6 +1542,7 @@ class Workspace extends View {
     };
     const hxL = tab.hx.left, hxR = tab.hx.right, progress = tab.hx.progress;
     return div().flex_1().min_h(0).relative().font_family(mono).text_size(size).on_scroll_wheel(wheel)
+      .on_mouse_down("left", () => { if (!this.findOpen) this.handle.focus(); })
       .child(v_virtual_list(`ws-diff-${tab.key}`, list.length, DIFF_ROW, (i) => String(i),
         (range) => list.slice(range.start, range.end)
           .map((r) => this.split ? this.pairRow(r, t, size, gutter, family, leftW, rightW, hxL, hxR)
@@ -1202,6 +1562,7 @@ class Workspace extends View {
     const parts = tab.path.split("/"), name = parts.pop(), dir = parts.join("/");
     const color = tab.kind === "file" ? t.foreground : tab.status === "A" ? t.ansi2 : tab.status === "D" || tab.status === "U" ? t.ansi1 : t.blocked;
     return h_flex().h(30).flex_none().px(10).gap(6).items_center().border_b(1).border_color(t.border).bg(t.background)
+      .on_mouse_down("left", () => { if (!this.findOpen) this.handle.focus(); })
       .when(tab.kind === "diff", (e) => e
         .child(div().text_size(10.5).px(5).py(1).rounded(4).bg(t.raised).text_color(color).child(tab.status ?? "M"))
         .child(div().flex_1().min_w(0).truncate().text_size(11.5)
@@ -1237,6 +1598,7 @@ class Workspace extends View {
     if (!tab.state) return div().p(14).text_size(12).text_color(t.dim).child("Reading the file…");
     // A rendered page reads at the prose size, not at the code size the editor uses.
     if (renderedMd(tab)) return div().id("ws-md").flex_1().min_h(0).overflow_y_scrollbar().px(18).py(14)
+      .on_mouse_down("left", () => { if (!this.findOpen) this.handle.focus(); })
       .child(TextView.markdown(`ws-md-${tab.key}`, String(tab.state.value() ?? "")).selectable(true).scrollable(false).text_size(13.5));
     return div().flex_1().min_h(0).overflow_hidden().p(4).child(Editor.new(tab.state).font_family(mono).text_size(size).size_full());
   }
@@ -1273,9 +1635,16 @@ class Workspace extends View {
       }));
     const body = !tab ? div().flex_1().min_h(0)
       : tab.kind === "diff" ? this.diffBody(tab, t, size, mono, cx) : this.fileBody(tab, t, size, mono);
-    return v_flex().id("ws-editor").flex_1().h_full().min_w(0).min_h(0).child(tabBar)
+    // The editor column is the positioning context so the find widget can float over its
+    // top-right corner. `body` stays a direct flex child (flex_1 fills the rest); wrapping
+    // it would collapse the editor to a fraction of the height.
+    return v_flex().id("ws-editor").flex_1().h_full().min_w(0).min_h(0).relative()
+      .key_context("acEditor")
+      .on_action("ac_workspace_find", (_e, cx) => this.openFind(cx))
+      .child(tabBar)
       .when(Boolean(tab), (e) => e.child(this.diffHeader(tab, t, cx)))
-      .child(body);
+      .child(body)
+      .when(this.findOpen && Boolean(tab), (e) => e.child(this.findBar(t, cx, 69)));
   }
 
   // ---- the whole thing
@@ -1321,9 +1690,15 @@ class Workspace extends View {
     this.placeState(cx);
     const sidebarW = Math.max(SIDEBAR_MIN, Math.min(SIDEBAR_MAX, this.sidebar));
     // The sidebar's own height, for the sections that take a share of it.
-    const body = this.view === "files" ? this.fileTree(t, cx) : this.changesView(t, cx);
+    const body = this.view === "files" ? this.fileTree(t, cx)
+      : this.view === "search" ? this.searchView(t, cx) : this.changesView(t, cx);
     return h_flex().id("ws").size_full().min_w(0).min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground)
-      .track_focus(this.handle)
+      .track_focus(this.view === "search" ? this.searchHandle : this.handle)
+      // Esc closes the file's find widget even when the keyboard drifted back to the editor
+      // (the widget's own handler stops propagation when it has focus, so no double close).
+      .on_key_down((e, cx) => {
+        if (this.findOpen && e.keystroke === "escape") { this.closeFind(cx); cx.stop_propagation(); }
+      })
       // Each column says its own size: the sidebar keeps the width it was dragged to, and the
       // editor takes what is left (min_w(0)), or a strip of tabs would hold the page wider.
       .child(v_flex().w(sidebarW).h_full().flex_none().flex_shrink_0().min_w(sidebarW).overflow_hidden()

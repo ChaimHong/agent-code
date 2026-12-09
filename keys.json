@@ -2,15 +2,19 @@
   "mod:ac-workspace": {
     "cmd-s": "ac-workspace.save",
     "cmd-w": "ac-workspace.close-tab",
-    "cmd-enter": "ac-workspace.commit"
+    "cmd-enter": "ac-workspace.commit",
+    "cmd-f": "ac-workspace.find",
+    "ctrl-f": "ac-workspace.find"
   },
   "layout:agent-code": {
     "cmd-p": "mod.open:ac-picker",
     "cmd-shift-c": "mod.open:ac-catchup",
     "cmd-shift-e": "ac-tabs.files",
     "cmd-shift-g": "ac-tabs.changes",
+    "cmd-shift-f": "ac-tabs.search",
     "ctrl-shift-e": "ac-tabs.files",
-    "ctrl-shift-g": "ac-tabs.changes"
+    "ctrl-shift-g": "ac-tabs.changes",
+    "ctrl-shift-f": "ac-tabs.search"
   },
   "mod:ac-picker": {
     "cmd-w": "overlay.close",
@@ -23,5 +27,18 @@
     "ctrl-alt-shift-x": "overlay.close",
     "cmd-shift-w": "overlay.close",
     "ctrl-alt-x": "overlay.close"
+  },
+  "terminal": {
+    "cmd-a": "terminal.select_all",
+    "cmd-c": "terminal.copy",
+    "cmd-v": "terminal.paste",
+    "ctrl-v": "terminal.paste_image",
+    "alt-left": "send:\u001bb",
+    "alt-right": "send:\u001bf",
+    "alt-backspace": "send:\u0017",
+    "cmd-left": "send:\u0001",
+    "cmd-right": "send:\u0005",
+    "cmd-backspace": "send:\u0015",
+    "cmd-f": "terminal.search"
   }
 }

@@ -97,8 +97,11 @@ export class FileName {
 
 function items(target) {
   const tg = target ?? {};
-  const atDir = Boolean(tg.dir);
+  // A directory is searched in place; a file searches the folder it sits in.
+  const label = tg.dir ? "Find in Folder…" : "Find in This Folder…";
   return [
+    { id: "find-in-folder", label, icon: "search" },
+    { sep: true },
     { id: "new-file", label: "New File…", icon: "file-plus" },
     { id: "new-folder", label: "New Folder…", icon: "folder-plus" },
     { sep: true },
@@ -141,6 +144,13 @@ export class FileMenu {
   choose(i, cx) {
     const it = this.items[i], p = props() ?? {}, tg = this.target;
     if (!it || it.sep || this.busy) return;
+    if (it.id === "find-in-folder") {
+      const tg = this.target;
+      const folder = tg.dir ? tg.path : tg.parent;
+      closeOverlay(p.overlay);
+      if (folder) run("ac-workspace.search-in:" + folder);
+      return;
+    }
     if (it.id === "new-file") return this.openName("new-file", cx);
     if (it.id === "new-folder") return this.openName("new-folder", cx);
     if (it.id === "rename") return this.openName("rename", cx);
