@@ -603,7 +603,7 @@ class Workspace extends View {
         list: t.ansi6, link: t.ansi4,
       },
     });
-    tab.state.on("change", (_e, cx) => { tab.dirty = tab.state.value() !== tab.saved; cx.notify(); });
+    tab.state.on("change", (_e, cx) => { tab.dirty = tab.state.value() !== tab.saved; tab.mdSelText = null; cx.notify(); });
   }
 
   loadDiff(tab, cx) {
@@ -1392,33 +1392,46 @@ class Workspace extends View {
   // never crosses rows and the spans joined are exactly the original text. Drawing the spans as
   // children of one h_flex (not a v_flex, not a list of rows) keeps a token beside the next one:
   // stacking them is what made every token land on its own line over the gutter.
-  codeSpans(line, family, t, selRange = null) {
+  codeSpans(line, family, t, selRange = null, matchRanges = null) {
     const spans = line.tokens ??= tokenize(line.text, family);
     const colors = this.syntaxColors(t);
-    if (!selRange) {
+    const hasMatches = Boolean(matchRanges?.length);
+    if (!selRange && !hasMatches) {
       return h_flex().flex_none().children(spans.map((s) =>
         div().flex_none().when(Boolean(colors[s.kind] ?? null), (e) => e.text_color(colors[s.kind])).child(s.text)));
     }
     const selBg = t.accent + "45";
+    const matchBg = t.accent + "26";
     const children = [];
     let pos = 0;
     for (const s of spans) {
       const end = pos + s.text.length;
       const color = colors[s.kind] ?? null;
-      const push = (text, selected) => {
-        if (!text) return;
+      const pts = [pos, end];
+      if (selRange) {
+        if (selRange.from > pos && selRange.from < end) pts.push(selRange.from);
+        if (selRange.to > pos && selRange.to < end) pts.push(selRange.to);
+      }
+      if (hasMatches) {
+        for (const m of matchRanges) {
+          if (m.end <= pos || m.start >= end) continue;
+          if (m.start > pos && m.start < end) pts.push(m.start);
+          if (m.end > pos && m.end < end) pts.push(m.end);
+        }
+      }
+      pts.sort((a, b) => a - b);
+      for (let i = 0; i < pts.length - 1; i++) {
+        const a = pts[i], b = pts[i + 1];
+        if (a >= b) continue;
+        const text = s.text.slice(a - pos, b - pos);
+        if (!text) continue;
+        const isSel = Boolean(selRange && a >= selRange.from && b <= selRange.to);
+        const isMatch = !isSel && hasMatches && matchRanges.some((m) => a >= m.start && b <= m.end);
         children.push(div().flex_none()
           .when(Boolean(color), (e) => e.text_color(color))
-          .when(selected, (e) => e.bg(selBg))
+          .when(isSel, (e) => e.bg(selBg))
+          .when(isMatch, (e) => e.bg(matchBg))
           .child(text));
-      };
-      if (!selRange || selRange.to <= pos || selRange.from >= end) {
-        push(s.text, false);
-      } else {
-        const a = Math.max(pos, selRange.from) - pos, b = Math.min(end, selRange.to) - pos;
-        push(s.text.slice(0, a), false);
-        push(s.text.slice(a, b), true);
-        push(s.text.slice(b), false);
       }
       pos = end;
     }
@@ -1426,6 +1439,16 @@ class Workspace extends View {
       children.push(div().flex_none().w(6).h(DIFF_ROW).bg(selBg));
     }
     return h_flex().flex_none().children(children);
+  }
+
+  selectedDiffQuery(tab) {
+    if (!tab?.sel) return null;
+    const { side, start, end } = this.normalizeSel(tab.sel);
+    if (start.row !== end.row || start.col >= end.col) return null;
+    const line = this.diffLineAt(tab, start.row, side);
+    if (!line) return null;
+    const text = (line.text ?? "").slice(start.col, end.col);
+    return text.trim() ? text : null;
   }
 
   diffLineAt(tab, rowIdx, side) {
@@ -1554,15 +1577,16 @@ class Workspace extends View {
 
   // A code row clips to its column and slides by `shift`: the gutter stays put while a long
   // line is reached sideways. Spans are one h_flex (see codeSpans), so a token never stacks.
-  diffRow(tab, rowIdx, row, t, size, gutter, family, shift, clipW) {
+  diffRow(tab, rowIdx, row, t, size, gutter, family, shift, clipW, matchLine = null) {
     const { kind, number, text } = row;
     if (kind === "@") return div().w(clipW).px(10).h(DIFF_ROW).flex_none().truncate().bg(t.raised).text_color(t.dim).child(text);
     const gw = this.gutterWidth(gutter, size);
     const sel = this.selRangeForRow(tab, rowIdx, "unified", (text ?? "").length);
+    const matches = matchLine && text ? matchLine(text) : null;
     return h_flex().w(clipW).h(DIFF_ROW).flex_none().gap(8).overflow_hidden()
       .when(kind === "+", (e) => e.bg(t.ansi2 + "18")).when(kind === "-", (e) => e.bg(t.ansi1 + "18"))
       .child(div().w(gw).flex_none().text_right().text_color(t.dim).child(number === undefined ? "" : String(number)))
-      .child(div().flex_none().ml(-shift).child(this.codeSpans(row, family, t, sel)));
+      .child(div().flex_none().ml(-shift).child(this.codeSpans(row, family, t, sel, matches)));
   }
 
   // How wide a line-number column is, in pixels: digits of this font size, and the gap after
@@ -1571,22 +1595,23 @@ class Workspace extends View {
 
   // One side of a pair: its line number, or blank where that side has no line. The gutter stays
   // fixed; the code slides by its own `shift` inside a clipped cell, like VS Code's split diff.
-  sideCell(tab, rowIdx, side, line, t, width, family, shift) {
+  sideCell(tab, rowIdx, side, line, t, width, family, shift, matchLine = null) {
     const sel = line ? this.selRangeForRow(tab, rowIdx, side, (line.text ?? "").length) : null;
+    const matches = matchLine && line?.text ? matchLine(line.text) : null;
     return h_flex().w_full().h(DIFF_ROW).gap(8).overflow_hidden()
       .child(div().w(width).flex_none().text_right().text_color(t.dim).child(line ? String(line.number) : ""))
-      .child(div().flex_none().ml(-shift).child(line ? this.codeSpans(line, family, t, sel) : div()));
+      .child(div().flex_none().ml(-shift).child(line ? this.codeSpans(line, family, t, sel, matches) : div()));
   }
 
   // A row of the aligned view: the old side and the new one, each its own share of the panel.
   // Each side scrolls sideways on its own; one virtual list keeps the rows aligned vertically.
-  pairRow(tab, rowIdx, row, t, size, gutter, family, leftW, rightW, leftShift, rightShift) {
+  pairRow(tab, rowIdx, row, t, size, gutter, family, leftW, rightW, leftShift, rightShift, matchLine = null) {
     if (row.kind === "@") return div().w(leftW + rightW).px(10).h(DIFF_ROW).flex_none().truncate().bg(t.raised).text_color(t.dim).child(row.text);
     const removed = row.left?.kind === "-", added = row.right?.kind === "+", width = this.gutterWidth(gutter, size);
     return h_flex().w(leftW + rightW).h(DIFF_ROW).flex_none()
-      .child(div().w(leftW).flex_none().h_full().px(4).when(removed, (e) => e.bg(t.ansi1 + "20")).child(this.sideCell(tab, rowIdx, "left", row.left, t, width, family, leftShift)))
+      .child(div().w(leftW).flex_none().h_full().px(4).when(removed, (e) => e.bg(t.ansi1 + "20")).child(this.sideCell(tab, rowIdx, "left", row.left, t, width, family, leftShift, matchLine)))
       .child(div().w(rightW).flex_none().h_full().px(4)
-        .when(added, (e) => e.bg(t.ansi2 + "20")).child(this.sideCell(tab, rowIdx, "right", row.right, t, width, family, rightShift)));
+        .when(added, (e) => e.bg(t.ansi2 + "20")).child(this.sideCell(tab, rowIdx, "right", row.right, t, width, family, rightShift, matchLine)));
   }
 
   // A horizontal scrollbar for one side. Both sides share one progress (0..1), so a wheel
@@ -1693,6 +1718,8 @@ class Workspace extends View {
       if (next !== tab.hx.progress) { tab.hx.progress = next; cx.notify(); }
     };
     const hxL = tab.hx.left, hxR = tab.hx.right, progress = tab.hx.progress, selCharW = size * 0.6;
+    const selQuery = this.selectedDiffQuery(tab);
+    const matchLine = selQuery ? search.compileMatcher(selQuery, { case: true }) : null;
     return div().flex_1().min_h(0).relative().font_family(mono).text_size(size).cursor_text().on_scroll_wheel(wheel)
       .on_mouse_down("left", (e, cx) => {
         if (!this.findOpen) this.handle.focus();
@@ -1725,8 +1752,8 @@ class Workspace extends View {
       })
       .child(v_virtual_list(`ws-diff-${tab.key}`, list.length, DIFF_ROW, (i) => String(i),
         (range) => list.slice(range.start, range.end)
-          .map((r, offset) => this.split ? this.pairRow(tab, range.start + offset, r, t, size, gutter, family, leftW, rightW, hxL, hxR)
-            : this.diffRow(tab, range.start + offset, r, t, size, gutter, family, hxL, leftW)))
+          .map((r, offset) => this.split ? this.pairRow(tab, range.start + offset, r, t, size, gutter, family, leftW, rightW, hxL, hxR, matchLine)
+            : this.diffRow(tab, range.start + offset, r, t, size, gutter, family, hxL, leftW, matchLine)))
         .size_full().track_scroll(this.diffScroll).on_size_change(armJump))
       .child(Scrollbar.vertical(`ws-diff-${tab.key}`).viewport_from_layout().absolute().inset_0())
       // The divider and both bars are drawn over the list, so they stay put while code slides.
@@ -1777,9 +1804,23 @@ class Workspace extends View {
     if (tab.preview === "binary") return div().p(14).text_size(12).text_color(t.dim).child("This is a binary file, so there's no text to show.");
     if (!tab.state) return div().p(14).text_size(12).text_color(t.dim).child("Reading the file…");
     // A rendered page reads at the prose size, not at the code size the editor uses.
-    if (renderedMd(tab)) return div().id("ws-md").flex_1().min_h(0).overflow_y_scrollbar().px(18).py(14)
-      .on_mouse_down("left", () => { if (!this.findOpen) this.handle.focus(); })
-      .child(TextView.markdown(`ws-md-${tab.key}`, String(tab.state.value() ?? "")).selectable(true).scrollable(false).text_size(13.5));
+    if (renderedMd(tab)) {
+      const mdText = String(tab.state.value() ?? "");
+      let tv = TextView.markdown(`ws-md-${tab.key}`, mdText).selectable(true).scrollable(false).text_size(13.5)
+        .on_selection_change((sel, cx) => {
+          const next = sel?.text && !sel.text.includes("\n") && sel.text.trim() ? sel.text : null;
+          if (tab.mdSelText !== next) { tab.mdSelText = next; cx.notify(); }
+        });
+      if (tab.mdSelText) {
+        const hlBg = t.accent + "2e";
+        for (const m of search.findAll(mdText, tab.mdSelText, { case: true })) {
+          tv = tv.highlight_range(m.start, m.end, hlBg);
+        }
+      }
+      return div().id("ws-md").flex_1().min_h(0).overflow_y_scrollbar().px(18).py(14)
+        .on_mouse_down("left", () => { if (!this.findOpen) this.handle.focus(); })
+        .child(tv);
+    }
     return div().flex_1().min_h(0).overflow_hidden().p(4).child(Editor.new(tab.state).font_family(mono).text_size(size).size_full());
   }
 
