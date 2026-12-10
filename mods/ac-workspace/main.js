@@ -9,7 +9,7 @@ import { location, placeKey, gitError, needsEditor, tokenize, familyOf, markdown
 import { STORE, readBuckets, loadBucket, saveBucket } from "./store.js";
 import * as git from "./git.js";
 import { syncOf } from "./graph/repos.js";
-import { listFolder, joinPath, nameOf, dirOf, ancestorsOf } from "./tree.js";
+import { listFolder, joinPath, nameOf, dirOf, ancestorsOf, changedTree } from "./tree.js";
 import { FileName, FileMenu, items as fileMenuItems, menuHeight as fileMenuHeight } from "./file-overlays.js";
 import { removeEntry } from "./file-actions.js";
 import { Graph, graphHooks, KEYS } from "./graph/graph.js";
@@ -60,6 +60,9 @@ class Workspace extends View {
     this.space = spaceId();
     const saved = this.adopt(this.space);
     this.view = saved.view; this.sidebar = saved.sidebar; this.split = saved.split; this.folds = saved.folds;
+    // Changes as a tree of folders (the default) or as VS Code's flat list of paths.
+    this.changeTree = saved.changeTree !== false;
+    this.collapsedDirs = new Set(saved.collapsedDirs);
     this.diffSplit = saved.diffSplit; this.historyHeight = saved.historyHeight || null;
     this.tabs = saved.tabs; this.active = saved.active; this.picked = saved.picked ?? null;
     // Source control's repository list: scanned folders and each repository's git status.
@@ -177,7 +180,7 @@ class Workspace extends View {
   adopt(id) { return loadBucket(this.buckets, id); }
 
   keep() {
-    saveBucket(this.buckets, this.space, { view: this.view, sidebar: this.sidebar, split: this.split, diffSplit: this.diffSplit, folds: this.folds, historyHeight: this.historyHeight, tabs: this.tabs, active: this.active, picked: this.picked });
+    saveBucket(this.buckets, this.space, { view: this.view, sidebar: this.sidebar, split: this.split, diffSplit: this.diffSplit, folds: this.folds, historyHeight: this.historyHeight, tabs: this.tabs, active: this.active, picked: this.picked, changeTree: this.changeTree, collapsedDirs: [...(this.collapsedDirs ?? [])] });
     try { localStorage.setItem(STORE, JSON.stringify(this.buckets)); } catch {}
   }
 
@@ -189,6 +192,7 @@ class Workspace extends View {
     this.space = spaceId();
     const saved = this.adopt(this.space);
     this.view = saved.view; this.sidebar = saved.sidebar; this.split = saved.split; this.folds = saved.folds;
+    this.changeTree = saved.changeTree !== false; this.collapsedDirs = new Set(saved.collapsedDirs);
     this.diffSplit = saved.diffSplit; this.historyHeight = saved.historyHeight || null;
     this.tabs = saved.tabs; this.active = saved.active; this.picked = saved.picked ?? null;
     this.repos = []; this.repoStatus = {}; this.scannedKey = null; this.repoSkipped = false;
@@ -1020,6 +1024,13 @@ class Workspace extends View {
       .tooltip(label).accessibility_label(label).on_click(action).child(svg(ICON(icon)).size(13));
   }
 
+  // The letter a status paints with: added green, deleted and conflicted red, renamed the
+  // accent (it is neither a loss nor a gain), anything else the blocked colour, as before.
+  statusColor(status, t) {
+    return status === "A" ? t.ansi2 : status === "D" || status === "U" ? t.ansi1
+      : status === "R" || status === "C" ? t.accent : t.blocked;
+  }
+
   // Source control's repository list, above the commit box: the focused folder and every Git
   // repository up to three levels below it, each row its branch and what is uncommitted. A
   // press pins Changes and History to that repository; "Follow folder" lets go of it again.
@@ -1376,9 +1387,64 @@ class Workspace extends View {
         .when(f.add > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi2).child(`+${f.add}`)))
         .when(f.del > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi1).child(`-${f.del}`)));
     };
+    // A file row of the tree: folded under its folders, so it shows its name alone and the
+    // folder it lives in is the row above it. The status letter sits at the right, as VS
+    // Code's tree does.
+    const treeFileRow = (r) => {
+      const f = r.change, moved = f.status === "R" && f.from;
+      return h_flex().id(`ws-c-${f.path}`).h(moved ? 30 : 23).flex_none().pl(10 + r.depth * 14).pr(10).gap(5).items_center().cursor_pointer()
+        .when(this.selected === f.path, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => this.openWorktreeDiff(f, cx))
+        .child(div().w(10).flex_none())
+        .child(svg(ICON("file")).size(12).flex_none().text_color(t.dim))
+        .child(v_flex().flex_1().min_w(0).gap(0)
+          .child(div().min_w(0).truncate().text_size(11.5).text_color(t.foreground).child(r.name))
+          // A rename keeps the path it came from under the new name, as the flat list shows it.
+          .when(Boolean(moved), (el) => el.child(div().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(f.from))))
+        .when(f.add > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi2).child(`+${f.add}`)))
+        .when(f.del > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi1).child(`-${f.del}`)))
+        .child(div().w(11).flex_none().text_right().text_size(10.5).text_color(this.statusColor(f.status, t)).child(f.status));
+    };
+    // A folder row: folded, it still counts what is under it and says what kind of change it
+    // holds, so a collapsed folder reads as a summary instead of a heading with no content.
+    // The status cell keeps its width when a folder's files are of mixed kinds and it says
+    // nothing, so its counts stay in the column the rows above and below use.
+    const dirRow = (r) => {
+      return h_flex().id(`ws-d-${r.path}`).h(23).flex_none().pl(10 + r.depth * 14).pr(10).gap(5).items_center().cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => this.toggleChangeDir(r.path, cx))
+        .child(svg(ICON(`chevron-${r.open ? "down" : "right"}`)).size(10).flex_none().text_color(t.dim))
+        .child(svg(ICON(r.open ? "folder-open" : "folder")).size(12).flex_none().text_color(t.muted))
+        .child(div().min_w(0).truncate().text_size(11.5).text_color(t.foreground).child(r.name))
+        .child(div().text_size(10).text_color(t.dim).child(String(r.count)))
+        .child(div().flex_1())
+        .when(r.add > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi2).child(`+${r.add}`)))
+        .when(r.del > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi1).child(`-${r.del}`)))
+        .child(div().w(11).flex_none().text_right().text_size(10.5)
+          .text_color(r.status ? this.statusColor(r.status, t) : t.dim).child(r.status ?? ""));
+    };
+    // Tree or flat: the tree folds a folder away, and the two buttons in the heading say which
+    // one is showing. The choice is per space, kept with the rest of the panel's layout.
+    const changedRows = this.changeTree
+      ? changedTree(this.root, files, this.collapsedDirs).map((r) => r.dir ? dirRow(r) : treeFileRow(r))
+      : files.map(row);
+    const treeToggle = (tree, icon, label) => div().id(`ws-changes-${tree ? "tree" : "flat"}`).size(18).flex_none()
+      .flex().items_center().justify_center().rounded(4).cursor_pointer()
+      .when(this.changeTree === tree, (e) => e.bg(t.selected))
+      .text_color(this.changeTree === tree ? t.foreground : t.dim)
+      .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(label).accessibility_label(label)
+      // The heading folds Changes on a press: a switch inside it must not fold it too.
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => {
+        if (this.changeTree === tree) return;
+        this.changeTree = tree; this.keep(); cx.notify();
+      }).child(svg(ICON(icon)).size(12));
     const counts = h_flex().flex_none().gap(6).items_center()
       .when(add + del > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi2).child(`+${add}`))
-        .child(div().text_size(10.5).text_color(t.ansi1).child(`-${del}`)));
+        .child(div().text_size(10.5).text_color(t.ansi1).child(`-${del}`)))
+      .when(files.length > 0, (e) => e
+        .child(treeToggle(true, "list-tree", "Show files as a tree"))
+        .child(treeToggle(false, "list-flat", "Show every changed file in one list")));
     const changesOpen = fold("changes"), historyOpen = fold("history");
     const commitBox = h_flex().flex_none().p(8).gap(6).border_b(1).border_color(t.border)
       .child(div().id("ws-commit").flex_1().min_w(0).h(30).px(8).flex().items_center().rounded(6).border_1().border_color(t.input)
@@ -1389,7 +1455,7 @@ class Workspace extends View {
         .text_size(11.5).cursor_pointer().on_click((_e, cx) => this.commit(cx))
         .child(this.busy === "Committing…" ? "…" : "Commit"));
     const changesBody = v_flex().flex_1().min_h(0).relative()
-      .child(v_flex().id("ws-changes").absolute().inset_0().overflow_y_scroll().py(2).children(files.map(row))
+      .child(v_flex().id("ws-changes").absolute().inset_0().overflow_y_scroll().py(2).children(changedRows)
         .when(!files.length, (e) => e.child(div().p(10).text_size(11).text_color(t.dim)
           .child(this.error ?? (this.ready ? "No changes. Everything is committed." : "Reading…"))))
         .when(this.limited, (e) => e.child(div().px(8).py(3).text_size(10.5).text_color(t.dim).child("Showing the first 1,000 changed files")))
@@ -1428,6 +1494,16 @@ class Workspace extends View {
     this.selected = f.path;
     this.openDiff({ root: this.root, on: this.repoPlace().on, path: f.path, file: f, status: f.status,
       subject: "Uncommitted changes", short: "work" }, cx);
+  }
+
+  // A folder in the changes tree, folded or opened again. A folded folder stays in the saved
+  // state with the panel's layout, so a big tree comes back the way it was left.
+  toggleChangeDir(path, cx) {
+    const collapsed = new Set(this.collapsedDirs ?? []);
+    if (collapsed.has(path)) collapsed.delete(path); else collapsed.add(path);
+    this.collapsedDirs = collapsed;
+    this.keep();
+    cx.notify();
   }
 
   // ---- the editor

@@ -74,12 +74,41 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
 
   // The tree: a file's path from the root, and the folders above it.
   const tree = read("tree.js").replace(/^import .*$/m, "").replace(/^export /gm, "");
-  const t = new Function(tree + "\nreturn { joinPath, nameOf, dirOf, ancestorsOf };")();
+  const t = new Function(tree + "\nreturn { joinPath, nameOf, dirOf, ancestorsOf, changedTree };")();
   assert.strictEqual(t.joinPath("/a", "b/c"), "/a/b/c");
   assert.strictEqual(t.joinPath("/a/", "b"), "/a/b");
   assert.strictEqual(t.nameOf("/a/b/c.js"), "c.js");
   assert.strictEqual(t.dirOf("/a/b/c.js"), "/a/b");
   assert.deepStrictEqual(t.ancestorsOf("/a", "/a/b/c/d.js"), ["/a/b", "/a/b/c"]);
+
+  // Changed files as a tree: folders fold, and a folded folder still counts what it holds.
+  const changes = [
+    { path: "src/app/b.js", status: "M", add: 3, del: 1 },
+    { path: "src/app/a.js", status: "M", add: 1, del: 0 },
+    { path: "src/new/x.js", status: "A", add: 9, del: 0 },
+    { path: "README.md", status: "M", add: 2, del: 2 },
+  ];
+  const treeRows = t.changedTree("/repo", changes);
+  // Folders first (locale order), then the root's own file: each folder open by default.
+  assert.deepStrictEqual(treeRows.map((r) => `${r.dir ? "d" : "f"}${r.depth}:${r.name}`),
+    ["d0:src", "d1:app", "f2:a.js", "f2:b.js", "d1:new", "f2:x.js", "f0:README.md"]);
+  assert.deepStrictEqual(treeRows[0], { dir: true, path: "/repo/src", name: "src", depth: 0,
+    open: true, count: 3, add: 13, del: 1, status: null });
+  // One kind of change under a folder reads as that letter; a mix says nothing.
+  assert.strictEqual(treeRows[4].status, "A");
+  assert.strictEqual(treeRows[1].status, "M");
+  // A file row is the change itself, under its full path.
+  assert.strictEqual(treeRows[6].path, "/repo/README.md");
+  assert.deepStrictEqual(treeRows[6].change, changes[3]);
+  // Folded: the folder's children go, its counts stay.
+  const folded = t.changedTree("/repo", changes, new Set(["/repo/src"]));
+  assert.deepStrictEqual(folded.map((r) => r.name), ["src", "README.md"]);
+  assert.strictEqual(folded[0].open, false);
+  assert.strictEqual(folded[0].count, 3);
+  assert.strictEqual(folded[0].add, 13);
+  // A conflict anywhere under a folder shows on the folder even when it is folded.
+  const conflict = t.changedTree("/repo", [{ path: "a/b.js", status: "U" }, { path: "a/c.js", status: "M" }], new Set(["/repo/a"]));
+  assert.strictEqual(conflict[0].status, "U");
 
   // The store keeps one workspace per space: tabs, view and active tab don't leak.
   const storeCode = read("store.js").replace(/^import .*$/gm, "").replace(/^export /gm, "");
@@ -100,6 +129,20 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
   assert.deepStrictEqual(s.loadBucket(migrated, "spaceB").tabs[0].state, null);
   assert.deepStrictEqual(s.loadBucket(migrated, "spaceA").tabs.map((t) => t.path), ["old.js"]);
   assert.strictEqual(s.loadBucket(migrated, "spaceA").view, "changes");
+
+  // Changes as a tree is the default; a flat list and the folded folders come back as saved.
+  const layout = s.blank();
+  assert.strictEqual(layout.changeTree, true);
+  assert.deepStrictEqual(layout.collapsedDirs, []);
+  layout.changeTree = false;
+  layout.collapsedDirs = ["/repo/src/app"];
+  s.saveBucket(migrated, "spaceE", layout);
+  assert.strictEqual(s.loadBucket(migrated, "spaceE").changeTree, false);
+  assert.deepStrictEqual(s.loadBucket(migrated, "spaceE").collapsedDirs, ["/repo/src/app"]);
+  // A bucket saved before this existed shows the tree.
+  assert.strictEqual(s.loadBucket(s.readBuckets(JSON.stringify({ v: 2, spaces: { spaceF: { view: "changes" } } })), "spaceF").changeTree, true);
+  // Anything but strings in the folded list is dropped, not drawn as a path.
+  assert.deepStrictEqual(s.loadBucket(s.readBuckets(JSON.stringify({ v: 2, spaces: { spaceG: { collapsedDirs: ["/a", 7, null] } } })), "spaceG").collapsedDirs, ["/a"]);
 
   // The picked repository is per space: kept across a restart, and a malformed one drops.
   const picker = s.blank();

@@ -4,7 +4,9 @@
 # 切到别的布局再切回来，让每份 mod 重新 init()。
 set -e
 old=$(herdr-app status 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("layout",""))' 2>/dev/null || true)
-if [ "$old" = "ch" ] || [ -z "$old" ]; then alt="agent-code"; else alt="ch"; fi
+# Switch to another layout and back: that is what makes Herdr re-init the mods.
+# "ch" (the old name) is gone, so anything but agent-code means "go to agent-code".
+if [ "$old" = "agent-code" ]; then alt="main"; else alt="agent-code"; fi
 herdr-app do layout.switch --name "$alt" >/dev/null 2>&1 || true
 sleep 1
 herdr-app do layout.switch --name agent-code >/dev/null 2>&1

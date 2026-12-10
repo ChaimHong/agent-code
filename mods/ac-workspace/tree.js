@@ -68,3 +68,81 @@ export function treeRows(root, expanded, folders) {
   walk(root, 0);
   return out;
 }
+
+// ---- Source control's changes as a tree
+
+// The status a folder shows for what is under it: a conflict wins (it must not be hidden
+// by a fold), one kind of change reads as that letter (a new folder is not one long column
+// of A), and a mix of kinds says nothing — the files inside say it.
+function folderStatus(statuses) {
+  const kinds = new Set(statuses);
+  if (kinds.has("U")) return "U";
+  return kinds.size === 1 ? (statuses[0] ?? null) : null;
+}
+
+/** A path as its folders and its name: "src/app/x.js" is ["src", "app"] and "x.js". */
+function splitPath(path) {
+  const parts = String(path ?? "").split("/").filter(Boolean);
+  return { name: parts.pop() ?? String(path ?? ""), dirs: parts };
+}
+
+/** The changed files as the rows a tree shows, depth-first: folders first, then their files,
+ *  in locale order. `root` names the folder the paths are relative to and is not a row itself.
+ *
+ *  A folder row carries the files under it (`count`), their added and removed lines (`add`,
+ *  `del`), the status they share (`status`), and whether it is folded (`open`, the opposite of
+ *  `collapsed`, so a fresh view shows every folder open). A file row is the change itself
+ *  (`change`), with `path` where it lives — what a press opens. */
+export function changedTree(root, files, collapsed = new Set()) {
+  const tree = { dirs: [], files: [] };
+  for (const file of files ?? []) {
+    if (!file?.path) continue;
+    const { name, dirs } = splitPath(file.path);
+    let node = tree;
+    for (const dir of dirs) {
+      let next = node.dirs.find((d) => d.name === dir);
+      if (!next) { next = { name: dir, dirs: [], files: [] }; node.dirs.push(next); }
+      node = next;
+    }
+    node.files.push({ file, name });
+  }
+  const base = String(root ?? "").replace(/[/\\]+$/, "");
+  // Each folder's own totals, bottom-up and once per folder: the row of a folded folder still
+  // says how many files and lines it holds, so the counts cannot depend on what is shown.
+  const total = (node) => {
+    const sum = { count: 0, add: 0, del: 0, statuses: [] };
+    for (const child of node.dirs) {
+      const below = total(child);
+      sum.count += below.count; sum.add += below.add; sum.del += below.del;
+      for (const s of below.statuses) sum.statuses.push(s);
+    }
+    for (const { file } of node.files) {
+      sum.count++;
+      sum.add += file.add ?? 0;
+      sum.del += file.del ?? 0;
+      sum.statuses.push(file.status);
+    }
+    node.total = sum;
+    return sum;
+  };
+  total(tree);
+  const out = [];
+  const walk = (node, dir, depth) => {
+    node.dirs.sort((a, b) => a.name.localeCompare(b.name));
+    node.files.sort((a, b) => a.name.localeCompare(b.name));
+    for (const child of node.dirs) {
+      if (out.length >= MAX_ROWS) return;
+      const path = joinPath(dir, child.name), sum = child.total;
+      const open = !collapsed.has(path);
+      out.push({ dir: true, path, name: child.name, depth, open,
+        count: sum.count, add: sum.add, del: sum.del, status: folderStatus(sum.statuses) });
+      if (open) walk(child, path, depth + 1);
+    }
+    for (const { file, name } of node.files) {
+      if (out.length >= MAX_ROWS) return;
+      out.push({ dir: false, path: joinPath(dir, name), name, depth, open: false, change: file });
+    }
+  };
+  walk(tree, base, 0);
+  return out;
+}
