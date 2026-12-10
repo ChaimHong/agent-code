@@ -199,8 +199,11 @@ export function menuFor(target, ctx) {
 
 export const menuHeight = (items) => 10 + items.reduce((n, i) => n + (i.separator ? 9 : 30), 0);
 
-const remoteChoice = (ctx) => ({ id: "remote", label: "Remote", value: ctx.remotes.includes("origin") ? "origin" : ctx.remotes[0],
+const remoteChoice = (ctx) => ({ id: "remote", label: "Remote", value: defaultRemote(ctx),
   options: ctx.remotes.map((r) => ({ value: r, label: r })) });
+// The remote a push uses when its dialog is skipped: the one the dialog preselects,
+// origin when there is one, else the first in the repository's list.
+export const defaultRemote = (ctx) => ctx.remotes?.includes("origin") ? "origin" : ctx.remotes?.[0];
 const mergeNote = (a) => (a.merge ? " It's a merge commit: its changes against its first parent are used." : "");
 
 // The dialog an action asks first, or null when it runs at once.
@@ -253,13 +256,15 @@ export function dialogFor(action, ctx) {
         { value: "mixed", label: "Mixed", detail: "Keep every change, unstaged" },
         { value: "hard", label: "Hard", detail: "Discard every change", danger: true }] } };
     case "push": return { title: "Push branch", detail: `Push ${a.name}.`, choice: remoteChoice(ctx),
-      checks: [{ id: "upstream", label: "Set as upstream", value: true }], confirm: "Push" };
+      checks: [{ id: "upstream", label: "Set as upstream", value: true },
+        { id: "quiet", label: "Don't ask again for this repository", value: false }], confirm: "Push" };
     case "pushTag": return { title: "Push tag", detail: `Push the tag ${a.name}.`, choice: remoteChoice(ctx), confirm: "Push" };
     case "commit": return { title: "Commit", detail: ctx.current ? `Commit to ${ctx.current}.` : "You're on a detached HEAD: the commit belongs to no branch until you create one.",
       inputs: [{ id: "message", label: "Message", value: "", text: true }],
       // With changes already staged, commit just those unless the person ticks this.
       checks: [{ id: "all", label: "Stage every change first (untracked too)", value: !a.staged }], confirm: "Commit" };
-    case "pull": return { title: "Pull", detail: `Fast-forward ${cur} to ${a.upstream}? A pull that can't fast-forward changes nothing.`, confirm: "Pull" };
+    // Pull runs without a dialog: it is fast-forward-only and non-destructive.
+    case "pull": return null;
     case "stash": return { title: "Stash uncommitted changes", inputs: [{ id: "message", label: "Message", value: "", optional: true }],
       checks: [{ id: "untracked", label: "Include untracked files", value: true }], confirm: "Stash" };
     case "resetUncommitted": return { title: "Reset uncommitted changes", detail: "Reset the working tree to HEAD.", confirm: "Reset",

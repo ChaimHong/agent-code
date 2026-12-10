@@ -175,5 +175,59 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
   const spans = m.markdownRow("### `x` **y** z").spans;
   assert.strictEqual(spans.map((s) => s.text).join(""), "### `x` **y** z");
 
-  console.log("ok: model, tree and store");
+  // Pull needs no confirmation: its dialog is null, while Push still asks and
+  // carries the per-repository "don't ask again" checkbox.
+  const graphCode = read("graph/gitgraph.js").replace(/^import .*$/gm, "").replace(/^export /gm, "");
+  const gg = new Function(graphCode + "\nreturn { dialogFor, defaultRemote };\n")();
+  const pushCtx = { root: "/repo", on: null, current: "main", head: "abc", remotes: ["origin", "upstream"] };
+  assert.strictEqual(gg.dialogFor({ type: "pull", upstream: "origin/main" }, pushCtx), null);
+  const pushSpec = gg.dialogFor({ type: "push", name: "main" }, pushCtx);
+  assert.ok(pushSpec.checks.some((c) => c.id === "quiet"));
+  assert.strictEqual(gg.defaultRemote(pushCtx), "origin");
+  assert.strictEqual(gg.defaultRemote({ remotes: ["backup"] }), "backup");
+
+  // The quiet-push choice is keyed by repository (and machine) and only a real
+  // boolean stored under that key counts. One repo's choice leaves another alone.
+  const prefsCode = read("graph/push-prefs.js").replace(/^export /gm, "");
+  const p = new Function(prefsCode + "\nreturn { quietPush, rememberQuietPush };\n")();
+  const repoA = { root: "/repo/a", on: null }, repoB = { root: "/repo/b", on: null }, remote = { root: "/repo/a", on: "vps" };
+  assert.strictEqual(p.quietPush(null, repoA), false);
+  const saved = p.rememberQuietPush(null, repoA, true);
+  assert.strictEqual(p.quietPush(saved, repoA), true);
+  assert.strictEqual(p.quietPush(saved, repoB), false, "another repository still asks");
+  assert.strictEqual(p.quietPush(saved, remote), false, "the same path on another machine still asks");
+  assert.strictEqual(p.quietPush(p.rememberQuietPush(saved, repoA, false), repoA), false);
+  assert.strictEqual(p.quietPush({ [repoA.root]: "yes" }, repoA), false, "only a real boolean counts");
+
+  // ---- the Files view's right-click menu
+  // Its rows and the popup's height are decided here, so the height follows the rows:
+  // a fixed height silently clipped the menu once a row was added.
+  const menuCode = read("file-overlays.js")
+    .replace(/^import .*$/gm, "")
+    .replace(/^export /gm, "") +
+    "\nreturn { items, menuHeight };";
+  // The real `fileManagerLabel` reads `window()`; only that host call is stubbed, so the
+  // labels the test checks are the ones the mod actually draws.
+  const menus = (platform) => new Function("AIOO_PLATFORM",
+    "const window = () => ({ platform: AIOO_PLATFORM });\n" + menuCode)(platform);
+  const mac = menus("macos");
+  const fileRow = { path: "/r/a/b.js", rel: "a/b.js", name: "b.js", dir: false, parent: "/r/a" };
+  const folderRow = { path: "/r/a", rel: "a", name: "a", dir: true, parent: "/r" };
+  const ids = (list) => list.filter((i) => !i.sep).map((i) => i.id);
+  // The local menu names the platform's file manager and offers a terminal here.
+  assert.ok(ids(mac.items(fileRow)).includes("open-folder"));
+  assert.ok(ids(mac.items(fileRow)).includes("open-terminal"));
+  assert.ok(ids(mac.items(fileRow)).includes("copy-relative"));
+  assert.strictEqual(mac.items(fileRow).find((i) => i.id === "open-folder").label, "Reveal in Finder");
+  assert.strictEqual(menus("windows").items(fileRow).find((i) => i.id === "open-folder").label, "Show in Explorer");
+  assert.strictEqual(menus("linux").items(fileRow).find((i) => i.id === "open-folder").label, "Open in File Manager");
+  // A remote tree has no local file manager or terminal to open into: those rows go.
+  assert.ok(!ids(mac.items(fileRow, "vps")).includes("open-folder"));
+  assert.ok(!ids(mac.items(fileRow, "vps")).includes("open-terminal"));
+  assert.ok(ids(mac.items(fileRow, "vps")).includes("new-file"), "the disk rows stay");
+  // The height is the rows it draws, not a number that can fall behind them.
+  assert.strictEqual(mac.menuHeight([{ sep: true }, { id: "new-file" }]), 10 + 9 + 30);
+  assert.ok(mac.menuHeight(mac.items(folderRow)) > 214, "the old fixed 214 would clip this menu");
+
+  console.log("ok: model, tree, store, push preferences, file menu");
 })();

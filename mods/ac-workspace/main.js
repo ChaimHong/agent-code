@@ -3,18 +3,18 @@
 // editor that keeps every file and every diff it was given, each in its own tab. The history
 // is the vendored git-graph column in graph/, whose pressed commit spreads its files out under it.
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, Editor, EditorState, TextView, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, Editor, EditorState, TextView, Scrollbar, ScrollHandle, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, notify, nextCommand, checking, props, shared, setShared, openOverlay, pickFolder, spaces, appHome } from "herdr";
 import { location, placeKey, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath } from "./model.js";
 import { STORE, readBuckets, loadBucket, saveBucket } from "./store.js";
 import * as git from "./git.js";
 import { syncOf } from "./graph/repos.js";
-import { listFolder, joinPath, nameOf, dirOf } from "./tree.js";
-import { FileName, FileMenu } from "./file-overlays.js";
+import { listFolder, joinPath, nameOf, dirOf, ancestorsOf } from "./tree.js";
+import { FileName, FileMenu, items as fileMenuItems, menuHeight as fileMenuHeight } from "./file-overlays.js";
 import { removeEntry } from "./file-actions.js";
 import { Graph, graphHooks, KEYS } from "./graph/graph.js";
 import * as search from "./search.js";
-import { perform, openDialog } from "./graph/act.js";
+import { perform, openDialog, silentValues } from "./graph/act.js";
 import GraphRole from "./graph/role.js";
 
 const ICON = (name) => `mods/ac-workspace/icons/${name}.svg`;
@@ -73,6 +73,8 @@ class Workspace extends View {
     // One list drives both lines of an aligned diff, so it keeps one scroll handle: jumping to
     // the first changed row moves the pair into view without the two sides drifting apart.
     this.diffScroll = VirtualListScrollHandle.new();
+    this.treeScroll = ScrollHandle.new();
+    this.pendingScroll = null;
     // "Already jumped to the first change" is runtime only — a saved tab.jumped would keep
     // every reopened diff stuck at the top on the next launch.
     this.jumpedTabs = new Set();
@@ -138,6 +140,7 @@ class Workspace extends View {
       for (;;) {
         const command = await nextCommand(), at = command.indexOf(":"), what = at < 0 ? command : command.slice(0, at), arg = command.slice(at + 1);
         if (what === "show") { if (arg === "search") this.searchScope = null; this.show(arg, cx); }
+        else if (what === "reveal-active") this.revealActive(cx);
         // `pane.go` handed this mod the keyboard (mod.json focusable): take it, then the box.
         else if (what === "focus") {
           const rootH = this.view === "search" ? this.searchHandle : this.handle;
@@ -161,7 +164,7 @@ class Workspace extends View {
         cx.notify();
       }
     });
-    if (!checking()) cx.spawn(async (cx) => this.openActive(cx));
+    if (!checking()) cx.spawn(async (cx) => this.openActive(cx, { focus: false }));
   }
 
   // The wrapper's close (it is the exported view): drop the graph's hooks, then let go of
@@ -189,12 +192,18 @@ class Workspace extends View {
     this.diffSplit = saved.diffSplit; this.historyHeight = saved.historyHeight || null;
     this.tabs = saved.tabs; this.active = saved.active; this.picked = saved.picked ?? null;
     this.repos = []; this.repoStatus = {}; this.scannedKey = null; this.repoSkipped = false;
+    // History reads from the picked repository, which belongs to this space. Carry it over,
+    // or the graph keeps its old folder and `graph.pane()` sees no key change to refresh on.
+    this.graph.folder = this.picked?.cwd ?? null;
+    this.graph.on = this.picked?.on ?? null;
+    this.graph.opened = null;
+    this.graph.refresh(cx, true);
     // Different space, different diffs: a key reused here must still jump to its first change.
     this.jumpedTabs.clear();
     setShared("ac-workspace.view", this.view);
     this.selected = null; this.expanded = new Set(); this.folders = new Map();
     this.nextAt = 0;
-    cx.spawn(async (cx) => this.openActive(cx));
+    cx.spawn(async (cx) => this.openActive(cx, { focus: false }));
     // No cx.notify() here: render() calls switchSpace() during the render phase, and a
     // notify there is rejected. The current render already draws the new space's state,
     // and openActive's async reads notify when they finish.
@@ -419,6 +428,11 @@ class Workspace extends View {
         const folderRoot = await git.repository(p.cwd, on);
         if (map !== this.map || placeKey(this.repoPlace()) !== key) return;
         this.filesRoot = folderRoot;
+        if (this.pendingReveal) {
+          const pending = this.pendingReveal;
+          this.pendingReveal = null;
+          if (folderRoot && this.view === "files") this.reveal(pending, cx);
+        }
         const root = this.picked ? this.picked.cwd : folderRoot;
         this.root = root;
         if (!root) { this.error = "Select a repository below, or focus a terminal in one."; this.changes = []; this.ready = true; return; }
@@ -549,19 +563,20 @@ class Workspace extends View {
   }
 
   // Opening it reads what the tab needs: a file's text, or a diff's lines.
-  openActive(cx) {
+  openActive(cx, { focus = true } = {}) {
     const tab = this.tab();
     if (!tab) return;
-    if (tab.kind === "file" && tab.text === null && !tab.error) this.loadFile(tab, cx);
+    if (tab.kind === "file" && tab.text === null && !tab.error) this.loadFile(tab, cx, { focus });
     // Text kept from before, editor released on switch-away: rebuild it now, or the tab
     // sits at "Reading the file…" with cached text and no editor forever.
     else if (needsEditor(tab)) this.makeEditor(tab);
     if (tab.kind === "diff" && tab.rows === null && !tab.error) this.loadDiff(tab, cx);
-    this.focusTab(tab, cx);
+    if (focus) this.focusTab(tab, cx);
     if (this.findOpen) this.runFind(cx);
+    if (this.view === "files" && tab.kind === "file" && tab.path) this.reveal(tab.path, cx);
   }
 
-  loadFile(tab, cx) {
+  loadFile(tab, cx, { focus = true } = {}) {
     const key = tab.key;
     cx.spawn(async (cx) => {
       try {
@@ -575,8 +590,9 @@ class Workspace extends View {
         tab.preview = null;
         if (this.active === key) {
           this.makeEditor(tab);
-          // Give the keyboard to the workspace/editor, not the terminal it was opened from.
-          this.focusTab(tab, cx);
+          // Give the keyboard to the workspace/editor only when opened/picked directly,
+          // not when restoring tabs on space switch or startup.
+          if (focus) this.focusTab(tab, cx);
           if (this.findOpen) this.runFind(cx);
         }
       } catch (e) {
@@ -725,9 +741,10 @@ class Workspace extends View {
   }
 
   // A repository row's Pull / Push, for that row's repository (`path`), which may not be the
-  // one the panel has pinned. Both go through the graph's own action chain: a confirm dialog
-  // (Push also picks the remote), stale-repo checks, a toast, and a refresh of the history and
-  // this view. Pull stays fast-forward-only, as the graph's menu does.
+  // one the panel has pinned. Both go through the graph's own action chain: Pull runs at once,
+  // Push asks the first time (picking a remote) and then remembers per repository. Either way
+  // there are stale-repo checks, a toast, and a refresh of the history and this view. Pull
+  // stays fast-forward-only, as the graph's menu does.
   syncRepository(path, kind, st, cx) {
     if (!path || this.busy) return;
     const remotes = st?.remotes ?? [];
@@ -739,7 +756,16 @@ class Workspace extends View {
     // The dialog calls perform on confirm; perform stamps KEYS.changed, which our poll
     // watches, so both the history and this Source control list refresh themselves.
     if (openDialog(action, ctx)) return;
-    cx.spawn(async (cx) => { await perform(action, {}, ctx); });
+    const values = silentValues(action, ctx);
+    cx.spawn(async (cx) => { await perform(action, values, ctx); });
+  }
+
+  // Reveal the file currently open in the editor's active tab. The Files view can then
+  // expand its parent folders and select the matching tree row.
+  revealActive(cx) {
+    this.show("files", cx);
+    const tab = this.tab();
+    if (tab?.kind === "file" && tab.path) this.reveal(tab.path, cx);
   }
 
   // ---- file changes (new / rename / delete), reported by the Files view's overlays
@@ -806,10 +832,21 @@ class Workspace extends View {
   // Clicking a file in Source control or History reveals it in the tree.
   reveal(path, cx) {
     const root = this.filesRoot;
-    if (root) {
-      for (const dir of ancestorsOf(root, path)) { this.expanded.add(dir); this.loadFolder(dir, this.map, cx); }
+    if (!root) {
+      this.pendingReveal = path;
+      this.view = "files";
+      this.refresh(cx, true);
+      return;
     }
-    this.selected = path;
+    const base = root.replace(/[/\\]+$/, "");
+    const rel = path.startsWith(base + "/") || path.startsWith(base + "\\") ? path.slice(base.length + 1) : path;
+    const dirs = ancestorsOf(root, path);
+    const unchanged = this.view === "files" && this.selected === rel && this.folders.has(root) && dirs.every((d) => this.expanded.has(d));
+    this.pendingScroll = rel;
+    if (unchanged) { cx.notify(); return; }
+    this.loadFolder(root, this.map, cx);
+    for (const dir of dirs) { this.expanded.add(dir); this.loadFolder(dir, this.map, cx); }
+    this.selected = rel;
     this.view = "files";
     this.keep();
     cx.notify();
@@ -1140,10 +1177,8 @@ class Workspace extends View {
           cx.stop_propagation();
           this.selected = r.rel;
           const parent = r.dir ? r.path : dirOf(r.path) || root;
-          openOverlay({ mod: "ac-workspace", kind: "popup", at: "pointer", width: 210, height: 214,
-            props: { role: "file-menu", root, on: this.place().on ?? null,
-              target: { path: r.path, rel: r.rel, name: r.name, dir: r.dir, parent, parentLabel: nameOf(parent) ?? parent } } });
-          cx.notify();
+          const target = { path: r.path, rel: r.rel, name: r.name, dir: r.dir, parent, parentLabel: nameOf(parent) ?? parent };
+          this.openRowMenu(target, root, cx);
         })
         .child(r.dir ? svg(ICON(`chevron-${r.open ? "down" : "right"}`)).size(10).flex_none().text_color(t.dim) : div().w(10).flex_none())
         .child(svg(ICON(r.dir ? "folder" : "file")).size(12).flex_none().text_color(r.dir ? t.muted : color ?? t.dim))
@@ -1151,12 +1186,38 @@ class Workspace extends View {
         .when(Boolean(r.change), (e) => e.child(div().text_size(10).text_color(color).child(r.change.status)));
     };
     const empty = !rows.length;
+    if (this.pendingScroll) {
+      const idx = rows.findIndex((r) => r.rel === this.pendingScroll);
+      if (idx >= 0) {
+        this.treeScroll.scroll_to_item(idx);
+        this.pendingScroll = null;
+      }
+    }
     return v_flex().flex_1().min_h(0).child(head)
       .child(div().flex_1().min_h(0).relative()
-        .child(v_flex().id("ws-tree").absolute().inset_0().overflow_y_scroll().py(4).p(4).children(rows.map(row))
+        .child(v_flex().id("ws-tree").absolute().inset_0().overflow_y_scroll().track_scroll(this.treeScroll).py(4).p(4).children(rows.map(row))
+          // A right-click on the empty part of the tree aims at the root, so New File and
+          // New Folder are reachable without first finding a row to press.
+          .on_mouse_down("right", (e, cx) => {
+            const fill = 8 + rows.length * TREE_ROW;
+            if ((e.local_position?.y ?? 0) <= fill) return;
+            cx.stop_propagation();
+            this.selected = null;
+            this.openRowMenu({ path: root, rel: "", name: nameOf(root) ?? root, dir: true, parent: root, parentLabel: "" }, root, cx);
+          })
           .when(empty, (e) => e.child(div().p(8).text_size(11).text_color(t.dim)
             .child(this.folders.get(root)?.loading ? "Loading…" : this.folders.get(root)?.error ?? "This folder is empty."))))
         .child(Scrollbar.vertical("ws-tree").absolute().inset_0()));
+  }
+
+  // The tree row's right-click menu. `target` names the row the menu acts on; the menu
+  // refreshes the tree afterwards through ac-workspace.fileevent / filedelete.
+  openRowMenu(target, root, cx) {
+    const on = this.place().on ?? null;
+    openOverlay({ mod: "ac-workspace", kind: "popup", at: "pointer", width: 210,
+      height: fileMenuHeight(fileMenuItems(target, on)),
+      props: { role: "file-menu", root, on, space: spaceId(), target } });
+    cx.notify();
   }
 
   // A query box with VS Code's three options (Aa / ab / .*), an optional folder scope, then

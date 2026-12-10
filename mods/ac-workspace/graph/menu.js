@@ -5,7 +5,7 @@ import { v_flex, h_flex } from "gpui-base";
 import { props, closeOverlay, notify, theme, run, exec } from "herdr";
 import { menuFor } from "./gitgraph.js";
 import { readCommitMessage } from "./copy-message.js";
-import { perform, openDialog, showChanges } from "./act.js";
+import { perform, openDialog, silentValues, showChanges } from "./act.js";
 
 // A glyph of this mod, or another mod's icon by its path (Herdr's own Changes icon).
 export const icon = (name) => (name.includes("/") ? name : `mods/ac-workspace/graph/icons/${name}.svg`);
@@ -49,7 +49,8 @@ export class Menu {
     } else {
       // Runs here, then closes: a closed popup's tasks would be cancelled.
       this.busy = i;
-      cx.spawn(async (cx) => { await perform(a, {}, ctx); closeOverlay(overlay); cx.notify(); });
+      const values = silentValues(a, ctx);
+      cx.spawn(async (cx) => { await perform(a, values, ctx); closeOverlay(overlay); cx.notify(); });
     }
     cx.notify();
   }

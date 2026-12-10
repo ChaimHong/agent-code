@@ -47,3 +47,17 @@ async function run(action, args, on) {
 export function createEntry(path, isDir, on) { return run(isDir ? "folder" : "file", [path], on); }
 export function renameEntry(from, to, on) { return run("rename", [from, to], on); }
 export function removeEntry(path, on) { return run("remove", [path], on); }
+
+// Open a folder in the system file manager. On macOS a file is revealed (selected),
+// on the other platforms its parent folder is opened. Paths are argv, never script text.
+export async function revealInFileManager(path, isDir) {
+  const platform = window()?.platform ?? "macos";
+  const folder = isDir ? path : (() => { const clean = String(path ?? "").replace(/[/\\]+$/, ""); const at = clean.search(/[/\\][^/\\]*$/); return at < 0 ? clean : clean.slice(0, at); })();
+  let cmd, args;
+  if (platform === "macos") { cmd = "open"; args = isDir ? ["--", folder] : ["-R", "--", path]; }
+  else if (platform === "windows") { cmd = "explorer"; args = [isDir ? path : folder]; }
+  else { cmd = "xdg-open"; args = [folder]; }
+  const r = await exec(cmd, args).catch((e) => { throw new Error(String(e?.message ?? e)); });
+  if (r.code !== 0) throw new Error(r.stderr?.trim() || r.stdout?.trim() || "Couldn't open the file manager");
+  return r;
+}

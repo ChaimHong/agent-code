@@ -5,7 +5,7 @@ import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { props, closeOverlay, theme } from "herdr";
 import { dialogFor, initialValues, validate } from "./gitgraph.js";
-import { perform } from "./act.js";
+import { perform, rememberPushChoice } from "./act.js";
 import { icon } from "./menu.js";
 
 export class Dialog {
@@ -36,6 +36,9 @@ export class Dialog {
     const { action, ctx, overlay } = props();
     const problem = validate(action, this.values, ctx);
     if (problem) { this.error = problem; cx.notify(); return; }
+    // A push can be made silent from now on: remember that choice for this
+    // repository before running, so even a fast action leaves it behind.
+    rememberPushChoice(ctx, this.values);
     this.busy = true; this.error = null;
     cx.spawn(async (cx) => {
       const result = await perform(action, this.values, ctx, { toast: false });

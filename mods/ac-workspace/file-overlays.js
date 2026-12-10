@@ -5,9 +5,9 @@
 // the tree, the open tabs and the disk stay in step.
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { props, closeOverlay, openOverlay, theme, run, notify } from "herdr";
-import { nameOf, joinPath } from "./tree.js";
-import { checkName, createEntry, renameEntry } from "./file-actions.js";
+import { props, closeOverlay, openOverlay, theme, run, notify, window } from "herdr";
+import { nameOf, joinPath, dirOf } from "./tree.js";
+import { checkName, createEntry, renameEntry, revealInFileManager } from "./file-actions.js";
 
 const ICON = (name) => `mods/ac-workspace/icons/${name}.svg`;
 
@@ -95,28 +95,39 @@ export class FileName {
 
 // ---- the right-click menu
 
-function items(target) {
-  const tg = target ?? {};
+// The file manager's own name on this platform, so the row doesn't say "Finder" on Windows.
+const fileManagerLabel = () => window()?.platform === "windows" ? "Show in Explorer" : window()?.platform === "linux" ? "Open in File Manager" : "Reveal in Finder";
+
+// `on` is the machine the tree reads: a remote one has no local file manager or terminal
+// to open its paths in, so those rows are left out rather than failing on a press.
+export function items(target, on = null) {
+  const tg = target ?? {}, local = !on;
   // A directory is searched in place; a file searches the folder it sits in.
   const label = tg.dir ? "Find in Folder…" : "Find in This Folder…";
   return [
     { id: "find-in-folder", label, icon: "search" },
+    ...(local ? [{ id: "open-folder", label: fileManagerLabel(), icon: "folder-open" }] : []),
+    ...(local ? [{ id: "open-terminal", label: "Open Terminal Here", icon: "terminal" }] : []),
     { sep: true },
     { id: "new-file", label: "New File…", icon: "file-plus" },
     { id: "new-folder", label: "New Folder…", icon: "folder-plus" },
     { sep: true },
     { id: "rename", label: "Rename…", icon: "rename" },
     { id: "copy", label: "Copy Path", icon: "copy" },
+    { id: "copy-relative", label: "Copy Relative Path", icon: "copy" },
     { sep: true },
     { id: "delete", label: "Delete", icon: "trash", danger: true },
   ];
 }
 
+// The popup's height: one 30px row each and 9px a separator, plus the menu's padding.
+export const menuHeight = (list) => 10 + list.reduce((n, it) => n + (it.sep ? 9 : 30), 0);
+
 export class FileMenu {
   init(cx) {
     const p = props() ?? {};
     this.target = p.target ?? {};
-    this.items = items(this.target);
+    this.items = items(this.target, p.on ?? null);
     this.at = -1;
     this.handle = cx.focus_handle();
     this.handle.focus();
@@ -158,6 +169,33 @@ export class FileMenu {
       cx.write_to_clipboard(tg.path);
       closeOverlay(p.overlay);
       notify({ title: "Path copied", body: tg.path, level: "success", timeout: 2000 });
+      return;
+    }
+    // Relative to the tree's root, which is the repository the Files view lists.
+    if (it.id === "copy-relative") {
+      const root = String(p.root ?? "").replace(/[/\\]+$/, "");
+      const rel = root && tg.path.startsWith(root) ? tg.path.slice(root.length).replace(/^[/\\]/, "") : tg.path;
+      cx.write_to_clipboard(rel);
+      closeOverlay(p.overlay);
+      notify({ title: "Relative path copied", body: rel, level: "success", timeout: 2000 });
+      return;
+    }
+    if (it.id === "open-folder") {
+      closeOverlay(p.overlay);
+      cx.spawn(async () => {
+        try { await revealInFileManager(tg.path, tg.dir); }
+        catch (e) { notify({ title: "Couldn't open the file manager", body: String(e?.message ?? e), level: "error" }); }
+      });
+      return;
+    }
+    // A terminal starts where the row is: in the folder itself, or beside the file.
+    if (it.id === "open-terminal") {
+      const folder = tg.dir ? tg.path : (tg.parent || dirOf(tg.path));
+      closeOverlay(p.overlay);
+      if (!folder) return;
+      // The space that pressed it: a real id only, the placeholder would create elsewhere.
+      const space = p.space && !String(p.space).startsWith("*") ? p.space : null;
+      run("tab.new", space ? { folder, space } : { folder });
       return;
     }
     if (it.id === "delete") return this.remove(cx);

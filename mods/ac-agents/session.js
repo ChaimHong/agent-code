@@ -6,8 +6,15 @@
 //   claude  ~/.claude/projects/-<cwd>/<id>.jsonl
 //   codex   ~/.codex/sessions/<y>/<m>/<d>/rollout-<start>_<id>.jsonl   (its meta holds the cwd)
 //   agy     ~/.gemini/antigravity-cli/conversation_summaries.db -> brain/<id>/.system_generated/logs/transcript.jsonl
-// The session a terminal is on is the newest file of the folder its agent runs in — the
-// foreground's cwd, not the shell's: a shell sitting in the agent's folder is not that agent.
+//
+// Which session a terminal is on is decided by that terminal's agent process, not by the folder:
+// one folder can hold many sessions (24 here), and "the newest file of the folder" would give
+// every agent in that folder the newest session's name — a new session in a folder then renamed
+// all its neighbours. So an agent's own start is the key:
+//   - a file made when it started (its name carries the start time: pi and Codex) is its own;
+//   - a resumed session is one that existed before the start and is written after it;
+//   - and the answer is kept per terminal (localStorage) until that terminal's process changes,
+//     so a sweep never moves a row to another session.
 //
 // Reading goes through `sh`: a mod's `fs/promises` has no stat and is held to the folders it
 // declares, while `exec` runs with the user's own environment, as the agents' own folders need.
@@ -17,8 +24,9 @@ const REFRESH = 10000; // ms between sweeps; a file is only read again when it g
 const HEAD = 160 * 1024; // bytes from a session's start: the first ask
 const TAIL = 16 * 1024; // bytes from its end: the last /name
 const MAX = 120; // characters of an intent shown
-
-const sh = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
+// A session file and the process that made it start within this of each other: room for a slow
+// start, too short to mistake a neighbour's session (made minutes apart) for it.
+const NEAR = 120000;
 
 // The agents this can read, by the name the agent reports (or the program, for a plain `pi`).
 const kindOf = (a) => {
@@ -105,31 +113,83 @@ function read(kind, head, tail) {
   return { name: null, first };
 }
 
-// The newest session file for a folder, as "file mtime", or "" when there is none.
-const NEWEST = `
-d=$1
-[ -d "$d" ] || exit 0
-f=$(ls -t "$d"/*.jsonl 2>/dev/null | head -1)
-[ -n "$f" ] || exit 0
-m=$(stat -f %m "$f" 2>/dev/null || stat -c %Y "$f" 2>/dev/null)
-printf '%s %s\\n' "$f" "\${m:-0}"`;
+// The start a session file's own name carries, in ms, or null when the name has no time in it.
+// Pi: `2026-12-09T09-14-59-278Z_<id>.jsonl`, UTC. Codex: `rollout-2026-12-03T11-33-28-<id>.jsonl`,
+// written in local time.
+function nameStamp(file) {
+  const base = String(file).split("/").pop() ?? "";
+  let m = base.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})(?:-(\d{3}))?Z_/);
+  if (m) return Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6], m[7] ? +m[7] : 0);
+  m = base.match(/^rollout-(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})/);
+  if (m) return new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]).getTime();
+  return null;
+}
 
-// Codex files by date, not by folder: the newest rollouts, of the ones started in this folder.
-const CODEX = `
-f=$(ls -t "$HOME"/.codex/sessions/*/*/*/*.jsonl 2>/dev/null | head -80 |
-  while IFS= read -r c; do
-    head -c 4096 "$c" | grep -qF "\\"cwd\\":\\"$1\\"" && { echo "$c"; break; }
-  done)
-[ -n "$f" ] || exit 0
-m=$(stat -f %m "$f" 2>/dev/null || stat -c %Y "$f" 2>/dev/null)
-printf '%s %s\\n' "$f" "\${m:-0}"`;
+// A timestamp an agent wrote (`2026-12-09 09:06:30.898676+00:00`), in ms.
+function sqlStamp(value) {
+  const m = String(value ?? "").match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?/);
+  if (!m) return null;
+  const ms = m[7] ? Math.floor(Number(`0.${m[7]}`) * 1000) : 0;
+  let t = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6], ms);
+  const off = m[8];
+  if (off && off !== "Z") {
+    const o = off.match(/^([+-])(\d{2}):?(\d{2})$/);
+    if (o) t -= (o[1] === "-" ? -1 : 1) * (+o[2] * 60 + +o[3]) * 60000;
+  }
+  return t;
+}
+
+// The session file an agent started with: the one made when it started, closest first.
+function pickNear(list, start) {
+  let best = null;
+  for (const file of list) {
+    const ts = nameStamp(file);
+    if (ts == null) continue;
+    const away = Math.abs(ts - start);
+    if (away <= NEAR && (!best || away < best.away)) best = { file, away };
+  }
+  return best?.file ?? null;
+}
+
+// A resumed session: the newest file that already existed when the agent started.
+function pickBefore(list, start) {
+  let best = null;
+  for (const file of list) {
+    const ts = nameStamp(file);
+    if (ts == null || ts > start + 2000) continue;
+    if (!best || ts > best.ts) best = { file, ts };
+  }
+  return best?.file ?? null;
+}
 
 // All of an agent's intents, swept off the UI thread and kept until its session file grows.
 export class Intents {
   constructor() {
     this.byAddress = new Map(); // address -> { intent, also }
     this.reads = new Map(); // session file -> { stamp, value }
+    this.bound = Intents.load(); // terminal address -> { pid, kind, file | id }
     this.busy = false;
+  }
+
+  // Which session each terminal is on, kept across restarts: a terminal's process id is the
+  // only thing that has to change for a new session.
+  static load() {
+    try {
+      const v = JSON.parse(localStorage.getItem("sessions") ?? "{}");
+      return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+    } catch { return {}; }
+  }
+
+  save() {
+    if (checking()) return;
+    try { localStorage.setItem("sessions", JSON.stringify(this.bound)); } catch { /* not fatal */ }
+  }
+
+  bind(address, entry) {
+    const old = this.bound[address];
+    if (old && old.pid === entry.pid && old.kind === entry.kind && old.file === entry.file && old.id === entry.id) return;
+    this.bound[address] = entry;
+    this.save();
   }
 
   get(address) {
@@ -148,7 +208,8 @@ export class Intents {
     this.busy = true;
     cx.spawn(async (cx) => {
       try {
-        const local = new Set(terminals().filter((t) => t.state === "live" && !t.address.includes("/")).map((t) => t.address));
+        const live = terminals().filter((t) => t.state === "live" && !t.address.includes("/"));
+        const local = new Set(live.map((t) => t.address));
         const next = new Map();
         for (const a of agents()) {
           const kind = kindOf(a);
@@ -157,6 +218,14 @@ export class Intents {
           if (found) next.set(a.address, found);
         }
         this.byAddress = next;
+        // Forget terminals that are gone, so their bindings don't pile up.
+        let dropped = false;
+        for (const k of Object.keys(this.bound)) {
+          if (local.has(k)) continue;
+          delete this.bound[k];
+          dropped = true;
+        }
+        if (dropped) this.save();
       } finally {
         this.busy = false;
       }
@@ -164,28 +233,159 @@ export class Intents {
     });
   }
 
-  // One agent: where its program runs, which session file that is, and what it says.
+  // When the agent's program started, in ms. `etime` is the elapsed time, which needs no locale
+  // and no calendar: ps prints it as `MM:SS`, `HH:MM:SS` or `dd-HH:MM:SS`.
+  async startedAt(pid) {
+    const r = await exec("ps", ["-p", String(pid), "-o", "etime="], { timeout: 8000 });
+    if (r.code !== 0) return 0;
+    const m = r.stdout.trim().match(/^(?:(\d+)-)?(\d+):(\d+)(?::(\d+))?$/);
+    if (!m) return 0;
+    const days = +(m[1] ?? 0);
+    const secs = m[4] == null ? +m[2] * 60 + +m[3] : +m[2] * 3600 + +m[3] * 60 + +m[4];
+    return Date.now() - (days * 86400 + secs) * 1000;
+  }
+
+  async listFiles(dir, flag) {
+    const r = await exec("sh", ["-c", `ls ${flag} "$1"/*.jsonl 2>/dev/null || true`, "sh", dir], { timeout: 15000 });
+    if (r.code !== 0) return [];
+    return r.stdout.split("\n").map((s) => s.trim()).filter(Boolean);
+  }
+
+  // A file's growth: mtime (seconds) and size, so a rewritten tail is read again.
+  async statOf(file) {
+    const r = await exec("sh", ["-c", `stat -f '%m:%z' "$1" 2>/dev/null || stat -c '%Y:%s' "$1" 2>/dev/null`, "sh", file], { timeout: 8000 });
+    const stamp = r.code === 0 ? r.stdout.trim() : "";
+    const secs = Number(stamp.split(":")[0]);
+    return { stamp, mtime: Number.isFinite(secs) && secs > 0 ? secs * 1000 : 0 };
+  }
+
+  // Pi and Claude Code, by folder: oldest first, so a resumed session can be found by time.
+  async folderFile(address, kind, cwd, pid, start) {
+    const prev = this.bound[address];
+    const same = prev && prev.pid === pid && prev.kind === kind;
+    const dir = kind === "pi"
+      ? `${home()}/.pi/agent/sessions/--${cwd.replace(/^\//, "").replace(/[/\\:]/g, "-")}--`
+      : `${home()}/.claude/projects/${cwd.replace(/[^A-Za-z0-9_-]/g, "-")}`;
+    // Claude Code names its files by id, with no time in them: newest first.
+    const newestFirst = kind !== "pi";
+    const list = await this.listFiles(dir, newestFirst ? "-1t" : "-1");
+    if (!list.length) return null;
+
+    if (same && prev.file && list.includes(prev.file)) return prev.file;
+    if (!newestFirst) {
+      // A session made when it started, else one resumed (written after it started, or already
+      // there), else the newest — and never a neighbour's session made later.
+      const near = start ? pickNear(list, start) : null;
+      if (near) {
+        this.bind(address, { pid, kind, file: near });
+        return near;
+      }
+    }
+    const newest = newestFirst ? list[0] : [...list].sort((x, y) => (nameStamp(y) ?? 0) - (nameStamp(x) ?? 0))[0];
+    if (!newest) return null;
+    if (start) {
+      const { mtime } = await this.statOf(newest);
+      if (mtime > start) {
+        this.bind(address, { pid, kind, file: newest });
+        return newest;
+      }
+      if (!newestFirst) {
+        const before = pickBefore(list, start);
+        if (before) {
+          this.bind(address, { pid, kind, file: before });
+          return before;
+        }
+      }
+    }
+    this.bind(address, { pid, kind, file: newest });
+    return newest;
+  }
+
+  // Codex files by date, not by folder: the ones started with this agent, else those of its folder.
+  async codexFile(address, cwd, pid, start) {
+    const r = await exec("sh", ["-c", `ls -1t "$HOME"/.codex/sessions/*/*/*/*.jsonl 2>/dev/null | head -200 || true`], { timeout: 20000 });
+    const list = r.code === 0 ? r.stdout.split("\n").map((s) => s.trim()).filter(Boolean) : [];
+    if (!list.length) return null;
+
+    const prev = this.bound[address];
+    if (prev && prev.pid === pid && prev.kind === "codex" && prev.file && list.includes(prev.file)) return prev.file;
+
+    const near = start ? pickNear(list, start) : null;
+    const tries = near ? [near, ...list.slice(0, 80).filter((f) => f !== near)] : list.slice(0, 80);
+    for (const file of tries) {
+      const head = await exec("sh", ["-c", `head -c 4096 "$1" 2>/dev/null || true`, "sh", file], { timeout: 15000 });
+      if (!head.stdout.includes(`"cwd":"${cwd}"`)) continue;
+      this.bind(address, { pid, kind: "codex", file });
+      return file;
+    }
+    return null;
+  }
+
+  // Antigravity keeps conversations in one database per workspace: the one it opened at start.
+  async agyFile(address, cwd, pid, start) {
+    const db = `${home()}/.gemini/antigravity-cli/conversation_summaries.db`;
+    const uriRaw = `file://${cwd}`;
+    const uriEnc = encodeURI(uriRaw);
+    const lit = (s) => `'${String(s).replace(/'/g, "''")}'`;
+    const sql = `SELECT c.conversation_id, c.title, c.last_modified_time
+      FROM conversation_summaries c, json_each(c.workspace_uris) w
+      WHERE w.value = ${lit(uriRaw)} OR w.value = ${lit(uriEnc)}
+      ORDER BY c.last_modified_time DESC LIMIT 50;`;
+    const res = await exec("sqlite3", ["-readonly", "-json", db, sql], { timeout: 10000 });
+    if (res.code !== 0) return null;
+    let rows;
+    try { rows = JSON.parse(res.stdout || "[]"); } catch { return null; }
+    if (!Array.isArray(rows) || !rows.length) return null;
+
+    const prev = this.bound[address];
+    if (prev && prev.pid === pid && prev.kind === "agy" && prev.id) {
+      const kept = rows.find((row) => row.conversation_id === prev.id);
+      if (kept) return kept;
+    }
+    // Rows are newest first: the one made when it started, else the newest.
+    let picked = null;
+    if (start) {
+      let near = null;
+      for (const row of rows) {
+        const ts = sqlStamp(row.last_modified_time);
+        if (ts == null) continue;
+        const away = Math.abs(ts - start);
+        if (away <= NEAR && (!near || away < near.away)) near = { row, away };
+      }
+      picked = near?.row ?? null;
+    }
+    picked = picked ?? rows[0];
+    if (!picked?.conversation_id) return null;
+    this.bind(address, { pid, kind: "agy", id: picked.conversation_id });
+    return picked;
+  }
+
+  // One agent: where its program runs, which session that is, and what it says.
   async say(a, kind) {
     const got = await hc(["get", a.address, "--json"]);
     if (got.code !== 0) return null;
-    const terminal = JSON.parse(got.stdout);
-    const cwd = String(terminal.foreground?.cwd ?? terminal.cwd ?? "").replace(/\/+$/, "");
+    let terminal;
+    try { terminal = JSON.parse(got.stdout); } catch { return null; }
+    const foreground = terminal.foreground ?? {};
+    const cwd = String(foreground.cwd ?? terminal.cwd ?? "").replace(/\/+$/, "");
     if (!cwd || cwd === "/") return null;
+    const pid = Number(foreground.pid ?? 0) || 0;
+    const start = pid ? await this.startedAt(pid) : 0;
 
-    if (kind === "agy") return this.sayAgy(cwd);
+    if (kind === "agy") {
+      const row = await this.agyFile(a.address, cwd, pid, start).catch(() => null);
+      if (!row) return null;
+      return this.agyValue(row);
+    }
 
-    const dir = kind === "pi" ? `${home()}/.pi/agent/sessions/--${cwd.replace(/^\//, "").replace(/[/\\:]/g, "-")}--`
-      : kind === "claude" ? `${home()}/.claude/projects/${cwd.replace(/[^A-Za-z0-9_-]/g, "-")}`
-        : null;
-    const found = kind === "codex"
-      ? await exec("sh", ["-c", CODEX, "sh", cwd], { timeout: 20000 })
-      : await exec("sh", ["-c", NEWEST, "sh", dir], { timeout: 20000 });
-    if (found.code !== 0) return null;
-    const [file, stamp] = found.stdout.trim().split(" ");
+    const file = kind === "codex"
+      ? await this.codexFile(a.address, cwd, pid, start).catch(() => null)
+      : await this.folderFile(a.address, kind, cwd, pid, start).catch(() => null);
     if (!file) return null;
 
+    const { stamp } = await this.statOf(file).catch(() => ({ stamp: "" }));
     const cached = this.reads.get(file);
-    if (cached?.stamp === stamp) return cached.value;
+    if (stamp && cached?.stamp === stamp) return cached.value;
 
     const body = await exec("sh", ["-c", `head -c ${HEAD} "$1"; printf '\\n==TAIL==\\n'; tail -c ${TAIL} "$1"`, "sh", file], { timeout: 20000 });
     if (body.code !== 0) return null;
@@ -195,27 +395,12 @@ export class Intents {
     const { name, first } = read(kind, head, tail);
     const intent = name || first;
     const value = intent ? { intent, also: name && first ? first : null } : null;
-    this.reads.set(file, { stamp, value });
+    this.keep(file, stamp, value);
     return value;
   }
 
-  async sayAgy(cwd) {
-    const db = `${home()}/.gemini/antigravity-cli/conversation_summaries.db`;
-    const uriRaw = `file://${cwd}`;
-    const uriEnc = encodeURI(uriRaw);
-    const sqlLit = (s) => `'${String(s).replace(/'/g, "''")}'`;
-    const sql = `SELECT c.conversation_id, c.title, c.last_modified_time
-      FROM conversation_summaries c, json_each(c.workspace_uris) w
-      WHERE w.value = ${sqlLit(uriRaw)} OR w.value = ${sqlLit(uriEnc)}
-      ORDER BY c.last_modified_time DESC LIMIT 1;`;
-    const res = await exec("sqlite3", ["-readonly", "-json", db, sql], { timeout: 10000 });
-    if (res.code !== 0) return null;
-
-    let rows;
-    try { rows = JSON.parse(res.stdout || "[]"); } catch { return null; }
-    const row = rows[0];
-    if (!row?.conversation_id) return null;
-
+  // Antigravity's title is the DB's, its first ask the transcript's.
+  async agyValue(row) {
     const file = `${home()}/.gemini/antigravity-cli/brain/${row.conversation_id}/.system_generated/logs/transcript.jsonl`;
     const stamp = `${row.last_modified_time ?? ""}:${row.title ?? ""}`;
     const cached = this.reads.get(file);
@@ -223,14 +408,18 @@ export class Intents {
 
     let first = null;
     const body = await exec("sh", ["-c", `[ -f "$1" ] && head -c ${HEAD} "$1"`, "sh", file], { timeout: 10000 });
-    if (body.code === 0 && body.stdout) {
-      first = read("agy", body.stdout, "").first;
-    }
+    if (body.code === 0 && body.stdout) first = read("agy", body.stdout, "").first;
 
     const name = row.title?.trim() ? cut(tidy(row.title), 60) : null;
     const intent = name || first;
     const value = intent ? { intent, also: name && first && name !== first ? first : null } : null;
-    this.reads.set(file, { stamp, value });
+    this.keep(file, stamp, value);
     return value;
+  }
+
+  // Remembered reads, capped: sessions only accumulate.
+  keep(file, stamp, value) {
+    this.reads.set(file, { stamp, value });
+    if (this.reads.size > 256) this.reads.delete(this.reads.keys().next().value);
   }
 }

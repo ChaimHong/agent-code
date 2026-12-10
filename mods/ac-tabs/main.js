@@ -42,6 +42,7 @@ export default class Tabs extends View {
       for (;;) {
         const command = await nextCommand();
         if (command === "files") this.toggleView("files", cx);
+        else if (command === "reveal-active") this.revealActive(cx);
         else if (command === "changes") this.toggleView("changes", cx);
         else if (command === "search") this.toggleView("search", cx);
         else continue;
@@ -65,6 +66,13 @@ export default class Tabs extends View {
       // (a block's Input only takes focus while its pane holds the keyboard).
       if (view === "search" && cx?.timer) cx.timer.after(80, () => run("pane.go", { direction: "right" }));
     }
+  }
+
+  revealActive(cx) {
+    const root = layout(), panel = find(root, "panel");
+    if (!panel) return;
+    run("layout.show", { id: "panel" });
+    run("ac-workspace.reveal-active", {});
   }
 
   // One tab per wheel notch. A touchpad or smooth-scrolling mouse sends many
