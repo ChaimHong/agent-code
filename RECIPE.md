@@ -82,7 +82,7 @@ root (row, background canvas, terminal_padding [14,12], divider 1px border,
 |---|---|---|
 | `ac-agents` | clone of shipped `agents` | Agent list; selected sort/helper icons from `workspace-chrome`; status glyphs, pin, helpers; `setAgentOrder`. |
 | `ac-tabs` | clone of shipped `tabs` | Tab bar with wheel/touchpad switching, drag reorder, rename, right-click menu, `+` menu, Files/Source control buttons (and their keyboard shortcuts via `nextCommand`), window buttons, per-space panel memory (`localStorage` key `panels`). |
-| `ac-workspace` | original | VS Code-style editor. Files: `main.js` (views, tab bar, editor, commit box, draggable dividers, command channel), `model.js` (pure helpers), `git.js` (git reads), `tree.js` (directory listing, and `changedTree()` which folds the changed files into the Changes tree rows), `store.js` (per-space saved state, including the tree/flat choice and folded folders), `icons/` (Lucide SVGs, license in `LICENSE-lucide.txt`). Source control history: `graph/` — a vendored copy of the `git-graph` mod. |
+| `ac-workspace` | original | VS Code-style editor. Files: `main.js` (views, tab bar, editor, commit box, draggable dividers, command channel), `model.js` (pure helpers), `git.js` (git reads), `tree.js` (directory listing, and `changedTree()` which folds the changed files into the Changes tree rows), `store.js` (per-space saved state, including the tree/flat choice and folded folders, and `tabOrder` / `nextPinPlace` for pinned editor tabs), `icons/` (Lucide SVGs, license in `LICENSE-lucide.txt`). Source control history: `graph/` — a vendored copy of the `git-graph` mod. |
 | `ac-picker` | original | Quick Open popup; file/action search, uses `workspace-chrome` icons and `ac-workspace` folder/file icons. |
 | `ac-catchup` | original | Agent handoff popup; uses `workspace-chrome/search.svg`. |
 
@@ -95,7 +95,7 @@ root (row, background canvas, terminal_padding [14,12], divider 1px border,
 
 ### Keys
 
-Shipped in `keys.json`: `mod:ac-workspace` (`cmd-s`, `cmd-w`, `cmd-enter`), `layout:agent-code` (`cmd-p`, `cmd-shift-c`, `cmd-shift-e`, `cmd-shift-g`, plus the `ctrl-` spellings), and close keys for `mod:ac-picker` / `mod:ac-catchup`. The `files`/`changes` mod commands are handled by `ac-tabs`' `nextCommand()` loop. These sections should be merged into the user's own `keys.json` (merged, not replacing their existing keys).
+Shipped in `keys.json`: `mod:ac-workspace` (`cmd-s`, `cmd-w`, `cmd-enter`, `cmd-shift-x` / `ctrl-shift-x` → `ac-workspace.tab-pin`), `layout:agent-code` (`cmd-p`, `cmd-shift-c`, `cmd-shift-e`, `cmd-shift-g`, plus the `ctrl-` spellings), and close keys for `mod:ac-picker` / `mod:ac-catchup`. The `files`/`changes`/`tab-*` mod commands are handled by `ac-tabs`' and `ac-workspace`' own `nextCommand()` loops. These sections should be merged into the user's own `keys.json` (merged, not replacing their existing keys).
 
 ## Watch out
 
@@ -117,12 +117,13 @@ Shipped in `keys.json`: `mod:ac-workspace` (`cmd-s`, `cmd-w`, `cmd-enter`), `lay
 
 ## Done when
 
-1. Copy `layouts/` and `mods/` into a Herdr home; `herdr-app check mods/ac-agents`, `ac-tabs`, `ac-workspace`, `ac-picker`, `ac-catchup` all exit 0; `node mods/ac-workspace/_tests/check.cjs` prints a line starting `ok:` (it covers the diff model, the file tree, the changes tree, the store, push preferences and the file menu).
+1. Copy `layouts/` and `mods/` into a Herdr home; `herdr-app check mods/ac-agents`, `ac-tabs`, `ac-workspace`, `ac-picker`, `ac-catchup` all exit 0; `node mods/ac-workspace/_tests/check.cjs` prints a line starting `ok:` (it covers the diff model, the file tree, the changes tree, the store including pinned-tab order, push preferences and the file menu).
 2. `herdr-app do layout.switch --name agent-code` shows the three-column layout; clicking a space and an agent changes the middle terminal area; the agent list shows working/blocked/done/idle states.
 3. Double-clicking a tab renames it, right-click opens the tab menu, wheel moves between tabs, and the two right-hand icons toggle Files / Source control and open/close the right panel; the panel's open state survives a space switch.
 4. In the editor panel, the Files tree expands lazily and clicking a file opens an editable tab; ⌘S writes the file and `git status` shows the change.
-5. Source control shows the commit box, Changes and History; both sections fold, the divider between them drags, and each section scrolls independently. Changes shows the tree by default: a folder row folds with a press, its count and `+n -n` stay when folded, and the two heading buttons switch to the flat list of paths and back without either losing the selection.
-6. Clicking a Changes row opens a **whole-file** side-by-side diff (the file's unchanged lines are there as context) already scrolled to the first change; the divider starts at half and drags, double-click restores halves; `◫/▤` switches to unified; in split view a bottom bar sits under each side and either bar or a horizontal wheel gesture slides both sides together at their own speeds (Shift+vertical wheel works too).
-7. Clicking a History commit expands its file list under the row; clicking a file opens that commit's diff in the editor.
-8. ⌘P opens Quick Open and ⌘⇧C opens Catchup; both close with ⌘W / Esc. ⌘⇧E opens/hides the Files view and ⌘⇧G opens/hides Source control in the right panel, matching the tab-bar buttons.
-9. Open tabs, active view, sidebar width, diff split and folds are still there after a restart.
+5. With three editor tabs open, right-clicking the last → **Pin Tab** (or ⌘⇧X) puts it first with a pin mark and no ×, and a hairline after it; ⌘W on it leaves it open, while **Close Others** / **Close** in its menu close the rest; reopening the panel after a restart finds the same pin.
+6. Source control shows the commit box, Changes and History; both sections fold, the divider between them drags, and each section scrolls independently. Changes shows the tree by default: a folder row folds with a press, its count and `+n -n` stay when folded, and the two heading buttons switch to the flat list of paths and back without either losing the selection.
+7. Clicking a Changes row opens a **whole-file** side-by-side diff (the file's unchanged lines are there as context) already scrolled to the first change; the divider starts at half and drags, double-click restores halves; `◫/▤` switches to unified; in split view a bottom bar sits under each side and either bar or a horizontal wheel gesture slides both sides together at their own speeds (Shift+vertical wheel works too).
+8. Clicking a History commit expands its file list under the row; clicking a file opens that commit's diff in the editor.
+9. ⌘P opens Quick Open and ⌘⇧C opens Catchup; both close with ⌘W / Esc. ⌘⇧E opens/hides the Files view and ⌘⇧G opens/hides Source control in the right panel, matching the tab-bar buttons.
+10. Open tabs, active view, sidebar width, diff split and folds are still there after a restart.

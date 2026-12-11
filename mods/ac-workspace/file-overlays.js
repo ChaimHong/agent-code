@@ -231,3 +231,63 @@ export class FileMenu {
           .child(div().flex_1().min_w(0).truncate().child(it.label))));
   }
 }
+
+// An editor tab's right-click menu: the tab bar's own items, next to Close. It only asks; the
+// copy that draws the workspace pins and closes, through ac-workspace.tab-<action>.
+export function tabMenuItems(tab) {
+  const pinned = typeof tab?.pinned === "number";
+  return [
+    { id: pinned ? "unpin" : "pin", label: pinned ? "Unpin Tab" : "Pin Tab", icon: pinned ? "pin-off" : "pin" },
+    { sep: true },
+    { id: "close", label: "Close" },
+    { id: "close-others", label: "Close Others", icon: "collapse-all" },
+  ];
+}
+
+export class TabMenu {
+  init(cx) {
+    this.items = tabMenuItems(props()?.tab);
+    this.at = -1;
+    this.handle = cx.focus_handle();
+    this.handle.focus();
+  }
+
+  choose(i) {
+    const it = this.items[i], p = props() ?? {};
+    if (!it || it.sep) return;
+    closeOverlay(p.overlay);
+    if (it.id === "close") return run(`ac-workspace.tab-close:${p.id}`);
+    if (it.id === "close-others") return run(`ac-workspace.tab-close-others:${p.id}`);
+    run(`ac-workspace.tab-pin:${p.id}`);
+  }
+
+  move(step) {
+    const n = this.items.length;
+    for (let k = 1; k <= n; k++) {
+      const i = (this.at + step * k + n * 2) % n;
+      if (!this.items[i].sep) { this.at = i; return; }
+    }
+  }
+
+  render(cx) {
+    const t = theme();
+    return v_flex().id("ws-tab-menu").track_focus(this.handle).w_full().min_h(0).p(5)
+      .bg(t.popover).text_size(12.8)
+      .on_key_down((e, cx) => {
+        if (e.key === "down") this.move(1);
+        else if (e.key === "up") this.move(-1);
+        else if (e.key === "enter") this.choose(this.at);
+        else if (e.key === "escape") closeOverlay(props().overlay);
+        else return;
+        cx.stop_propagation(); cx.notify();
+      })
+      .children(this.items.map((it, i) => it.sep
+        ? div().mx(7).my(4).h(1).flex_none().bg(t.border)
+        : h_flex().id(`wstm-${i}`).h(30).flex_none().px(8).gap(9).rounded(7).items_center().cursor_pointer()
+          .text_color(t.foreground)
+          .when(i === this.at, (el) => el.bg(t.selected)).hover((s) => s.bg(t.hover))
+          .on_click(() => this.choose(i))
+          .when(Boolean(it.icon), (el) => el.child(svg(ICON(it.icon)).size(14).flex_none().text_color(t.muted)))
+          .child(div().flex_1().min_w(0).truncate().child(it.label))));
+  }
+}

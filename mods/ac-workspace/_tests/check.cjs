@@ -112,7 +112,7 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
 
   // The store keeps one workspace per space: tabs, view and active tab don't leak.
   const storeCode = read("store.js").replace(/^import .*$/gm, "").replace(/^export /gm, "");
-  const s = new Function(storeCode + "\nreturn { readBuckets, loadBucket, saveBucket, blank };")();
+  const s = new Function(storeCode + "\nreturn { readBuckets, loadBucket, saveBucket, blank, tabOrder, nextPinPlace };")();
   assert.deepStrictEqual(s.readBuckets(null), { v: 2, spaces: {} });
   // Old single-bucket data migrates to the first space that asks for it.
   const legacy = JSON.stringify({ view: "changes", tabs: [{ path: "old.js" }], active: "old.js" });
@@ -129,6 +129,24 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
   assert.deepStrictEqual(s.loadBucket(migrated, "spaceB").tabs[0].state, null);
   assert.deepStrictEqual(s.loadBucket(migrated, "spaceA").tabs.map((t) => t.path), ["old.js"]);
   assert.strictEqual(s.loadBucket(migrated, "spaceA").view, "changes");
+
+  // Pinned editor tabs lead, in the order they were pinned; the rest keep the order they were
+  // opened. A pin is its place among the pinned tabs, so unpinning one leaves the others alone.
+  const tb = (key, pinned) => (typeof pinned === "number" ? { key, path: `${key}.js`, pinned } : { key, path: `${key}.js` });
+  assert.deepStrictEqual(s.tabOrder([tb("a"), tb("b"), tb("c")]).map((x) => x.key), ["a", "b", "c"], "no pins is opening order");
+  assert.deepStrictEqual(s.tabOrder([tb("a"), tb("b", 0), tb("c")]).map((x) => x.key), ["b", "a", "c"], "a pin leads");
+  assert.deepStrictEqual(s.tabOrder([tb("a", 1), tb("b", 0), tb("c")]).map((x) => x.key), ["b", "a", "c"], "pins go by their place, not by when they were opened");
+  assert.deepStrictEqual(s.tabOrder([tb("a"), tb("b", 0), tb("c", 1)]).map((x) => x.key), ["b", "c", "a"], "every tab pinned is pin order");
+  assert.strictEqual(s.nextPinPlace([]), 0);
+  assert.strictEqual(s.nextPinPlace([tb("a"), tb("b")]), 0);
+  assert.strictEqual(s.nextPinPlace([tb("a", 0), tb("b", 3), tb("c")]), 4, "the next pin follows the last one, so order is kept");
+  const keptPins = [tb("a", 0), tb("b", 1), tb("c", 2)].filter((x) => x.key !== "a");
+  assert.deepStrictEqual(s.tabOrder(keptPins).map((x) => x.key), ["b", "c"], "unpinning the first leaves the others in order");
+  // A saved pin comes back after a restart: the tab's own field is what the store keeps.
+  const pinnedBucket = s.blank();
+  pinnedBucket.tabs = [tb("a"), tb("b", 0)];
+  s.saveBucket(migrated, "spaceC", pinnedBucket);
+  assert.strictEqual(s.loadBucket(migrated, "spaceC").tabs.find((x) => x.key === "b").pinned, 0, "a pin survives a save and load");
 
   // Changes as a tree is the default; a flat list and the folded folders come back as saved.
   const layout = s.blank();

@@ -6,11 +6,11 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Editor, EditorState, TextView, Scrollbar, ScrollHandle, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, notify, nextCommand, checking, props, shared, setShared, openOverlay, pickFolder, spaces, appHome } from "herdr";
 import { location, placeKey, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath } from "./model.js";
-import { STORE, readBuckets, loadBucket, saveBucket } from "./store.js";
+import { STORE, readBuckets, loadBucket, saveBucket, tabOrder, nextPinPlace } from "./store.js";
 import * as git from "./git.js";
 import { syncOf } from "./graph/repos.js";
 import { listFolder, joinPath, nameOf, dirOf, ancestorsOf, changedTree } from "./tree.js";
-import { FileName, FileMenu, items as fileMenuItems, menuHeight as fileMenuHeight } from "./file-overlays.js";
+import { FileName, FileMenu, TabMenu, items as fileMenuItems, menuHeight as fileMenuHeight, tabMenuItems } from "./file-overlays.js";
 import { removeEntry } from "./file-actions.js";
 import { Graph, graphHooks, KEYS } from "./graph/graph.js";
 import * as search from "./search.js";
@@ -153,8 +153,13 @@ class Workspace extends View {
         else if (what === "search-in") { this.searchScope = arg || null; this.show("search", cx); }
         else if (what === "refresh") { this.refresh(cx, true); }
         else if (what === "save") this.saveActive(cx);
-        else if (what === "close-tab") { if (this.active) this.maybeClose(this.active, cx); }
+        // ⌘W: the shown editor tab. A pinned one stays; the tab menu's Close closes it.
+        else if (what === "close-tab") this.closeActiveTab(cx);
         else if (what === "close-unconfirmed") this.closeTab(arg, cx);
+        // The tab bar's own items, from its right-click menu.
+        else if (what === "tab-pin") this.togglePinned(arg, cx);
+        else if (what === "tab-close") this.maybeClose(arg, cx);
+        else if (what === "tab-close-others") { this.closeOthers(arg); cx.notify(); }
         else if (what === "commit") this.commit(cx);
         else if (what === "find") this.openFind(cx);
         else if (what === "search") this.show("search", cx);
@@ -548,6 +553,37 @@ class Workspace extends View {
     this.tabs = this.tabs.filter((t) => t.key === keep);
     this.active = keep;
     this.keep();
+  }
+
+  // Pin or unpin an editor tab (VS Code's). A pin is a number: its place among the pinned
+  // tabs, so they stay in the order they were pinned. Pinning does not select: the tab you
+  // are reading is still the one the editor shows.
+  setPinned(key, on, cx) {
+    const tab = this.tabs.find((t) => t.key === key);
+    if (!tab) return;
+    const is = typeof tab.pinned === "number";
+    if (on === is) return;
+    this.tabs = this.tabs.map((t) => {
+      if (t.key !== key) return t;
+      const { pinned: _old, ...rest } = t;
+      return on ? { ...rest, pinned: nextPinPlace(this.tabs) } : rest;
+    });
+    this.keep();
+    cx.notify();
+  }
+
+  togglePinned(key, cx) {
+    const tab = this.tabs.find((t) => t.key === key);
+    if (tab) this.setPinned(key, typeof tab.pinned !== "number", cx);
+  }
+
+  // The editor's ⌘W: close the shown tab. A pinned one stays, as in VS Code's editor, where
+  // pinning is how a tab is kept; the tab menu's Close closes either kind.
+  closeActiveTab(cx) {
+    const tab = this.tab();
+    if (!tab) return;
+    if (typeof tab.pinned === "number") return;
+    this.maybeClose(tab.key, cx);
   }
 
   // Keep keyboard focus inside the workspace when a tab becomes active: diff tabs and
@@ -1976,20 +2012,36 @@ class Workspace extends View {
     }
     // min_w(0): without it a strip of tabs holds the whole page as wide as its content, and a
     // scrolling child may never be narrower than that.
+    // Pinned tabs lead, in the order they were pinned; the rest keep the order they were
+    // opened (store.js's tabOrder).
+    const ordered = tabOrder(shown);
     const tabBar = h_flex().id("ws-tabs").h(33).flex_none().min_w(0).items_stretch().bg(t.chrome).border_b(1).border_color(t.border).overflow_x_scrollbar()
-      .children(shown.map((x) => {
+      .children(ordered.flatMap((x, i) => {
         const on = x.key === this.active, parts = x.path.split("/"), name = parts.pop();
-        return h_flex().id(`ws-tab-${x.key}`).flex_none().max_w(200).h_full().px(9).gap(6).items_center().cursor_pointer()
+        const pinned = typeof x.pinned === "number";
+        const row = h_flex().id(`ws-tab-${x.key}`).flex_none().max_w(200).h_full().px(9).gap(6).items_center().cursor_pointer()
           .bg(on ? t.background : t.chrome).when(on, (e) => e.border_t(1).border_color(t.accent))
           .border_r(1).border_color(t.border).text_size(11.5).text_color(on ? t.foreground : t.muted)
           .hover((s) => s.bg(on ? t.background : t.hover))
           .on_click((_e, cx) => this.pickTab(x.key, cx))
+          // The tab's own menu: Pin / Unpin, Close, Close Others.
+          .on_mouse_down("right", (_e, cx) => {
+            cx.stop_propagation();
+            openOverlay({ mod: "ac-workspace", kind: "popup", at: "pointer", width: 190,
+              height: 10 + tabMenuItems(x).reduce((n, it) => n + (it.sep ? 9 : 30), 0),
+              props: { role: "tab-menu", id: x.key, tab: { pinned: x.pinned }, space: spaceId() } });
+          })
+          .when(pinned, (e) => e.child(svg(ICON("pin")).size(10).flex_none().text_color(t.accent)))
           .child(svg(ICON(x.kind === "diff" ? "branch" : "file")).size(11).flex_none().text_color(x.kind === "diff" ? t.ansi2 : t.dim))
           .child(div().flex_1().min_w(0).truncate().tooltip(x.path).child(name))
           .when(Boolean(x.dirty), (e) => e.child(div().size(6).rounded(3).bg(t.accent)))
-          .child(div().id(`ws-tab-close-${x.key}`).w(14).h(14).flex_none().flex().items_center().justify_center().rounded(3)
+          // A pinned tab has no ×: pinning is how it is kept (VS Code's), and its menu closes it.
+          .when(!pinned, (e) => e.child(div().id(`ws-tab-close-${x.key}`).w(14).h(14).flex_none().flex().items_center().justify_center().rounded(3)
             .text_size(11).text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
-            .on_click((_e, cx) => { cx.stop_propagation(); this.maybeClose(x.key, cx); }).child("×"));
+            .on_click((_e, cx) => { cx.stop_propagation(); this.maybeClose(x.key, cx); }).child("×")));
+        // A hairline between the pinned tabs and the rest, when there are both.
+        const afterPins = pinned && !(typeof ordered[i + 1]?.pinned === "number");
+        return afterPins ? [row, div().id("ws-tabs-divider").w(1).h(18).flex_none().mx(3).bg(t.border)] : [row];
       }));
     const body = !tab ? div().flex_1().min_h(0)
       : tab.kind === "diff" ? this.diffBody(tab, t, size, mono, cx) : this.fileBody(tab, t, size, mono);
@@ -2089,6 +2141,7 @@ export default class WorkspaceMod extends View {
     // The Files view's own overlays: the name dialog and the row's right-click menu.
     if (role === "file-name") { this.role = new FileName(); this.role.init(cx); return; }
     if (role === "file-menu") { this.role = new FileMenu(); this.role.init(cx); return; }
+    if (role === "tab-menu") { this.role = new TabMenu(); this.role.init(cx); return; }
     // The graph's own overlays (its menus, the dialogs its actions ask, its update window and
     // its settings).
     if (role) { this.role = new GraphRole(); this.role.init(_props, cx); return; }

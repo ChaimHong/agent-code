@@ -11,6 +11,23 @@ const VIEWS = ["files", "changes"];
 const SIDEBAR = 268, DIFF_DEFAULT = 0.5, DIFF_MIN = 0.18, DIFF_MAX = 0.82;
 export const STORE = "ac-workspace.v1";
 
+// The editor tab bar's order: a tab with `pinned` (a number, the pin's place) comes first,
+// lowest first; the rest keep the order they were opened. VS Code's: pinning moves a tab to
+// the front, and the pins stay in the order they were pinned.
+// Pure, so the rule is checkable without a window.
+export function tabOrder(tabs) {
+  const rank = (t) => (typeof t.pinned === "number" ? t.pinned : Infinity);
+  return tabs.map((t, i) => ({ t, i, r: rank(t) }))
+    .sort((a, b) => (a.r === b.r ? a.i - b.i : a.r - b.r))
+    .map((x) => x.t);
+}
+
+// The next pin's place: after the last pinned tab, so pins keep the order they were made.
+export function nextPinPlace(tabs) {
+  const places = tabs.map((t) => t.pinned).filter((p) => typeof p === "number");
+  return places.length ? Math.max(...places) + 1 : 0;
+}
+
 export function blank() {
   return { view: "files", sidebar: SIDEBAR, split: true, diffSplit: DIFF_DEFAULT, historyHeight: null, folds: {}, changeTree: true, collapsedDirs: [], tabs: [], active: null, picked: null };
 }

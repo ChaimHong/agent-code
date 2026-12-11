@@ -4,7 +4,9 @@
     "cmd-w": "ac-workspace.close-tab",
     "cmd-enter": "ac-workspace.commit",
     "cmd-f": "ac-workspace.find",
-    "ctrl-f": "ac-workspace.find"
+    "ctrl-f": "ac-workspace.find",
+    "cmd-shift-x": "ac-workspace.tab-pin",
+    "ctrl-shift-x": "ac-workspace.tab-pin"
   },
   "layout:agent-code": {
     "cmd-p": "mod.open:ac-picker",
