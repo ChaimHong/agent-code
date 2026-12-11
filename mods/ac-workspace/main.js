@@ -71,9 +71,11 @@ class Workspace extends View {
     this.rowsWatched = new Set(); this.readingRows = false;
     this.filesRoot = null;
     this.handle = cx.focus_handle();
-    // Whether an editor, search or find box inside this mod holds the keyboard. Used by
-    // cmd-. to tell whether focus is already here (leave left) or should come here (enter right).
+    // Whether an editor, search or find box inside this mod holds the keyboard (informational),
+    // and whether the last cmd-. sent focus into the editor. The toggle flips the latter instead
+    // of probing focus, because the editor's focus/blur events aren't reliable enough to read.
     this.editorFocused = false;
+    this.focusInEditor = false;
     this.searchHandle = cx.focus_handle();
     this.findHandle = cx.focus_handle();
     // One list drives both lines of an aligned diff, so it keeps one scroll handle: jumping to
@@ -152,19 +154,30 @@ class Workspace extends View {
         // hand the keyboard to the active tab's EditorState (focusing only the container left
         // the caret nowhere — the bug TODO called out).
         else if (what === "focus") {
-          const rootH = this.view === "search" ? this.searchHandle : this.handle;
-          rootH.focus();
-          for (const ms of [60, 200, 450]) cx.timer.after(ms, () => {
-            rootH.focus();
-            if (this.view === "search") { this.searchInput.focus(); if (window.focus_next) window.focus_next(); }
-            else { const tab = this.tab(); if (tab?.state && !renderedMd(tab)) tab.state.focus(); }
-          });
+          // Search lands its box; a files/changes view hands the keyboard to the editor. Focus
+          // the editor itself, NOT the container — a rootH.focus() on every timer tick stole the
+          // keyboard back from the EditorState (its focus event fired, then blur right after).
+          if (this.view === "search") {
+            this.searchHandle.focus();
+            for (const ms of [60, 200, 450]) cx.timer.after(ms, () => { this.searchHandle.focus(); this.searchInput.focus(); if (window.focus_next) window.focus_next(); });
+          } else {
+            this.handle.focus();
+            const tab = this.tab();
+            if (tab?.state && !renderedMd(tab)) {
+              tab.state.focus();
+              // One more try once layout has settled, in case the first was too early.
+              cx.timer.after(80, () => { const t2 = this.tab(); if (t2?.state && !renderedMd(t2)) t2.state.focus(); });
+            }
+          }
         }
         // cmd-. toggles between this panel's editor and the pane(s) to the left (the agents).
-        // pane.go only moves onto a focusable mod that is actually showing; when the keyboard
-        // is already here, go left; otherwise come right and the "focus" above lands the caret.
+        // It flips a tracked flag rather than probing focus (the editor's focus/blur alone didn't
+        // stick while the container stole the keyboard back on every timer tick — now fixed). The
+        // editor's focus/blur also set the flag, so clicking straight into it keeps the next press
+        // moving left, and pressing back into the editor re-arms it: the two stay in step.
         else if (what === "toggle-focus") {
-          run("pane.go", { direction: this.hasKeyboard() ? "left" : "right" });
+          this.focusInEditor = !this.focusInEditor;
+          run("pane.go", { direction: this.focusInEditor ? "right" : "left" });
         }
         else if (what === "search-in") { this.searchScope = arg || null; this.show("search", cx); }
         else if (what === "refresh") { this.refresh(cx, true); }
@@ -676,11 +689,12 @@ class Workspace extends View {
       },
     });
     tab.state.on("change", (_e, cx) => { tab.dirty = tab.state.value() !== tab.saved; tab.mdSelText = null; cx.notify(); });
-    tab.state.on("focus", () => { this.editorFocused = true; });
-    tab.state.on("blur", () => { this.editorFocused = false; });
+    tab.state.on("focus", () => { this.editorFocused = true; this.focusInEditor = true; });
+    tab.state.on("blur", () => { this.editorFocused = false; this.focusInEditor = false; });
   }
 
-  // True when the keyboard is inside this panel (a box or an editor), so cmd-. can toggle out.
+  // True when the keyboard is inside this panel (a box or an editor). Informational: the cmd-.
+  // toggle flips this.focusInEditor instead of trusting this.
   hasKeyboard() {
     return this.handle.is_focused() || this.searchHandle.is_focused() || this.findHandle.is_focused() || Boolean(this.editorFocused);
   }
