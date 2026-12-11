@@ -307,11 +307,12 @@ export default class Agents extends View {
     // A session's intent comes first: it is what the row is for. Without one the row falls
     // back to the tab or title it had before, so nothing is lost where nothing is known.
     const said = new Map(list.map((a) => [a.address, this.intents.get(a.address)]));
-    const about = (a) => said.get(a.address)?.intent ?? null;
 
     const row = (a, i, subs = []) => {
       const pic = icon(a.program, 16, t.foreground);
-      const intent = about(a);
+      const entry = said.get(a.address);
+      const intent = entry?.intent ?? null;
+      const also = entry?.also ?? null;
       const more = intent ?? detail.get(a.address);
       // An agent on another machine (`vps/t7`) says which.
       const machine = a.address.includes("/") ? a.address.split("/")[0] : null;
@@ -380,8 +381,8 @@ export default class Agents extends View {
           })).child(pic)))
         .child(h_flex().flex_1().min_w(0).gap(5).items_center()
           .child(div().min_w(0).max_w(full && more ? 110 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(name))
-          .when(full && Boolean(more), el => el.child(div().flex_1().min_w(0).truncate().text_color(intent && !intent.also ? t.muted : t.dim).child(`· ${more}`))))
-        .when(Boolean(intent?.also), el => el.tooltip(intent.also))
+          .when(full && Boolean(more), el => el.child(div().flex_1().min_w(0).truncate().text_color(intent && !also ? t.muted : t.dim).child(`· ${more}`))))
+        .when(Boolean(also), el => el.tooltip(also))
         .when(Boolean(machine), el => el.child(div().text_size(10).text_color(t.dim).child(machine)))
         .when(subs.length > 0, el => el.child(fold(a, subs)))
         .when(this.hovered === a.address, el => el.child(pin))

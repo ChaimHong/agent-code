@@ -46,6 +46,7 @@ const textOf = (content) => (Array.isArray(content)
 
 // Context an agent puts in before the person's own words reads as noise on one line.
 const NOISE = /^\s*(#\s*AGENTS\.md|<(environment_context|user_instructions|permissions|command-name|command-message|local-command|INSTRUCTIONS))/i;
+const WRAPPERS = /<(skill|environment_context|user_instructions|permissions|INSTRUCTIONS|system-reminder|local-command-caveat|command-name|command-message|command-args)\b[^>]*>[\s\S]*?<\/\1>/gi;
 
 const tidy = (text) => String(text ?? "")
   .replace(/```[\s\S]{0,4000}?```/g, " ")
@@ -63,8 +64,10 @@ function firstAsk(lines, userOf) {
     let entry;
     try { entry = JSON.parse(line); } catch { continue; }
     const raw = userOf(entry);
-    if (!raw || NOISE.test(raw)) continue;
-    const text = tidy(raw);
+    if (!raw) continue;
+    const cleaned = String(raw).replace(WRAPPERS, " ");
+    if (!cleaned.trim() || NOISE.test(cleaned)) continue;
+    const text = tidy(cleaned);
     if (text.length >= 3) return cut(text);
   }
   return null;
@@ -186,9 +189,16 @@ export class Intents {
   }
 
   bind(address, entry) {
+    if (!(entry?.pid > 0)) return;
     const old = this.bound[address];
     if (old && old.pid === entry.pid && old.kind === entry.kind && old.file === entry.file && old.id === entry.id) return;
     this.bound[address] = entry;
+    this.save();
+  }
+
+  unbind(address) {
+    if (!(address in this.bound)) return;
+    delete this.bound[address];
     this.save();
   }
 
@@ -259,10 +269,28 @@ export class Intents {
     return { stamp, mtime: Number.isFinite(secs) && secs > 0 ? secs * 1000 : 0 };
   }
 
+  // Resume flags in an agent's command line, if any.
+  resumeHint(argv) {
+    const args = Array.isArray(argv) ? argv.map(String) : [];
+    let id = null;
+    let cont = false;
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (a === "-c" || a === "--continue" || a === "-r" || a === "--resume") cont = true;
+      const eq = a.match(/^--(?:session|resume)=(.+)$/);
+      if (eq?.[1]) { id = eq[1]; cont = true; continue; }
+      if ((a === "--session" || a === "--resume" || a === "-r") && args[i + 1] && !args[i + 1].startsWith("-")) {
+        id = args[i + 1];
+        cont = true;
+      }
+    }
+    return { id, cont };
+  }
+
   // Pi and Claude Code, by folder: oldest first, so a resumed session can be found by time.
-  async folderFile(address, kind, cwd, pid, start) {
+  async folderFile(address, kind, cwd, pid, start, argv) {
     const prev = this.bound[address];
-    const same = prev && prev.pid === pid && prev.kind === kind;
+    const same = pid > 0 && prev && prev.pid === pid && prev.kind === kind;
     const dir = kind === "pi"
       ? `${home()}/.pi/agent/sessions/--${cwd.replace(/^\//, "").replace(/[/\\:]/g, "-")}--`
       : `${home()}/.claude/projects/${cwd.replace(/[^A-Za-z0-9_-]/g, "-")}`;
@@ -272,9 +300,17 @@ export class Intents {
     if (!list.length) return null;
 
     if (same && prev.file && list.includes(prev.file)) return prev.file;
+    const { id: resumeId, cont: hasContinue } = this.resumeHint(argv);
+    if (resumeId) {
+      const matched = list.find((f) => f.includes(resumeId));
+      if (matched) {
+        this.bind(address, { pid, kind, file: matched });
+        return matched;
+      }
+    }
     if (!newestFirst) {
       // A session made when it started, else one resumed (written after it started, or already
-      // there), else the newest — and never a neighbour's session made later.
+      // there with a resume flag), never a neighbour's or an unrelated old session.
       const near = start ? pickNear(list, start) : null;
       if (near) {
         this.bind(address, { pid, kind, file: near });
@@ -285,64 +321,105 @@ export class Intents {
     if (!newest) return null;
     if (start) {
       const { mtime } = await this.statOf(newest);
-      if (mtime > start) {
+      if (mtime >= start - 2000) {
         this.bind(address, { pid, kind, file: newest });
         return newest;
       }
-      if (!newestFirst) {
-        const before = pickBefore(list, start);
-        if (before) {
-          this.bind(address, { pid, kind, file: before });
-          return before;
-        }
+      if (hasContinue) {
+        const picked = newestFirst ? newest : (pickBefore(list, start) ?? newest);
+        this.bind(address, { pid, kind, file: picked });
+        return picked;
       }
+      return null;
     }
-    this.bind(address, { pid, kind, file: newest });
     return newest;
   }
 
   // Codex files by date, not by folder: the ones started with this agent, else those of its folder.
-  async codexFile(address, cwd, pid, start) {
+  async codexFile(address, cwd, pid, start, argv) {
     const r = await exec("sh", ["-c", `ls -1t "$HOME"/.codex/sessions/*/*/*/*.jsonl 2>/dev/null | head -200 || true`], { timeout: 20000 });
     const list = r.code === 0 ? r.stdout.split("\n").map((s) => s.trim()).filter(Boolean) : [];
     if (!list.length) return null;
 
     const prev = this.bound[address];
-    if (prev && prev.pid === pid && prev.kind === "codex" && prev.file && list.includes(prev.file)) return prev.file;
+    if (pid > 0 && prev && prev.pid === pid && prev.kind === "codex" && prev.file && list.includes(prev.file)) return prev.file;
+
+    const { id: resumeId, cont: hasContinue } = this.resumeHint(argv);
+    if (resumeId) {
+      const matched = list.find((f) => f.includes(resumeId));
+      if (matched) {
+        this.bind(address, { pid, kind: "codex", file: matched });
+        return matched;
+      }
+    }
 
     const near = start ? pickNear(list, start) : null;
     const tries = near ? [near, ...list.slice(0, 80).filter((f) => f !== near)] : list.slice(0, 80);
     for (const file of tries) {
       const head = await exec("sh", ["-c", `head -c 4096 "$1" 2>/dev/null || true`, "sh", file], { timeout: 15000 });
       if (!head.stdout.includes(`"cwd":"${cwd}"`)) continue;
+      if (file !== near && start && !hasContinue) {
+        const { mtime } = await this.statOf(file);
+        if (mtime < start - 2000) continue;
+      }
       this.bind(address, { pid, kind: "codex", file });
       return file;
     }
     return null;
   }
 
-  // Antigravity keeps conversations in one database per workspace: the one it opened at start.
+  // Exact Antigravity conversation held open by `pid`, via its lock/db/brain path.
+  async agyIdOfPid(pid) {
+    if (!(pid > 0)) return null;
+    const r = await exec("lsof", ["-Fn", "-p", String(pid)], { timeout: 5000 });
+    if (r.code !== 0) return null;
+    for (const line of r.stdout.split("\n")) {
+      if (!line.startsWith("n")) continue;
+      const m = line.match(/\/\.gemini\/antigravity-cli\/(?:presence\/([0-9a-f-]+)\.lock|conversations\/([0-9a-f-]+)\.db|brain\/([0-9a-f-]+)(?:\/|$))/i);
+      if (m) return m[1] || m[2] || m[3];
+    }
+    return null;
+  }
+
+  // Antigravity keeps conversations in one database: match by open lock/db first, else workspace + time.
   async agyFile(address, cwd, pid, start) {
     const db = `${home()}/.gemini/antigravity-cli/conversation_summaries.db`;
+    const lit = (s) => `'${String(s).replace(/'/g, "''")}'`;
+
+    const liveId = await this.agyIdOfPid(pid);
+    if (liveId) {
+      const sql = `PRAGMA query_only=ON; SELECT conversation_id, title, last_modified_time
+        FROM conversation_summaries WHERE conversation_id = ${lit(liveId)} LIMIT 1;`;
+      const res = await exec("sqlite3", ["-json", db, sql], { timeout: 10000 });
+      if (res.code === 0) {
+        try {
+          const rows = JSON.parse(res.stdout || "[]");
+          if (rows?.[0]?.conversation_id) {
+            this.bind(address, { pid, kind: "agy", id: rows[0].conversation_id });
+            return rows[0];
+          }
+        } catch { /* fall through */ }
+      }
+    }
+
     const uriRaw = `file://${cwd}`;
     const uriEnc = encodeURI(uriRaw);
-    const lit = (s) => `'${String(s).replace(/'/g, "''")}'`;
-    const sql = `SELECT c.conversation_id, c.title, c.last_modified_time
+    const sql = `PRAGMA query_only=ON; SELECT c.conversation_id, c.title, c.last_modified_time
       FROM conversation_summaries c, json_each(c.workspace_uris) w
       WHERE w.value = ${lit(uriRaw)} OR w.value = ${lit(uriEnc)}
       ORDER BY c.last_modified_time DESC LIMIT 50;`;
-    const res = await exec("sqlite3", ["-readonly", "-json", db, sql], { timeout: 10000 });
+    const res = await exec("sqlite3", ["-json", db, sql], { timeout: 10000 });
     if (res.code !== 0) return null;
     let rows;
     try { rows = JSON.parse(res.stdout || "[]"); } catch { return null; }
     if (!Array.isArray(rows) || !rows.length) return null;
 
     const prev = this.bound[address];
-    if (prev && prev.pid === pid && prev.kind === "agy" && prev.id) {
+    if (pid > 0 && prev && prev.pid === pid && prev.kind === "agy" && prev.id) {
       const kept = rows.find((row) => row.conversation_id === prev.id);
       if (kept) return kept;
     }
-    // Rows are newest first: the one made when it started, else the newest.
+    // Rows are newest first: only pick a row modified near or after the process started.
     let picked = null;
     if (start) {
       let near = null;
@@ -352,9 +429,10 @@ export class Intents {
         const away = Math.abs(ts - start);
         if (away <= NEAR && (!near || away < near.away)) near = { row, away };
       }
-      picked = near?.row ?? null;
+      picked = near?.row ?? rows.find((row) => (sqlStamp(row.last_modified_time) ?? 0) >= start - 2000) ?? null;
+    } else {
+      picked = rows[0];
     }
-    picked = picked ?? rows[0];
     if (!picked?.conversation_id) return null;
     this.bind(address, { pid, kind: "agy", id: picked.conversation_id });
     return picked;
@@ -370,6 +448,8 @@ export class Intents {
     const cwd = String(foreground.cwd ?? terminal.cwd ?? "").replace(/\/+$/, "");
     if (!cwd || cwd === "/") return null;
     const pid = Number(foreground.pid ?? 0) || 0;
+    const prev = this.bound[a.address];
+    if (prev && (prev.kind !== kind || (pid > 0 && prev.pid !== pid))) this.unbind(a.address);
     const start = pid ? await this.startedAt(pid) : 0;
 
     if (kind === "agy") {
@@ -379,8 +459,8 @@ export class Intents {
     }
 
     const file = kind === "codex"
-      ? await this.codexFile(a.address, cwd, pid, start).catch(() => null)
-      : await this.folderFile(a.address, kind, cwd, pid, start).catch(() => null);
+      ? await this.codexFile(a.address, cwd, pid, start, foreground.argv).catch(() => null)
+      : await this.folderFile(a.address, kind, cwd, pid, start, foreground.argv).catch(() => null);
     if (!file) return null;
 
     const { stamp } = await this.statOf(file).catch(() => ({ stamp: "" }));
