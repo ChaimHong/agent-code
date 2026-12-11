@@ -88,7 +88,6 @@ These mods are part of Herdr and are **not** bundled here; the layout uses them 
 ## How it behaves
 
 - **Agent workbench** — `ac-agents` lists agents grouped by space with their status (working / blocked / done / idle), pinned agents, helpers and a sort menu. The tab bar follows the active tab's agent; double-click a tab to rename, right-click for the tab menu, wheel or swipe to move between tabs.
-- **Pinned tabs** — ⌘⇧X pins the shown tab (or right-click a tab → **Pin Tab**). Pinned tabs sit first on the bar in the order they were pinned, drawn with a pin mark and a divider after them; ⌘W leaves them alone (unpin with ⌘⇧X, or close one with the tab menu's **Close**). Pins belong to their space and survive restarts. ⌘W closes the shown tab, ⌘⇧W its pane.
 - **Editor panel** — the three icons at the right of `ac-tabs` toggle Files / Source control / Search and open/close the panel. Open files by clicking the tree; open uncommitted or historical diffs from Source control. Every file or diff opens as a tab in the editor. The panel remembers its open/closed state per space.
 - **Source control** — a repository list (the focused folder and every Git repository up to three levels below it, each row its branch, uncommitted count, ↑ahead ↓behind and its own ↓Pull / ↑Push that act on that repository alone; click a row to pin Changes, commits and the history graph to it, per space, and *Follow the focused folder* to let go; the heading's single Refresh re-reads the list, every row's status, the changes and the history) (↑ahead ↓behind badges; Pull is fast-forward-only, Push picks the remote and sets upstream), a commit box (`git add -A`, ⌘Enter, on the pinned repository), a collapsible **Changes tree** with `M/A/D` and `+add -delete` counts, a draggable divider, and a git graph history. Click a commit to expand the files it changed; click a file to open its diff.
 - **Editor** — files are editable with syntax highlighting, line numbers and folding; ⌘S writes them back. Diffs are side-by-side (old left, new right) with draggable split, switchable to unified. Unsaved closes ask for confirmation.
@@ -104,7 +103,7 @@ All open tabs, the active view, sidebar width, diff split, and fold states persi
 |---|---|
 | `layouts/agent-code.json` | three-column tree; cloned from Herdr's `main` layout with a custom right panel |
 | `mods/ac-agents/` | agent sidebar (clone of Herdr's `agents`, restyled) |
-| `mods/ac-tabs/` | tab bar with window controls, panel toggles, pinned tabs (per space) and per-space panel memory |
+| `mods/ac-tabs/` | tab bar with window controls, panel toggles and per-space panel memory |
 | `mods/ac-workspace/` | VS Code-style editor: file tree, source control, commit box, graph, multi-tab editor |
 | `mods/ac-workspace/graph/` | vendored git-graph, embedded in the source-control column |
 | `mods/ac-picker/` | Quick Open popup |

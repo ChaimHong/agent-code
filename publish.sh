@@ -12,7 +12,6 @@ done
 
 echo "== 2. 单元测试 =="
 node mods/ac-workspace/_tests/check.cjs
-node mods/ac-tabs/_tests/check.cjs
 
 echo "== 3. 重新加载 mods（软链不自动热重载）=="
 ./reload.sh
