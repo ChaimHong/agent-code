@@ -4,7 +4,7 @@
 // is the vendored git-graph column in graph/, whose pressed commit spreads its files out under it.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Editor, EditorState, TextView, Scrollbar, ScrollHandle, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
-import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, notify, nextCommand, checking, props, shared, setShared, openOverlay, pickFolder, spaces, appHome } from "herdr";
+import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, notify, run, nextCommand, checking, props, shared, setShared, openOverlay, pickFolder, spaces, appHome } from "herdr";
 import { location, placeKey, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath } from "./model.js";
 import { STORE, readBuckets, loadBucket, saveBucket, tabOrder, nextPinPlace } from "./store.js";
 import * as git from "./git.js";
@@ -71,6 +71,9 @@ class Workspace extends View {
     this.rowsWatched = new Set(); this.readingRows = false;
     this.filesRoot = null;
     this.handle = cx.focus_handle();
+    // Whether an editor, search or find box inside this mod holds the keyboard. Used by
+    // cmd-. to tell whether focus is already here (leave left) or should come here (enter right).
+    this.editorFocused = false;
     this.searchHandle = cx.focus_handle();
     this.findHandle = cx.focus_handle();
     // One list drives both lines of an aligned diff, so it keeps one scroll handle: jumping to
@@ -144,11 +147,24 @@ class Workspace extends View {
         const command = await nextCommand(), at = command.indexOf(":"), what = at < 0 ? command : command.slice(0, at), arg = command.slice(at + 1);
         if (what === "show") { if (arg === "search") this.searchScope = null; this.show(arg, cx); }
         else if (what === "reveal-active") this.revealActive(cx);
-        // `pane.go` handed this mod the keyboard (mod.json focusable): take it, then the box.
+        // `pane.go` handed this mod the keyboard (mod.json focusable): land it where typing
+        // works. Search goes to its box; every other view has the editor open on the right, so
+        // hand the keyboard to the active tab's EditorState (focusing only the container left
+        // the caret nowhere — the bug TODO called out).
         else if (what === "focus") {
           const rootH = this.view === "search" ? this.searchHandle : this.handle;
           rootH.focus();
-          for (const ms of [60, 200, 450]) cx.timer.after(ms, () => { rootH.focus(); if (this.view === "search") { this.searchInput.focus(); if (window.focus_next) window.focus_next(); } });
+          for (const ms of [60, 200, 450]) cx.timer.after(ms, () => {
+            rootH.focus();
+            if (this.view === "search") { this.searchInput.focus(); if (window.focus_next) window.focus_next(); }
+            else { const tab = this.tab(); if (tab?.state && !renderedMd(tab)) tab.state.focus(); }
+          });
+        }
+        // cmd-. toggles between this panel's editor and the pane(s) to the left (the agents).
+        // pane.go only moves onto a focusable mod that is actually showing; when the keyboard
+        // is already here, go left; otherwise come right and the "focus" above lands the caret.
+        else if (what === "toggle-focus") {
+          run("pane.go", { direction: this.hasKeyboard() ? "left" : "right" });
         }
         else if (what === "search-in") { this.searchScope = arg || null; this.show("search", cx); }
         else if (what === "refresh") { this.refresh(cx, true); }
@@ -660,6 +676,13 @@ class Workspace extends View {
       },
     });
     tab.state.on("change", (_e, cx) => { tab.dirty = tab.state.value() !== tab.saved; tab.mdSelText = null; cx.notify(); });
+    tab.state.on("focus", () => { this.editorFocused = true; });
+    tab.state.on("blur", () => { this.editorFocused = false; });
+  }
+
+  // True when the keyboard is inside this panel (a box or an editor), so cmd-. can toggle out.
+  hasKeyboard() {
+    return this.handle.is_focused() || this.searchHandle.is_focused() || this.findHandle.is_focused() || Boolean(this.editorFocused);
   }
 
   loadDiff(tab, cx) {
