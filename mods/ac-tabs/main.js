@@ -23,16 +23,24 @@ function label(tab, lead) {
   const live = clean(lead.title);
   // clean() would strip a path's leading ~ or /: test the title with only its status glyph gone.
   const path = /^[~/]|^[A-Za-z]:\\/.test((lead.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
-  const telling = live && live !== lead.terminal && live !== prog && !path && !live.includes("@") && live.toLowerCase() !== lead.program.key;
+  const telling = live && live !== lead.terminal && live !== lead.program && !path && !live.includes("@") && live.toLowerCase() !== lead.program.key;
   return (tab.name === prog || !tab.named) && telling ? live : base;
 }
+
+// The panel's width, as it is on screen now (a weighted node has none).
+const widthOf = (panel) => {
+  const px = Number(panel?.size?.px);
+  return px > 0 ? Math.round(px) : null;
+};
 
 export default class Tabs extends View {
   init(_props, cx) {
     this.pressed = null;
     this.scroll = ScrollHandle.new();
-    // Whether a space had the panel open, so switching spaces puts it back that way. Which
-    // page it showed is ac-workspace's own (it keeps its view and tabs itself).
+    // Whether a space had the panel open and how wide it was dragged, so switching spaces
+    // puts it back that way. Herdr keeps one layout for every space (its `.state` holds the
+    // last drag for the whole layout), so each space's width lives here instead. Which page
+    // the panel showed is ac-workspace's own (it keeps its view and tabs itself).
     try { this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}"); } catch { this.panels = {}; }
     if (!this.panels || typeof this.panels !== "object" || Array.isArray(this.panels)) this.panels = {};
     this.swipe = { acc: 0, steps: 0, at: 0, last: 0 };
@@ -45,6 +53,7 @@ export default class Tabs extends View {
         else if (command === "reveal-active") this.revealActive(cx);
         else if (command === "changes") this.toggleView("changes", cx);
         else if (command === "search") this.toggleView("search", cx);
+        else if (command === "panel") this.togglePanel(cx);
         else continue;
         cx.notify();
       }
@@ -66,6 +75,17 @@ export default class Tabs extends View {
       // (a block's Input only takes focus while its pane holds the keyboard).
       if (view === "search" && cx?.timer) cx.timer.after(80, () => run("pane.go", { direction: "right" }));
     }
+  }
+
+  // Show/hide the panel without changing the view it is on (VS Code's ⌘B).
+  togglePanel(cx) {
+    const root = layout(), panel = find(root, "panel");
+    if (!panel) return;
+    if (panel.hidden) {
+      run("layout.show", { id: "panel" });
+      // Search is an editor: focus its box once the panel is in place.
+      if (shared("ac-workspace.view") === "search" && cx?.timer) cx.timer.after(80, () => run("pane.go", { direction: "right" }));
+    } else run("layout.hide", { id: "panel" });
   }
 
   revealActive(cx) {
@@ -98,31 +118,60 @@ export default class Tabs extends View {
     run(e.delta.y > 0 ? "tab.prev" : "tab.next");
   }
 
-  // The panel is remembered per space, open or not: switching shows that space's choice (closed
-  // if it never had one), and opening or closing it records it.
+  // One space's saved panel: `{ open, width }`. A boolean is the older shape, saved before
+  // the width was kept; it still says whether the panel was open, just not how wide.
+  read(id) {
+    const v = this.panels[id];
+    if (typeof v === "boolean") return { open: v, width: null };
+    if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+    const width = Number(v.width);
+    return { open: Boolean(v.open), width: width > 0 ? Math.round(width) : null };
+  }
+
+  write(id, { open, width }) {
+    this.panels[id] = width > 0 ? { open, width: Math.round(width) } : { open };
+    try { localStorage.setItem("panels", JSON.stringify(this.panels)); } catch { /* not fatal */ }
+  }
+
+  // The panel is remembered per space, open or not and at the width it was dragged to:
+  // entering a space puts its choice back, and leaving one records what it looks like now.
   syncPanel(space, panel) {
     if (!space || !panel) return;
-    const open = !panel.hidden;
+    const open = !panel.hidden, width = widthOf(panel);
     if (space.id !== this.space) {
       const first = this.space === undefined;
+      const restoring = this.pending;
+      // The space being left keeps the width it shows right now, before the layout is resized
+      // for the next one. A session's first space has not been left yet, and a space whose own
+      // restore has not landed still shows another space's width: neither is a choice.
+      if (!first && !restoring) this.write(this.space, { open, width });
       this.space = space.id; this.pending = null;
-      if (!(first && !(space.id in this.panels))) {
-        const want = Boolean(this.panels[space.id]);
-        if (want !== open) {
-          this.pending = { want, until: Date.now() + 1000 };
-          run(want ? "layout.show" : "layout.hide", { id: "panel" });
+      const saved = this.read(space.id);
+      // A space that has been here before puts back its own choice. (Herdr's layout state
+      // usually already holds it, since it is that space's last drag; a restore that matches
+      // runs nothing.) A space never seen here keeps the layout it is entered with.
+      if (saved) {
+        const want = saved.open, px = saved.width;
+        const moveWidth = px !== null && px !== width;
+        if (want !== open || moveWidth) {
+          // Until the restore lands the layout still shows the space we came from, so what
+          // it holds is not this space's choice.
+          this.pending = { want, width: px, until: Date.now() + 1500 };
+          if (moveWidth) run("layout.resize", { id: "panel", px });
+          if (want !== open) run(want ? "layout.show" : "layout.hide", { id: "panel" });
           return;
         }
       }
     }
     // Until the restore lands (or something else won), the old state isn't a choice.
     if (this.pending) {
-      if (this.pending.want !== open && Date.now() < this.pending.until) return;
+      const moved = this.pending.width === null || this.pending.width === width;
+      if ((this.pending.want !== open || !moved) && Date.now() < this.pending.until) return;
       this.pending = null;
     }
-    if (this.panels[space.id] === open) return;
-    this.panels[space.id] = open;
-    localStorage.setItem("panels", JSON.stringify(this.panels));
+    const saved = this.read(space.id);
+    if (saved && saved.open === open && saved.width === width) return;
+    this.write(space.id, { open, width });
   }
 
   render() {

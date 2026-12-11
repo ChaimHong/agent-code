@@ -52,8 +52,10 @@ Merge this into your `keys.json` (see the bundled `keys.json`):
     "cmd-shift-c": "mod.open:ac-catchup",
     "cmd-shift-e": "ac-tabs.files",
     "cmd-shift-g": "ac-tabs.changes",
+    "cmd-shift-b": "ac-tabs.panel",
     "ctrl-shift-e": "ac-tabs.files",
-    "ctrl-shift-g": "ac-tabs.changes"
+    "ctrl-shift-g": "ac-tabs.changes",
+    "ctrl-shift-b": "ac-tabs.panel"
   },
   "mod:ac-picker": { "cmd-w": "overlay.close", "ctrl-alt-shift-x": "overlay.close", "cmd-shift-w": "overlay.close", "ctrl-alt-x": "overlay.close" },
   "mod:ac-catchup": { "cmd-w": "overlay.close", "ctrl-alt-shift-x": "overlay.close", "cmd-shift-w": "overlay.close", "ctrl-alt-x": "overlay.close" }
@@ -69,12 +71,13 @@ VS Code-style view shortcuts:
 | ⌘/Ctrl+Shift+E | Toggle the Files view in the right panel (Explorer) |
 | ⌘/Ctrl+Shift+G | Toggle Source control in the right panel |
 | ⌘/Ctrl+Shift+F | Toggle the Search view in the right panel (directory search) |
+| ⌘/Ctrl+Shift+B | Show/hide the right panel (keeping the current view) |
 | ⌘/Ctrl+F | Find within the open editor tab (floating bar, top-right) |
 | ⌘⌥F / Ctrl+Alt+F | Search the focused terminal's screen and scrollback |
 | ⌘/Ctrl+P | Quick Open |
 | ⌘/Ctrl+Shift+C | Catchup (agent handoff) |
 
-Pressing the shortcut for the view that is already showing hides the panel, just like clicking its button.
+Pressing the shortcut for the view that is already showing hides the panel, just like clicking its button. ⌘/Ctrl+Shift+B shows/hides the panel without changing which view it is on.
 
 ### Dependencies on shipped mods
 
@@ -88,7 +91,7 @@ These mods are part of Herdr and are **not** bundled here; the layout uses them 
 ## How it behaves
 
 - **Agent workbench** — `ac-agents` lists agents grouped by space with their status (working / blocked / done / idle), pinned agents, helpers and a sort menu. The tab bar follows the active tab's agent; double-click a tab to rename, right-click for the tab menu, wheel or swipe to move between tabs.
-- **Editor panel** — the three icons at the right of `ac-tabs` toggle Files / Source control / Search and open/close the panel. Open files by clicking the tree; open uncommitted or historical diffs from Source control. Every file or diff opens as a tab in the editor. The panel remembers its open/closed state per space.
+- **Editor panel** — the three icons at the right of `ac-tabs` toggle Files / Source control / Search and open/close the panel. Open files by clicking the tree; open uncommitted or historical diffs from Source control. Every file or diff opens as a tab in the editor. The panel remembers its open/closed state and its width per space: drag it wider for one space and narrower for another, and each comes back that way.
 - **Source control** — a repository list (the focused folder and every Git repository up to three levels below it, each row its branch, uncommitted count, ↑ahead ↓behind and its own ↓Pull / ↑Push that act on that repository alone; click a row to pin Changes, commits and the history graph to it, per space, and *Follow the focused folder* to let go; the heading's single Refresh re-reads the list, every row's status, the changes and the history) (↑ahead ↓behind badges; Pull is fast-forward-only, Push picks the remote and sets upstream), a commit box (`git add -A`, ⌘Enter, on the pinned repository), a collapsible **Changes tree** with `M/A/D` and `+add -delete` counts, a draggable divider, and a git graph history. Click a commit to expand the files it changed; click a file to open its diff.
 - **Editor** — files are editable with syntax highlighting, line numbers and folding; ⌘S writes them back. Diffs are side-by-side (old left, new right) with draggable split, switchable to unified. Unsaved closes ask for confirmation.
 - **Pinned editor tabs** — an editor tab's right-click menu has **Pin Tab** / **Unpin Tab** (⌘⇧X pins the shown one). Pinned tabs lead the tab bar in the order they were pinned, carry a pin mark and no ×, and a hairline separates them from the rest. A pin belongs to its tab and survives a restart (it is part of the tab's saved state); ⌘W and the × both pass over a pinned tab, which closes only from its menu's **Close**.

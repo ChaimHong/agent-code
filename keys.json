@@ -14,9 +14,11 @@
     "cmd-shift-e": "ac-tabs.files",
     "cmd-shift-g": "ac-tabs.changes",
     "cmd-shift-f": "ac-tabs.search",
+    "cmd-shift-b": "ac-tabs.panel",
     "ctrl-shift-e": "ac-tabs.files",
     "ctrl-shift-g": "ac-tabs.changes",
-    "ctrl-shift-f": "ac-tabs.search"
+    "ctrl-shift-f": "ac-tabs.search",
+    "ctrl-shift-b": "ac-tabs.panel"
   },
   "mod:ac-picker": {
     "cmd-w": "overlay.close",
