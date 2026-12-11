@@ -5,6 +5,10 @@
     "cmd-enter": "ac-workspace.commit",
     "cmd-f": "ac-workspace.find",
     "ctrl-f": "ac-workspace.find",
+    "cmd-.": "ac-workspace.toggle-focus",
+    "cmd-;": "ac-workspace.toggle-focus",
+    "cmd-]": "agent.next",
+    "cmd-[": "agent.prev",
     "cmd-shift-x": "ac-workspace.tab-pin",
     "ctrl-shift-x": "ac-workspace.tab-pin"
   },
@@ -14,10 +18,12 @@
     "cmd-shift-e": "ac-tabs.files",
     "cmd-shift-g": "ac-tabs.changes",
     "cmd-shift-f": "ac-tabs.search",
+    "cmd-shift-s": "ac-tabs.services",
     "cmd-shift-b": "ac-tabs.panel",
     "ctrl-shift-e": "ac-tabs.files",
     "ctrl-shift-g": "ac-tabs.changes",
     "ctrl-shift-f": "ac-tabs.search",
+    "ctrl-shift-s": "ac-tabs.services",
     "ctrl-shift-b": "ac-tabs.panel"
   },
   "mod:ac-picker": {

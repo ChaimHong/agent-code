@@ -290,5 +290,52 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
   assert.strictEqual(mac.menuHeight([{ sep: true }, { id: "new-file" }]), 10 + 9 + 30);
   assert.ok(mac.menuHeight(mac.items(folderRow)) > 214, "the old fixed 214 would clip this menu");
 
-  console.log("ok: model, tree, store, push preferences, file menu");
+
+  // ---- Services: the run configurations a project has, and the command that runs one ----
+
+  const servicesModel = read("services-model.js").replace(/^export /gm, "");
+  const sm = new Function(servicesModel +
+    "\nreturn { term, quote, shellValue, expand, stripJSONC, launchScript };")();
+
+  // .jsonc allows comments and trailing commas; "//" inside a value is still a value.
+  const jsonc = sm.stripJSONC(`{
+    // a launch configuration
+    "url": "http://example.com/x", /* block */
+    "list": [1, 2, ],
+  }`);
+  assert.deepStrictEqual(JSON.parse(jsonc), { url: "http://example.com/x", list: [1, 2] });
+  // An escaped quote does not end the string, so the comment after it is still a comment.
+  assert.deepStrictEqual(JSON.parse(sm.stripJSONC('{"a": "x\\\"//y", // tail\n"b": 1}')), { a: 'x"//y', b: 1 });
+
+  // A workspace folder is the repository the file came from; an env reference is left to the shell.
+  assert.strictEqual(sm.expand("${workspaceFolder}/cmd/x", "/repo"), "/repo/cmd/x");
+  assert.strictEqual(sm.expand("${workspaceFolder:server}/cmd/x", "/repo"), "/repo/cmd/x");
+  assert.strictEqual(sm.expand("${workspaceRoot}", "/repo"), "/repo");
+  assert.strictEqual(sm.expand("/bin:${env:PATH}", "/repo"), "/bin:$PATH");
+  assert.strictEqual(sm.expand("${file}", "/repo"), "${file}", "what we cannot resolve stays visible");
+
+  assert.strictEqual(sm.quote("a b"), "'a b'");
+  assert.strictEqual(sm.quote("it's"), "'it'\\''s'");
+  // An ${env:…} reference has to expand, so a value holding one is double-quoted instead.
+  assert.strictEqual(sm.shellValue("plain"), "'plain'");
+  assert.strictEqual(sm.shellValue("hello-$USER"), '"hello-$USER"');
+  assert.strictEqual(sm.shellValue('say "hi"'), "'say \"hi\"'");
+  assert.strictEqual(sm.term("gameserver1"), "svc-gameserver1");
+  assert.strictEqual(sm.term("a b/c"), "svc-a-b-c", "a terminal name is [a-z0-9-_] only");
+
+  // A configuration becomes: export its env, build it, then replace the shell with it.
+  const script = sm.launchScript({
+    name: "probe",
+    program: "/repo/cmd/probe",
+    output: "/repo/bin/probe",
+    buildFlags: "-tags='debug'",
+    env: { PROBE_ENV: "hello-$USER" },
+    args: ["--flag", "a b"],
+  }, "/repo", "probe");
+  assert.strictEqual(script,
+    `export PROBE_ENV="hello-$USER"; go build -tags='debug' -o '/repo/bin/probe' '/repo/cmd/probe' && exec '/repo/bin/probe' --flag 'a b'`);
+  // No output of its own: the binary is named after the service, in the repo's bin/.
+  assert.ok(sm.launchScript({ program: "/repo/cmd/x" }, "/repo", "x").endsWith("-o '/repo/bin/svc-x' '/repo/cmd/x' && exec '/repo/bin/svc-x'"));
+
+  console.log("ok: model, tree, store, push preferences, file menu, services");
 })();

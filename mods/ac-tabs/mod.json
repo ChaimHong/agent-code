@@ -4,5 +4,12 @@
   "cloned_from": {
     "name": "tabs",
     "version": "0.1.18"
-  }
+  },
+  "palette": [
+    {
+      "title": "Services panel",
+      "command": "ac-tabs.services",
+      "words": "services 服务 dev servers 日志 logs"
+    }
+  ]
 }

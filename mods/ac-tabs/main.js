@@ -53,6 +53,7 @@ export default class Tabs extends View {
         else if (command === "reveal-active") this.revealActive(cx);
         else if (command === "changes") this.toggleView("changes", cx);
         else if (command === "search") this.toggleView("search", cx);
+        else if (command === "services") this.toggleView("services", cx);
         else if (command === "panel") this.togglePanel(cx);
         else continue;
         cx.notify();
@@ -237,13 +238,15 @@ export default class Tabs extends View {
         .on_size_change((_size, cx) => { if (active >= 0) { this.scroll.scroll_to_item(active); cx.notify(); } })
         .children(shown.map(item)))
       .child(button("tab-new", "+", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 })))
-      // The workspace's three views. Icons only: the panel already names the one it shows, and
+      // The workspace's views. Icons only: the panel already names the one it shows, and
       // three words here would crowd the tabs off the bar.
       .when(find(root, "panel-body")?.content?.mod === "ac-workspace", el => el
         .child(h_flex().h(26).px(6).gap(2).flex_none().items_center().rounded(6).bg(t.chrome)
           .child(panelButton("files", "", "mods/ac-workspace/icons/folder.svg"))
           .child(panelButton("changes", "", "mods/ac-workspace/icons/commit.svg"))
-          .child(panelButton("search", "", "mods/ac-workspace/icons/search.svg"))))
+          .child(panelButton("search", "", "mods/ac-workspace/icons/search.svg"))
+          .when(shared("ac-workspace.services") === true,
+            el => el.child(panelButton("services", "", "mods/ac-workspace/icons/play.svg")))))
       .when(w?.buttons, el => el.child(button("minimize", w.platform === "windows" ? svg("mods/ac-tabs/win-min.svg").size(16) : "−", () => run("window.minimize")))
         .child(button("maximize", w.platform === "windows" ? svg(`mods/ac-tabs/${w.maximized ? "win-restore" : "win-max"}.svg`).size(16) : "□", () => run("window.maximize")))
         .child(button("close-window", w.platform === "windows" ? svg("mods/ac-tabs/win-close.svg").size(16) : svg("mods/pane/close.svg").size(13), () => run("window.close"))));

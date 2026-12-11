@@ -14,6 +14,7 @@ import { FileName, FileMenu, TabMenu, items as fileMenuItems, menuHeight as file
 import { removeEntry } from "./file-actions.js";
 import { Graph, graphHooks, KEYS } from "./graph/graph.js";
 import * as search from "./search.js";
+import { Services } from "./services.js";
 import { perform, openDialog, silentValues } from "./graph/act.js";
 import GraphRole from "./graph/role.js";
 
@@ -24,6 +25,10 @@ const VIEWS = [
   { id: "files", label: "Files", icon: "folder" },
   { id: "changes", label: "Source control", icon: "commit" },
   { id: "search", label: "Search", icon: "search" },
+  // The project's own run configurations, listed and logged (see services.js): nothing in a
+  // folder without .agents/services.json or .vscode/launch.json, and the tab bar hides its
+  // button there too.
+  { id: "services", label: "Services", icon: "play" },
 ];
 // The sidebar's width (dragged between SIDEBAR_MIN and SIDEBAR_MAX), and the hairlines between
 // the workspace's columns and sections, which can be dragged too.
@@ -100,6 +105,17 @@ class Workspace extends View {
     // What the tab bar's view buttons light up, and what a press there asks for (its
     // `ac-workspace.show:<view>` command lands in nextCommand below).
     setShared("ac-workspace.view", this.view);
+    // The Services view (see services.js): it finds the project's own run configurations, and
+    // asks back for the folder this panel is about and whether it is the view on screen.
+    this.services = new Services();
+    this.services.init(cx, {
+      folder: () => this.place().cwd,
+      shown: () => this.view === "services",
+      space: () => this.space,
+      // That space's own folder: a terminal cd'd into a subfolder or another repo still
+      // answers from where the space lives.
+      spaceFolder: () => spaces().find((s) => s.id === this.space)?.folder ?? null,
+    });
     // Directory search (the Search view) and the editor's find bar: both keep their own
     // queries and options; a search task is cancelled on the next keystroke or folder change.
     this.searchInput = InputState.new({ placeholder: "Search files by content" });
@@ -237,6 +253,8 @@ class Workspace extends View {
     this.keep();
     for (const tab of this.tabs) this.closeState(tab);
     this.space = spaceId();
+    // Services belong to the space, as its tabs do: the new one brings its own list back.
+    this.services?.enter(this.space, cx);
     const saved = this.adopt(this.space);
     this.view = saved.view; this.sidebar = saved.sidebar; this.split = saved.split; this.folds = saved.folds;
     this.changeTree = saved.changeTree !== false; this.collapsedDirs = new Set(saved.collapsedDirs);
@@ -2151,7 +2169,9 @@ class Workspace extends View {
     const sidebarW = Math.max(SIDEBAR_MIN, Math.min(SIDEBAR_MAX, this.sidebar));
     // The sidebar's own height, for the sections that take a share of it.
     const body = this.view === "files" ? this.fileTree(t, cx)
-      : this.view === "search" ? this.searchView(t, cx) : this.changesView(t, cx);
+      : this.view === "search" ? this.searchView(t, cx)
+      : this.view === "services" ? this.services.render(cx)
+      : this.changesView(t, cx);
     return h_flex().id("ws").size_full().min_w(0).min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground)
       .track_focus(this.view === "search" ? this.searchHandle : this.handle)
       .on_window_mouse_up("left", () => { this.diffDrag = null; })
