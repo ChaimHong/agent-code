@@ -4,7 +4,7 @@
 // is the vendored git-graph column in graph/, whose pressed commit spreads its files out under it.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Editor, EditorState, TextView, Scrollbar, ScrollHandle, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
-import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, notify, run, nextCommand, checking, props, shared, setShared, openOverlay, pickFolder, spaces, appHome } from "herdr";
+import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, notify, run, focused, nextCommand, checking, props, shared, setShared, openOverlay, pickFolder, spaces, appHome } from "herdr";
 import { location, placeKey, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath } from "./model.js";
 import { STORE, readBuckets, loadBucket, saveBucket, tabOrder, nextPinPlace } from "./store.js";
 import * as git from "./git.js";
@@ -76,6 +76,8 @@ class Workspace extends View {
     // of probing focus, because the editor's focus/blur events aren't reliable enough to read.
     this.editorFocused = false;
     this.focusInEditor = false;
+    // The agent terminal to return to when ⌘. leaves the editor (saved on the way in).
+    this.agentTerminal = null;
     this.searchHandle = cx.focus_handle();
     this.findHandle = cx.focus_handle();
     // One list drives both lines of an aligned diff, so it keeps one scroll handle: jumping to
@@ -170,14 +172,25 @@ class Workspace extends View {
             }
           }
         }
-        // cmd-. toggles between this panel's editor and the pane(s) to the left (the agents).
-        // It flips a tracked flag rather than probing focus (the editor's focus/blur alone didn't
-        // stick while the container stole the keyboard back on every timer tick — now fixed). The
-        // editor's focus/blur also set the flag, so clicking straight into it keeps the next press
-        // moving left, and pressing back into the editor re-arms it: the two stay in step.
+        // cmd-. / cmd-; toggles between this panel's editor and the agent pane on the left.
+        // Enter saves the focused terminal, then pane.go:right onto this focusable mod (it sends
+        // "focus", which lands the editor caret). Leave goes back with pane.focus on that saved
+        // terminal — deterministic, unlike release() (which dropped the keyboard into no man's land
+        // so the next enter found nothing) or pane.go:left (herdr already reports the terminal as
+        // focused while the editor holds the keyboard, so there's nowhere left to go).
         else if (what === "toggle-focus") {
-          this.focusInEditor = !this.focusInEditor;
-          run("pane.go", { direction: this.focusInEditor ? "right" : "left" });
+          const f = focused();
+          if (!this.focusInEditor) {
+            this.agentTerminal = f?.terminal ?? this.agentTerminal;
+            this.focusInEditor = true;
+            run("pane.go", { direction: "right" });
+          } else {
+            this.focusInEditor = false;
+            const tab = this.tab();
+            if (tab?.state) tab.state.blur();
+            if (this.agentTerminal) run("pane.focus", { terminal: this.agentTerminal });
+            else run("pane.go", { direction: "left" });
+          }
         }
         else if (what === "search-in") { this.searchScope = arg || null; this.show("search", cx); }
         else if (what === "refresh") { this.refresh(cx, true); }
