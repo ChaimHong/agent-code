@@ -5,7 +5,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Editor, EditorState, TextView, Scrollbar, ScrollHandle, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, notify, run, focused, nextCommand, checking, props, shared, setShared, openOverlay, pickFolder, spaces, appHome } from "herdr";
-import { location, placeKey, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath } from "./model.js";
+import { location, placeKey, shouldReloadTab, changedPaths, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath } from "./model.js";
 import { STORE, readBuckets, loadBucket, saveBucket, tabOrder, nextPinPlace } from "./store.js";
 import * as git from "./git.js";
 import { syncOf } from "./graph/repos.js";
@@ -100,6 +100,8 @@ class Workspace extends View {
     this.map = null;
     this.busy = "";
     this.note = null;
+    // One folder watch per folder that has an open file tab (see watchOpenFiles).
+    this.fileWatches = new Map();
     // The row under the pointer: a change row's stage/unstage/discard buttons only show
     // while hovered, so the list stays quiet and the status letter keeps its place.
     this.hoverChange = null;
@@ -215,6 +217,13 @@ class Workspace extends View {
         else if (what === "search-in") { this.searchScope = arg || null; this.show("search", cx); }
         else if (what === "refresh") { this.refresh(cx, true); }
         else if (what === "save") this.saveActive(cx);
+        // Take the disk's text again (⌘⇧R, the tab's chip, or the palette).
+        else if (what === "reload") this.reloadTab(this.tab(), cx);
+        else if (what === "reload-confirmed") {
+          const key = arg;
+          this.tabs.forEach((t) => { if (t.key === key) this.forceReload(t, cx); });
+        }
+        else if (what === "overwrite") this.overwrite(this.tab(), cx);
         // ⌘W: the shown editor tab. A pinned one stays; the tab menu's Close closes it.
         else if (what === "close-tab") this.closeActiveTab(cx);
         else if (what === "close-unconfirmed") this.closeTab(arg, cx);
@@ -243,7 +252,9 @@ class Workspace extends View {
         cx.notify();
       }
     });
-    if (!checking()) cx.spawn(async (cx) => this.openActive(cx, { focus: false }));
+    // Restoring this space's tabs starts their folders' watches, so a file the person left
+    // open is up to date as soon as they come back to it.
+    if (!checking()) { this.watchOpenFiles(cx); cx.spawn(async (cx) => this.openActive(cx, { focus: false })); }
   }
 
   // The wrapper's close (it is the exported view): drop the graph's hooks, then let go of
@@ -283,6 +294,8 @@ class Workspace extends View {
     setShared("ac-workspace.view", this.view);
     this.selected = null; this.expanded = new Set(); this.folders = new Map();
     this.nextAt = 0;
+    // The other space's tabs came with their own folders: watch those, not the ones left.
+    this.watchOpenFiles(cx);
     cx.spawn(async (cx) => this.openActive(cx, { focus: false }));
     // No cx.notify() here: render() calls switchSpace() during the render phase, and a
     // notify there is rejected. The current render already draws the new space's state,
@@ -465,7 +478,9 @@ class Workspace extends View {
 
   poll(cx) {
     const changed = shared(KEYS.changed);
-    if (changed !== this.seenChange) { this.seenChange = changed; this.nextAt = 0; }
+    // A Git action (a discard, a commit run from the graph's pull/push, another window's
+    // checkout) moved files under the open tabs: they read the disk again, not just the list.
+    if (changed !== this.seenChange) { this.seenChange = changed; this.nextAt = 0; this.reloadChangedTabs(cx); }
     const p = this.place();
     if (placeKey(p) !== this.map) return this.refresh(cx, true);
     // Search needs the repository root resolved once too, so a search opened
@@ -519,7 +534,13 @@ class Workspace extends View {
         this.error = null;
         const read = await git.readChanges(root, on);
         if (map !== this.map || placeKey(this.repoPlace()) !== key) return;
+        // A status read that shows a different stamp for a path means something moved on disk:
+        // a remote machine's checkout, another window, an agent. The local watchFolder only
+        // covers this machine, so this comparison is the fallback that closes the gap. Only
+        // the paths that actually moved are reloaded, not every tab.
+        const moved = changedPaths(root, this.changes, read.files);
         this.changes = read.files; this.hasHead = read.hasHead; this.limited = read.limited;
+        if (moved.length) this.reloadChangedTabs(cx, moved, on ?? null);
         this.ready = true;
         if (map === this.map && this.view === "files" && folderRoot) this.loadFolder(folderRoot, map, cx);
       } catch (e) {
@@ -562,6 +583,8 @@ class Workspace extends View {
           if (this.map !== key) return;
           if (paths.length) {
             this.nextAt = 0;
+            // An open tab under a changed path reads the disk again, not only the tree.
+            this.reloadChangedTabs(cx, paths, null);
             const dirs = new Set(paths.map((f) => dirOf(f)));
             for (const dir of dirs) if (this.folders.get(dir)?.entries) this.folders.delete(dir);
             this.refresh(cx, true);
@@ -581,6 +604,9 @@ class Workspace extends View {
     this.closeState(this.tab());
     this.active = key;
     this.keep();
+    // Picking a tab is the moment its file is about to be looked at: make sure its folder is
+    // watched, whether the tab was just opened or restored with the space.
+    this.watchOpenFiles(cx);
     cx.spawn(async (cx) => this.openActive(cx));
     cx.notify();
   }
@@ -615,6 +641,8 @@ class Workspace extends View {
       this.active = next?.key ?? null;
       if (next) cx.spawn(async (cx) => this.openActive(cx));
     }
+    // A folder whose last open file just closed stops being watched.
+    this.watchOpenFiles(cx);
     this.keep();
     cx.notify();
   }
@@ -680,7 +708,13 @@ class Workspace extends View {
     if (tab.kind === "file" && tab.text === null && !tab.error) this.loadFile(tab, cx, { focus });
     // Text kept from before, editor released on switch-away: rebuild it now, or the tab
     // sits at "Reading the file…" with cached text and no editor forever.
-    else if (needsEditor(tab)) this.makeEditor(tab);
+    else if (needsEditor(tab)) {
+      this.makeEditor(tab);
+      // A tab the disk moved under (a discard while it was hidden, or a save that was
+      // refused) catches up on the way back instead of showing text that is no longer there.
+      if (tab.stale && !tab.dirty) this.forceReload(tab, cx);
+      else if (tab.stale === "gone") tab.error = "This file is gone. It was deleted, or moved away from this path.";
+    }
     if (tab.kind === "diff" && tab.rows === null && !tab.error) this.loadDiff(tab, cx);
     if (focus) this.focusTab(tab, cx);
     if (this.findOpen) this.runFind(cx);
@@ -741,6 +775,144 @@ class Workspace extends View {
     return this.handle.is_focused() || this.searchHandle.is_focused() || this.findHandle.is_focused() || Boolean(this.editorFocused);
   }
 
+  // ---- the disk moving under a tab
+
+  // A tab takes the disk's text: the mounted editor when there is one, and the cached text
+  // either way. `saved` follows the disk, so the next save compares against what is there now.
+  applyText(tab, text) {
+    const shown = text.length > MAX_TEXT ? text.slice(0, MAX_TEXT) : text;
+    // saved first: the editor's change event reads it, so the tab is not left looking dirty.
+    tab.text = shown; tab.saved = shown; tab.truncated = text.length > MAX_TEXT;
+    tab.preview = null; tab.error = null; tab.stale = null; tab.dirty = false;
+    if (tab.state) tab.state.set_value(shown);
+    // A Markdown tab cannot build an editor while it shows the rendered page; it reads the
+    // new text from `tab.text` when the person switches to the source (see fileBody).
+    else if (this.active === tab.key && !renderedMd(tab)) this.makeEditor(tab);
+  }
+
+  // Another writer changed files on disk — a Git discard or checkout, a pull, another editor —
+  // so the open tabs it touched read the disk again. Unsaved text is never thrown away: such a
+  // tab is marked `stale` and says so (with its own Reload) until the person reloads it or
+  // saves over the disk. `paths` (the changed files watchFolder reported) narrows it down;
+  // null means every tab. Read-only tabs on another machine are checked there, not here.
+  reloadChangedTabs(cx, paths = null, on = undefined) {
+    // A tab still reading its first text has no cached text to compare against; skip it. A
+    // tab already reading a reload skips too, or two events would race for the same editor.
+    const hits = this.tabs.filter((t) => shouldReloadTab(t, paths, on) && t.text !== null && !t.reading);
+    for (const tab of hits) {
+      tab.reading = true;
+      cx.spawn(async (cx) => {
+        let touched = false;
+        try {
+          const text = await readTextFile(tab.path, { on: tab.on ?? null });
+          if (text === null) { if (tab.stale !== "gone") touched = true; tab.stale = "gone"; }
+          // Unsaved edits stay. If the disk moved away from what the tab was opened with, the
+          // tab says so; a save will then be refused rather than overwrite the other writer.
+          else if (tab.dirty) { if (text !== tab.saved && tab.stale !== "disk") { tab.stale = "disk"; touched = true; } }
+          else if (text !== tab.saved) {
+            if (text.includes("\0") || IMAGES.has(extOf(tab.path))) {
+              // It turned into something the editor cannot show: say that instead of drawing junk.
+              if (tab.state) { tab.state.release(); tab.state = null; }
+              tab.preview = text.includes("\0") ? "binary" : "image";
+              tab.text = ""; tab.saved = ""; tab.dirty = false; tab.stale = null;
+            } else this.applyText(tab, text);
+            touched = true;
+            if (this.active === tab.key && this.findOpen) this.runFind(cx);
+          }
+          // The disk came back to the text the tab already holds: nothing is left to reload.
+          else if (tab.stale && !tab.dirty) { tab.stale = null; touched = true; }
+        } catch { if (tab.stale !== "gone") touched = true; tab.stale = "gone"; }
+        tab.reading = false;
+        if (touched) cx.notify();
+      });
+    }
+    return hits.length > 0;
+  }
+
+  // Discard and the other Git actions name repository-relative paths; reloading works on
+  // absolute ones, so the repository root is put back in front of each half of a rename too.
+  reloadEntries(root, on, entries, cx) {
+    const paths = [];
+    for (const e of entries ?? []) for (const p of [e.path, e.from]) if (p) paths.push(joinPath(root, p));
+    if (paths.length) this.reloadChangedTabs(cx, paths, on ?? null);
+  }
+
+  // Every open file tab keeps its own folder watched, so a change to it shows as soon as it
+  // lands — whether or not that file is inside the folder the panel is pointed at, and whether
+  // the change came from Git, another editor or an agent. One watch per folder, not per tab:
+  // a repository's dozens of open files share one. `this.fileWatches` holds them by folder so
+  // one can be dropped when its last tab goes, and so a stale loop stops itself.
+  // watchFolder resolves once per change, so each round takes a new one: awaiting the settled
+  // handle again would spin without ever seeing the next change.
+  watchOpenFiles(cx) {
+    if (!this.fileWatches) this.fileWatches = new Map();
+    const wanted = new Set();
+    for (const tab of this.tabs) {
+      if (tab.kind !== "file" || !tab.path || tab.on) continue; // another machine's files: no watch here
+      const dir = dirOf(tab.path);
+      if (dir) wanted.add(dir);
+    }
+    // A folder whose last open file tab closed stops being watched: the loop reads the absence
+    // and drops out on its next round.
+    for (const dir of [...this.fileWatches.keys()]) if (!wanted.has(dir)) this.fileWatches.delete(dir);
+    for (const dir of wanted) {
+      if (this.fileWatches.has(dir)) continue;
+      const token = { dir };
+      this.fileWatches.set(dir, token);
+      cx.spawn(async (cx) => {
+        try {
+          while (this.fileWatches.get(dir) === token) {
+            const paths = await watchFolder(dir);
+            if (this.fileWatches.get(dir) !== token) return;
+            if (paths.length) this.reloadChangedTabs(cx, paths, null);
+          }
+        } catch {
+          // A folder that cannot be watched (gone, or over the 64-watch limit) simply stops:
+          // the Git poll and the tab's own Reload still cover it.
+          if (this.fileWatches.get(dir) === token) this.fileWatches.delete(dir);
+        }
+      });
+    }
+  }
+
+  // The tab's Reload (the chip by Save, ⌘⇧R, or the palette): take the disk's text even over
+  // unsaved edits, so a dirty tab asks first.
+  reloadTab(tab, cx) {
+    if (!tab || tab.kind !== "file" || !tab.path) return;
+    if (tab.dirty) {
+      openOverlay({ mod: "confirm", kind: "dialog", width: 430, height: 200, props: {
+        title: `Reload ${nameOf(tab.path)}?`,
+        detail: "Reloading reads the file from disk again and throws away the unsaved edits in this tab.",
+        command: { name: `ac-workspace.reload-confirmed:${tab.key}` } } });
+      return;
+    }
+    this.forceReload(tab, cx);
+  }
+
+  forceReload(tab, cx) {
+    if (!tab || tab.kind !== "file" || tab.reading) return;
+    tab.reading = true;
+    cx.spawn(async (cx) => {
+      try {
+        const text = await readTextFile(tab.path, { on: tab.on ?? null });
+        if (text === null) throw new Error("This file is gone. It was deleted, or moved away from this path.");
+        if (text.includes("\0") || IMAGES.has(extOf(tab.path))) {
+          if (tab.state) { tab.state.release(); tab.state = null; }
+          tab.preview = text.includes("\0") ? "binary" : "image";
+          tab.text = ""; tab.saved = ""; tab.dirty = false; tab.stale = null; tab.error = null;
+        } else this.applyText(tab, text);
+        if (this.active === tab.key && this.findOpen) this.runFind(cx);
+      } catch (e) {
+        tab.stale = "gone";
+        tab.error = String(e?.message ?? e);
+      } finally {
+        tab.reading = false;
+        cx.notify();
+      }
+    });
+    cx.notify();
+  }
+
   loadDiff(tab, cx) {
     const key = tab.key;
     // A freshly opened diff starts at the left edge, including when a saved tab is reopened
@@ -798,11 +970,15 @@ class Workspace extends View {
   openFile(path, cx, on = this.place().on) {
     const key = `file:${on ?? ""}:${path}`;
     const had = this.tabs.find((t) => t.key === key);
-    if (had) { this.pickTab(key, cx); return; }
+    // This file's own folder, so a change to it shows even when it is outside the folder the
+    // panel is pointed at (opening a file does not move that folder). Before the early return
+    // too: a restored tab is picked without passing through the branch below.
+    if (had) { this.watchOpenFiles(cx); this.pickTab(key, cx); return; }
     const tab = { kind: "file", key, path, on, text: null, saved: null, state: null, error: null, preview: null, rendered: isMarkdown(path) };
     this.tabs = [...this.tabs, tab];
     this.active = key;
     this.keep();
+    this.watchOpenFiles(cx);
     cx.spawn(async (cx) => this.openActive(cx));
     cx.notify();
   }
@@ -830,12 +1006,41 @@ class Workspace extends View {
       try {
         await writeTextFile(tab.path, text, tab.saved);
         tab.saved = text; tab.dirty = false;
+        tab.error = null;
+        // Saved over whatever the disk held, so the tab is no longer behind it.
+        if (tab.stale === "disk") tab.stale = null;
         // The next save asks for this text: another writer's change is caught, not overwritten.
         this.note = null;
       } catch (e) {
+        tab.stale = "disk";
         tab.error = `Not saved: ${String(e?.message ?? e)}`;
-        this.note = `${nameOf(tab.path)} changed on disk since it was opened. Reopen it to take the disk's text.`;
+        this.note = `${nameOf(tab.path)} changed on disk since it was opened. Reload (⌘⇧R) to take the disk's text, or Overwrite to keep yours.`;
       } finally {
+        this.busy = "";
+        cx.notify();
+      }
+    });
+    cx.notify();
+  }
+
+  // Saving over the disk that moved: the tab's own text wins. writeTextFile only writes when
+  // its `expected` still matches, so the disk is read first and taken as that expectation.
+  overwrite(tab, cx) {
+    if (!tab || tab.kind !== "file" || !tab.state || tab.readonly || tab.overwriting) return;
+    const text = tab.state.value();
+    tab.overwriting = true;
+    this.busy = `Overwriting ${nameOf(tab.path)}…`;
+    cx.spawn(async (cx) => {
+      try {
+        const disk = await readTextFile(tab.path, { on: tab.on ?? null });
+        tab.saved = disk;
+        await writeTextFile(tab.path, text, disk);
+        tab.saved = text; tab.dirty = false; tab.error = null; tab.stale = null;
+        this.note = null;
+      } catch (e) {
+        tab.error = `Not saved: ${String(e?.message ?? e)}`;
+      } finally {
+        tab.overwriting = false;
         this.busy = "";
         cx.notify();
       }
@@ -862,6 +1067,7 @@ class Workspace extends View {
         if (r.code !== 0) throw new Error(gitError(r));
         this.commitInput.set_value("");
         notify({ title: "Committed", body: message, level: "success", timeout: 2500 });
+        // A commit leaves the folder as it was; the tabs have nothing to re-read.
         // The history column reads again (its change stamp), and this view's own files after it.
         setShared(KEYS.changed, Date.now());
         this.nextAt = 0;
@@ -1721,6 +1927,7 @@ class Workspace extends View {
       try {
         const r = await exec("git", [...args, "--", ...paths], { cwd: root, on });
         if (r.code !== 0) throw new Error(gitError(r));
+        // Staging and unstaging leave the folder's text alone, so the tabs need no reload.
         this.refresh(cx, true);
       } catch (e) { this.note = `${verb} failed: ${String(e?.message ?? e)}`; }
       finally { this.busy = ""; cx.notify(); }
@@ -1766,6 +1973,9 @@ class Workspace extends View {
           const r = await exec("git", ["restore", "--worktree", "--", ...this.entryPaths(tracked)], { cwd: root, on });
           if (r.code !== 0) throw new Error(gitError(r));
         }
+        // The folder's text changed under any tab showing these files: read it again, but keep
+        // a tab with unsaved edits and mark it instead (the discard did not consult it).
+        this.reloadEntries(root, on, entries, cx);
         this.refresh(cx, true);
       } catch (e) { this.note = `Discard failed: ${String(e?.message ?? e)}`; }
       finally { this.busy = ""; cx.notify(); }
@@ -2290,6 +2500,26 @@ class Workspace extends View {
         .child(svg(ICON("file")).size(12).flex_none().text_color(t.dim))
         .child(div().flex_1().min_w(0).truncate().text_size(11.5).child(div().text_color(t.dim).child(dir ? dir + "/" : "")).child(div().text_color(t.foreground).child(name)))
         .when(Boolean(tab.dirty), (e) => e.child(div().size(6).rounded(3).bg(t.accent)))
+        // The disk moved away from what this tab holds (a discard, a pull, another editor).
+        // A tab with unsaved edits says so rather than picking a side for the person.
+        .when(tab.stale === "disk" && Boolean(tab.dirty), (e) => e
+          .child(div().id("ws-stale-note").px(7).py(1).rounded(4).border_1().border_color(t.ansi3).text_size(10)
+            .text_color(t.ansi3).tooltip("This file changed on disk, and this tab has edits that aren't saved.")
+            .child("Changed on disk"))
+          .child(div().id("ws-reload").px(7).py(1).rounded(4).border_1().border_color(t.border).text_size(10)
+            .text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .tooltip("Reload: take the disk's text and throw this tab's edits away (⌘⇧R)")
+            .on_click((_e, cx) => this.reloadTab(tab, cx)).child("Reload"))
+          .child(div().id("ws-overwrite").px(7).py(1).rounded(4).border_1().border_color(t.border).text_size(10)
+            .text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .tooltip("Overwrite: write this tab's text over the file on disk")
+            .on_click((_e, cx) => this.overwrite(tab, cx)).child("Overwrite")))
+        // A clean tab whose disk text moved is already showing the disk, but a tab that was
+        // hidden could not be read: its Reload takes the text now.
+        .when(Boolean(tab.stale) && !tab.dirty, (e) => e.child(div().id("ws-reload").px(7).py(1).rounded(4).border_1()
+          .border_color(t.ansi3).text_size(10).text_color(t.ansi3).cursor_pointer()
+          .tooltip(tab.stale === "gone" ? "This file is gone from disk" : "Reload from disk (⌘⇧R)")
+          .on_click((_e, cx) => this.reloadTab(tab, cx)).child(tab.stale === "gone" ? "File is gone" : "Reload")))
         // A Markdown page reads as a page; the press shows the source (editable) instead.
         .when(isMarkdown(tab.path) && !tab.preview && !tab.error, (e) => e.child(div().id("ws-md-mode").px(7).py(1).rounded(4).border_1()
           .border_color(renderedMd(tab) ? t.accent : t.border).text_size(10).cursor_pointer()
@@ -2298,8 +2528,9 @@ class Workspace extends View {
           .on_click((_e, cx) => { tab.rendered = !renderedMd(tab); cx.notify(); })
           .child(renderedMd(tab) ? "Preview" : "Source")))
         .child(div().id("ws-save").px(7).py(1).rounded(4).border_1().border_color(tab.dirty ? t.accent : t.border).text_size(10)
-          .text_color(tab.dirty ? t.accent : t.dim).cursor_pointer().tooltip("Save (⌘S)")
-          .on_click((_e, cx) => this.write(tab, cx)).child(tab.readonly ? "Read-only" : tab.dirty ? "Save" : "Saved")));
+          .text_color(tab.dirty ? t.accent : t.dim).cursor_pointer().tooltip(tab.dirty ? "Save (⌘S)" : "Saved · Reload reads the disk again (⌘⇧R)")
+          .on_click((_e, cx) => tab.dirty ? this.write(tab, cx) : this.reloadTab(tab, cx))
+          .child(tab.readonly ? (tab.reading ? "Reading…" : "Reload") : tab.dirty ? "Save" : "Saved")));
   }
 
   fileBody(tab, t, size, mono) {
@@ -2526,5 +2757,8 @@ export default class WorkspaceMod extends View {
     this.workspace.graph.dismissHover();
     this.workspace.keep();
     for (const tab of this.workspace.tabs) this.workspace.closeState(tab);
+    // Its folder watches go with it: clearing the map is enough, since each loop stops as soon
+    // as it no longer owns its folder. The next copy starts its own from the restored tabs.
+    this.workspace.fileWatches?.clear();
   }
 }

@@ -1,6 +1,8 @@
 {
   "mod:ac-workspace": {
     "cmd-s": "ac-workspace.save",
+    "cmd-shift-r": "ac-workspace.reload",
+    "ctrl-shift-r": "ac-workspace.reload",
     "cmd-w": "ac-workspace.close-tab",
     "cmd-enter": "ac-workspace.commit",
     "cmd-f": "ac-workspace.find",

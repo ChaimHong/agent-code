@@ -11,7 +11,7 @@ const read = (name) => fs.readFileSync(path.join(here, "..", name), "utf8");
 
 // import-free checks: the module text, with its one Herdr import dropped.
 const model = read("model.js").replace(/^import .*$/m, "").replace(/^export /gm, "");
-const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, readDiff, displayColumns, untab, location, placeKey, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath };")();
+const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, readDiff, displayColumns, untab, location, placeKey, normPath, shouldReloadTab, changeStamp, changedPaths, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath };")();
 
 (async () => {
   const m = load(model);
@@ -44,6 +44,35 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
   // Where the tab works: an explicit folder is that folder, on this machine.
   assert.deepStrictEqual(m.location("/tmp"), { cwd: "/tmp", on: null });
   assert.strictEqual(m.placeKey({ cwd: "/tmp", on: null }), m.placeKey({ cwd: "/tmp" }));
+
+  // A changed file (or one of its folders) reloads the matching open tab; another
+  // machine's path or a changed folder's sibling must not.
+  assert.strictEqual(m.normPath("C:\\x\\y/"), "C:/x/y");
+  const tab = { kind: "file", path: "/repo/a/b.js", on: null };
+  assert.strictEqual(m.shouldReloadTab(tab, ["/repo/a/b.js"], null), true);
+  assert.strictEqual(m.shouldReloadTab(tab, ["/repo/a"], null), true);
+  assert.strictEqual(m.shouldReloadTab(tab, ["/repo/a/c.js"], null), false);
+  assert.strictEqual(m.shouldReloadTab(tab, ["/repo/a/b.js"], "vps"), false);
+  assert.strictEqual(m.shouldReloadTab({ ...tab, kind: "diff", state: {} }, null), false);
+  assert.strictEqual(m.shouldReloadTab(tab, null), true);
+
+  // Two status reads of the same repository: only what actually moved reloads, and the
+  // paths come back absolute (the form the tabs and watchFolder use).
+  const before = [
+    { path: "a.js", indexStatus: null, worktreeStatus: "M", fresh: false, from: null },
+    { path: "gone.js", indexStatus: null, worktreeStatus: "M", fresh: false, from: null },
+  ];
+  const after = [
+    { path: "a.js", indexStatus: null, worktreeStatus: "M", fresh: false, from: null },   // same
+    { path: "b.js", indexStatus: null, worktreeStatus: "A", fresh: true, from: null },    // added
+    { path: "c.js", indexStatus: null, worktreeStatus: "/", fresh: false, from: "old.js" }, // renamed
+  ];
+  assert.deepStrictEqual(m.changedPaths("/r", before, after).sort(),
+    ["/r/b.js", "/r/c.js", "/r/gone.js", "/r/old.js"]);
+  // A poll that finds the same status loads nothing.
+  assert.deepStrictEqual(m.changedPaths("/r", after, after), []);
+  // The same file staged is a different record (a commit would now take it).
+  assert.notStrictEqual(m.changeStamp(after[0]), m.changeStamp({ ...after[0], indexStatus: "M" }));
 
   // A switched-away file tab keeps its text but loses its editor; coming back must rebuild it.
   assert.strictEqual(m.needsEditor({ kind: "file", text: "x", state: null }), true);

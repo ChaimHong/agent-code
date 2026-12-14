@@ -45,7 +45,7 @@ function clean(v) {
     // Changes as a tree of folders, and the folders folded in it (paths, as absolute ones).
     changeTree: v.changeTree !== false,
     collapsedDirs: Array.isArray(v.collapsedDirs) ? v.collapsedDirs.filter((p) => typeof p === "string") : [],
-    tabs: Array.isArray(v.tabs) ? v.tabs.filter((t) => t && typeof t.path === "string").map((t) => ({ ...t, state: null, text: null, saved: null, rows: null, pairs: null })) : [],
+    tabs: Array.isArray(v.tabs) ? v.tabs.filter((t) => t && typeof t.path === "string").map((t) => ({ ...t, state: null, text: null, saved: null, rows: null, pairs: null, stale: null, reading: false, dirty: false, overwriting: false, mdSelText: null, mdScanned: false, tokens: null, sel: null })) : [],
     active: typeof v.active === "string" ? v.active : null,
     picked: v.picked && typeof v.picked.cwd === "string"
       ? { cwd: v.picked.cwd, on: typeof v.picked.on === "string" ? v.picked.on : null } : null,
@@ -73,9 +73,12 @@ export function loadBucket(buckets, id) {
   return clean(raw);
 }
 
-// Save one bucket without touching the others. Runtime fields go away before the string write.
+// Save one bucket without touching the others. Runtime fields go away before the string write:
+// a stale mark, a half-finished read or a dirty flag must not outlive the window that set it.
 export function saveBucket(buckets, id, state) {
-  const tabs = (state.tabs ?? []).map(({ state: _state, text: _text, saved: _saved, rows: _rows, pairs: _pairs, ...rest }) => rest);
+  const tabs = (state.tabs ?? []).map(({ state: _state, text: _text, saved: _saved, rows: _rows, pairs: _pairs,
+    stale: _stale, reading: _reading, dirty: _dirty, overwriting: _overwriting, mdSelText: _mdSelText,
+    mdScanned: _mdScanned, tokens: _tokens, sel: _sel, jumped: _jumped, ...rest }) => rest);
   buckets.spaces[id] = {
     view: state.view, sidebar: state.sidebar, split: state.split, diffSplit: state.diffSplit,
     historyHeight: state.historyHeight, folds: state.folds, changeTree: state.changeTree !== false,

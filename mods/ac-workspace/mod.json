@@ -1,1 +1,11 @@
-{ "place": "none", "title": "Workspace", "focusable": true }
+{
+  "place": "none",
+  "title": "Workspace",
+  "focusable": true,
+  "palette": [
+    { "title": "Reload File from Disk", "command": "ac-workspace.reload", "words": "reload 重载 刷新 磁盘 disk refresh file 撤回" },
+    { "title": "Overwrite File on Disk", "command": "ac-workspace.overwrite", "words": "overwrite 覆盖 写入 overwrite disk save" },
+    { "title": "Save File", "command": "ac-workspace.save", "words": "save 保存 写入" },
+    { "title": "Close Editor Tab", "command": "ac-workspace.close-tab", "words": "close 关闭 tab 标签" }
+  ]
+}

@@ -162,7 +162,7 @@ function loadWorkspace() {
   const context = vm.createContext({ ...env, console, setTimeout, clearTimeout });
   vm.runInContext(
     [
-      wrap("model.js", ["location", "placeKey", "gitError", "needsEditor", "tokenize", "familyOf", "markdownRow", "isMarkdownPath"]),
+      wrap("model.js", ["location", "placeKey", "normPath", "shouldReloadTab", "changeStamp", "changedPaths", "gitError", "needsEditor", "tokenize", "familyOf", "markdownRow", "isMarkdownPath"]),
       wrap("store.js", ["STORE", "readBuckets", "loadBucket", "saveBucket", "tabOrder", "nextPinPlace"]),
       wrap("tree.js", ["listFolder", "joinPath", "nameOf", "dirOf", "ancestorsOf", "changedTree", "relativeTo", "changesUnder"]),
       stripModule(read("main.js")).replace("export default class WorkspaceMod", "globalThis.WorkspaceMod = class WorkspaceMod"),
@@ -280,10 +280,34 @@ async function runChangesUiChecks() {
   assert.ok(find(groupHovered, "ws-group-staged-discard"), "group discard appears on hover");
   fire(find(groupHovered, "ws-group-staged"), "on_hover", false, cx);
   assert.equal(find(draw(), "ws-group-staged-unstage"), null, "group unstage hides on hover exit");
+
+  // 6. The editor header says when the disk moved under a tab: a dirty tab gets Changed on
+  //    disk + Reload + Overwrite, a clean one gets a single Reload, and a clean tab gets none.
+  const fileTab = (extra) => ({ kind: "file", key: "file::/repo/scripts/a.sh", path: "/repo/scripts/a.sh", on: null,
+    text: "a\n", saved: "a\n", state: null, error: null, preview: null, rendered: false, ...extra });
+  ws.tabs = [fileTab({})];
+  ws.active = ws.tabs[0].key;
+  const clean = draw();
+  assert.equal(find(clean, "ws-stale-note"), null, "a clean tab shows no disk notice");
+  assert.equal(find(clean, "ws-overwrite"), null, "a clean tab offers no Overwrite");
+  assert.equal(find(clean, "ws-reload"), null, "a clean tab needs no Reload");
+
+  ws.tabs = [fileTab({ dirty: true, stale: "disk" })];
+  ws.active = ws.tabs[0].key;
+  const conflicted = draw();
+  assert.ok(find(conflicted, "ws-stale-note"), "a dirty tab whose disk moved says so");
+  assert.ok(find(conflicted, "ws-reload"), "a dirty tab whose disk moved offers Reload");
+  assert.ok(find(conflicted, "ws-overwrite"), "a dirty tab whose disk moved offers Overwrite");
+
+  ws.tabs = [fileTab({ stale: "disk" })];
+  ws.active = ws.tabs[0].key;
+  const behind = draw();
+  assert.ok(find(behind, "ws-reload"), "a clean tab the disk moved under offers Reload");
+  assert.equal(find(behind, "ws-overwrite"), null, "a clean tab has nothing to overwrite with");
 }
 
 module.exports = { runChangesUiChecks };
 
 if (require.main === module) {
-  runChangesUiChecks().then(() => console.log("ok: changes ui hover & folder actions"));
+  runChangesUiChecks().then(() => console.log("ok: changes ui hover & folder actions & disk reload header"));
 }

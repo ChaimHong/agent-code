@@ -15,6 +15,45 @@ export function location(folder = null) {
 }
 export const placeKey = (p) => JSON.stringify([p.on ?? null, p.cwd ?? null]);
 
+/** Path spelling used when comparing a changed path with an open tab's path. */
+export const normPath = (p) => String(p ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
+
+/** Does a changed path touch this open file tab? `paths === null` means every tab.
+ *  A changed folder covers the files under it. `on` (a machine) keeps a remote path
+ *  from reloading a same-named file here — and keeps our watch (local only) honest. */
+export function shouldReloadTab(tab, paths = null, on = undefined) {
+  if (!tab || tab.kind !== "file" || !tab.path || tab.preview || tab.error) return false;
+  if (on !== undefined && (tab.on ?? null) !== (on ?? null)) return false;
+  if (paths === null) return true;
+  const p = normPath(tab.path);
+  return paths.some((raw) => {
+    const x = normPath(raw);
+    return Boolean(x) && (p === x || p.startsWith(x + "/") || x.startsWith(p + "/"));
+  });
+}
+
+/** One changed file's identity as a `git status` read reports it: its path, both status
+ *  letters and which halves exist. A commit, a stage or a discard changes this; a plain
+ *  re-read of the same state does not, so a poll that finds it unchanged reloads nothing. */
+export const changeStamp = (f) => JSON.stringify([
+  normPath(f?.path), f?.indexStatus ?? null, f?.worktreeStatus ?? null, Boolean(f?.fresh), normPath(f?.from ?? ""),
+]);
+
+/** Absolute paths whose changed-file record differs between two status reads (`root` is the
+ *  repository the records are relative to). A path that dropped out of the changes entirely
+ *  counts too: its text was restored to HEAD, and an open tab of it is now out of date. A
+ *  rename's old path is added only when that rename is new or changed, never on every read. */
+export function changedPaths(root, before, after) {
+  const key = (f) => normPath(f?.path);
+  const was = new Map((before ?? []).filter((f) => key(f)).map((f) => [key(f), f]));
+  const now = new Map((after ?? []).filter((f) => key(f)).map((f) => [key(f), f]));
+  const out = new Set(), moved = [];
+  for (const [p, f] of now) if (!was.has(p) || changeStamp(was.get(p)) !== changeStamp(f)) { out.add(p); moved.push(f); }
+  for (const [p, f] of was) if (!now.has(p)) { out.add(p); moved.push(f); }
+  for (const f of moved) if (f?.from) out.add(normPath(f.from));
+  return [...out].filter(Boolean).map((p) => (root ? `${String(root).replace(/[/\\]+$/, "")}/${p}` : p));
+}
+
 /** A file tab whose text is cached but whose editor was released when we switched away
  *  needs its editor rebuilt on return. loadFile() only runs when text is null, so without
  *  this the tab sits at "Reading the file…" forever. Previews hold no editable text. */
