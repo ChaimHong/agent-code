@@ -92,7 +92,8 @@ These mods are part of Herdr and are **not** bundled here; the layout uses them 
 
 - **Agent workbench** — `ac-agents` lists agents grouped by space with their status (working / blocked / done / idle), pinned agents, helpers and a sort menu. The tab bar follows the active tab's agent; double-click a tab to rename, right-click for the tab menu, wheel or swipe to move between tabs.
 - **Editor panel** — the three icons at the right of `ac-tabs` toggle Files / Source control / Search and open/close the panel. Open files by clicking the tree; open uncommitted or historical diffs from Source control. Every file or diff opens as a tab in the editor. The panel remembers its open/closed state and its width per space: drag it wider for one space and narrower for another, and each comes back that way.
-- **Source control** — a repository list (the focused folder and every Git repository up to three levels below it, each row its branch, uncommitted count, ↑ahead ↓behind and its own ↓Pull / ↑Push that act on that repository alone; click a row to pin Changes, commits and the history graph to it, per space, and *Follow the focused folder* to let go; the heading's single Refresh re-reads the list, every row's status, the changes and the history) (↑ahead ↓behind badges; Pull is fast-forward-only, Push picks the remote and sets upstream), a commit box (`git add -A`, ⌘Enter, on the pinned repository), a collapsible **Changes tree** with `M/A/D` and `+add -delete` counts, a draggable divider, and a git graph history. Click a commit to expand the files it changed; click a file to open its diff.
+- **Source control** — a repository list (the focused folder and every Git repository up to three levels below it, each row its branch, uncommitted count, ↑ahead ↓behind and its own ↓Pull / ↑Push that act on that repository alone; click a row to pin Changes, commits and the history graph to it, per space, and *Follow the focused folder* to let go; the heading's single Refresh re-reads the list, every row's status, the changes and the history) (↑ahead ↓behind badges; Pull is fast-forward-only, Push picks the remote and sets upstream), a commit box (⌘Enter, on the pinned repository), two collapsible groups — **Staged Changes** and **Changes** — a draggable divider, and a git graph history. Click a commit to expand the files it changed; click a file to open its diff.
+  A file can sit in both groups: the staged row counts what a commit would take (`HEAD` → index), the unstaged row counts what is still only in the folder (index → worktree), and clicking either opens that side's diff. The two sides act differently, as VS Code's do: a staged row unstages (`reset HEAD --`, or `rm --cached` before the first commit) and only drops the index entry when discarded, while an unstaged row stages (`git add -A`) and is discarded by restoring it from the index — untracked files are deleted with `git clean -f -d` instead. Every row, folder row and group header carries the same three actions for everything beneath it, so a whole directory or group is one press. A discard asks first, and the commit box commits the index alone when something is staged (it stages everything only when nothing is). Changes can show as a flat list or a `M/A/D` tree with `+add -delete` counts; folds are kept per group and per space.
 - **Editor** — files are editable with syntax highlighting, line numbers and folding; ⌘S writes them back. Diffs are side-by-side (old left, new right) with draggable split, switchable to unified. Unsaved closes ask for confirmation.
 - **Pinned editor tabs** — an editor tab's right-click menu has **Pin Tab** / **Unpin Tab** (⌘⇧X pins the shown one). Pinned tabs lead the tab bar in the order they were pinned, carry a pin mark and no ×, and a hairline separates them from the rest. A pin belongs to its tab and survives a restart (it is part of the tab's saved state); ⌘W and the × both pass over a pinned tab, which closes only from its menu's **Close**.
 - **Search** — ⌘/Ctrl+Shift+F opens the Search view: type to search the whole repository's file contents (ripgrep, falling back to grep). Results are grouped by file (each heading its name and match count), one row per match with its line number and the matched characters highlighted; click a row to open the file at that line with the match selected. Three option toggles sit beside the box — **Aa** match case, **ab** whole word, **\*** regular expression. Right-click a folder in Files → **Find in Folder…** (or a file → **Find in This Folder…**) scopes the search to that folder, shown as a chip above the results with an × to widen back to the whole repository.
@@ -140,9 +141,18 @@ To publish changes:
 
 ```sh
 ./publish.sh "what changed"
+./publish.sh --no-preview "what changed"   # keep the existing preview.png
 ```
 
 It checks every mod, runs the unit test, reloads the mods, refreshes `preview.png` from the running Herdr window, syncs keys, commits and pushes. Republishing the preview requires the `agent-code` layout to be the active Herdr layout when the script runs.
+
+**The preview asks before it is taken, and again before it is committed.** `herdr-app shot`
+captures the whole window, so whatever is open in the editor pane at that moment — API keys in a
+notes file, a customer's data, anything private — ends up in the PNG. This repository is public,
+so the script refuses to screenshot in a non-interactive shell (`--no-preview` is required there),
+and on `--no-preview` it resets a leftover, unconfirmed `preview.png` to HEAD so a screenshot you
+abandoned last time cannot ride along in this commit. Switch the editor pane to something
+publishable (e.g. `TODO.md`) before answering `y`.
 
 ## Debugging a mod that misbehaves (read this first)
 
