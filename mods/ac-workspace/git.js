@@ -2,7 +2,7 @@
 // files and message, and one file's diff text. No drawing; main.js execs it.
 import { exec, readTextFile, home } from "herdr";
 import { UNCOMMITTED, displayColumns, diffRows, sideBySide, untab } from "./model.js";
-import { findArgs, parseFound, unsearched, REPO_STATUS, REMOTES, parseRepoStatus, parseRemotes } from "./graph/repos.js";
+import { findArgs, symlinkFindArgs, parseFound, insideAnyRoot, unsearched, REPO_STATUS, REMOTES, parseRepoStatus, parseRemotes } from "./graph/repos.js";
 
 // Reads write nothing under .git (no index refresh or lock, no fsmonitor cookie),
 // so a folder watch never wakes for the workspace's own reads.
@@ -36,8 +36,30 @@ export function shouldScan(cwd, on) {
 
 export async function scanRepositories(cwd, on) {
   if (!shouldScan(cwd, on)) return [];
-  const found = await exec("find", findArgs(cwd, SCAN_DEPTH), { on }).catch(() => ({ stdout: "" }));
-  return parseFound(cwd, found.stdout).map((r) => ({ path: r.path, name: r.name, group: r.group }));
+  const [found, linksOut] = await Promise.all([
+    exec("find", findArgs(cwd, SCAN_DEPTH), { on }).catch(() => ({ stdout: "" })),
+    exec("find", symlinkFindArgs(cwd), { on }).catch(() => ({ stdout: "" })),
+  ]);
+  const repos = parseFound(cwd, found.stdout).map((r) => ({ path: r.path, name: r.name, group: r.group }));
+  const links = linksOut.stdout.split("\n").map((s) => s.trim()).filter(Boolean).slice(0, 50);
+  if (!links.length) return repos;
+  const resolved = await exec("sh", [
+    "-c",
+    'for p in "$@"; do r=$(realpath "$p" 2>/dev/null) || continue; if [ -d "$r" ]; then printf "%s\\n" "$r"; else dirname "$r"; fi; done',
+    "_",
+    ...links,
+  ], { on }).catch(() => ({ stdout: "" }));
+  const dirs = [...new Set(resolved.stdout.split("\n").map((s) => s.trim()).filter(Boolean))];
+  const known = new Set(repos.map((r) => r.path));
+  for (const dir of dirs) {
+    if (insideAnyRoot(dir, known)) continue;
+    const top = await repository(dir, on);
+    if (!top || known.has(top)) continue;
+    known.add(top);
+    const name = top.split(/[/\\]/).filter(Boolean).pop() ?? top;
+    repos.push({ path: top, name, group: "" });
+  }
+  return repos;
 }
 
 // One status call per repository, eight at a time, for the list's branch, dirty count

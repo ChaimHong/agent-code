@@ -436,6 +436,19 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
   // No output of its own: the binary is named after the service, in the repo's bin/.
   assert.ok(sm.launchScript({ program: "/repo/cmd/x" }, "/repo", "x").endsWith("-o '/repo/bin/svc-x' '/repo/cmd/x' && exec '/repo/bin/svc-x'"));
 
+  // Symlink repository discovery: shallow depth (default 2) and root-containment check.
+  const reposMod = read("graph/repos.js").replace(/^import .*$/m, "").replace(/^export /gm, "");
+  const rp = new Function("const READ = [];\n" + reposMod + "\nreturn { SYMLINK_DEPTH, symlinkFindArgs, insideAnyRoot };")();
+  assert.strictEqual(rp.SYMLINK_DEPTH, 2);
+  const sArgs = rp.symlinkFindArgs("/cfg");
+  assert.strictEqual(sArgs[0], "-H");
+  assert.strictEqual(sArgs[1], "/cfg");
+  assert.ok(sArgs.includes("-maxdepth") && sArgs[sArgs.indexOf("-maxdepth") + 1] === "2");
+  assert.ok(sArgs.includes("-type") && sArgs.includes("l"));
+  assert.strictEqual(rp.insideAnyRoot("/repo/agent-code/mods/ac-workspace", new Set(["/repo/agent-code"])), true);
+  assert.strictEqual(rp.insideAnyRoot("/repo/agent-code", new Set(["/repo/agent-code/"])), true);
+  assert.strictEqual(rp.insideAnyRoot("/repo/agent-code-extra", new Set(["/repo/agent-code"])), false);
+
   await require("./check-changes-ui.cjs").runChangesUiChecks();
 
   console.log("ok: model, tree, store, push preferences, file menu, services, changes ui");

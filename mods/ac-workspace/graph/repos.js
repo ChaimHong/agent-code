@@ -4,6 +4,7 @@
 import { READ } from "./gitgraph.js";
 
 export const DEPTH = { min: 1, max: 5, default: 3 };
+export const SYMLINK_DEPTH = 2;
 // Never descended into: manygit's list, plus every hidden folder and macOS's
 // Library (huge, and nobody keeps repositories there).
 const PRUNE = ["node_modules", "vendor", "venv", "__pycache__", "dist", "build", "target", "site-packages", "Library"];
@@ -29,6 +30,23 @@ export function findArgs(root, depth) {
   return ["-H", root, "-mindepth", "1", "-maxdepth", String(depthOf(depth) + 1),
     "(", "-name", ".git", "-print", "-prune", ")", "-o",
     "(", "-type", "d", "(", "-name", ".*", ...PRUNE.flatMap((n) => ["-o", "-name", n]), ")", "-prune", ")"];
+}
+
+// Symlinks up to `depth` levels below `root` (shallow, pruning hidden/vendor folders),
+// so a workspace that symlinks into another Git repository still surfaces it.
+export function symlinkFindArgs(root, depth = SYMLINK_DEPTH) {
+  return ["-H", root, "-mindepth", "1", "-maxdepth", String(depth),
+    "(", "-type", "d", "(", "-name", ".*", ...PRUNE.flatMap((n) => ["-o", "-name", n]), ")", "-prune", ")", "-o",
+    "(", "-type", "l", "-print", ")"];
+}
+
+export function insideAnyRoot(dir, roots) {
+  const norm = dir.replace(/[/\\]+$/, "") || "/";
+  for (const root of roots) {
+    const base = root.replace(/[/\\]+$/, "") || "/";
+    if (norm === base || norm.startsWith(base + "/") || norm.startsWith(base + "\\")) return true;
+  }
+  return false;
 }
 
 // find's output (one .git per line) as repositories, grouped by the folder
