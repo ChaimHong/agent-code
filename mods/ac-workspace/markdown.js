@@ -425,8 +425,18 @@ export function parseMarkdownLinkAt(text, offset) {
     }
   }
 
-  // 5. Bare URL or file path token under cursor
-  const tokenRe = /((?:https?:\/\/|\/|\.\.?\/)?[\w./-]+?\.[a-zA-Z0-9]+(?:#[\w.-]+)?)/g;
+  // 5. Bare URLs: https://... or http://... (supports paths, query params, fragments)
+  const urlRe = /https?:\/\/[^\s<>"'`\])]+(?:\([^\s<>"'`\])]*\)[^\s<>"'`\])]*)?/g;
+  for (const m of line.matchAll(urlRe)) {
+    const clean = m[0].replace(/[.,;:!?]+$/, "");
+    const from = m.index, to = from + clean.length;
+    if (col >= from && col <= to) {
+      return { target: clean, kind: "link" };
+    }
+  }
+
+  // 6. Bare file path token under cursor
+  const tokenRe = /((?:\/|\.\.?\/)?[\w./-]+?\.[a-zA-Z0-9]+(?:#[\w.-]+)?)/g;
   for (const m of line.matchAll(tokenRe)) {
     const from = m.index, to = from + m[0].length;
     if (col >= from && col <= to) {
@@ -435,6 +445,38 @@ export function parseMarkdownLinkAt(text, offset) {
   }
 
   return null;
+}
+
+// Convert bare http(s):// URLs in Markdown prose to <url> autolinks so TextView.markdown
+// renders them as clickable links, while leaving code blocks, inline code, and existing links intact.
+export function linkifyMarkdownBareUrls(text) {
+  if (!text || typeof text !== "string" || !text.includes("http")) return text ?? "";
+  const lines = text.split("\n");
+  let fence = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const fenceMatch = line.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      if (!fence) fence = marker[0];
+      else if (fence === marker[0] && marker.length >= 3 && !fenceMatch[2].trim()) fence = null;
+      continue;
+    }
+    if (fence) continue;
+    if (/^\s{0,3}\[[^\]]+\]:\s+/.test(line)) continue;
+    if (!line.includes("http://") && !line.includes("https://")) continue;
+
+    // Preserve inline code (`...`), Markdown links/images (!?[...](...)), and <...> autolinks/tags.
+    const tokenRe = /(`+[^`]*`+|!?\[[^\]]*\]\([^)]*\)|<(?:https?:\/\/[^>]+|[a-zA-Z/!][^>]*)>)|(https?:\/\/[^\s<>"'`\])]+(?:\([^\s<>"'`\])]*\)[^\s<>"'`\])]*)?)/g;
+    lines[i] = line.replace(tokenRe, (full, preserved, bareUrl) => {
+      if (preserved) return preserved;
+      if (!bareUrl) return full;
+      const clean = bareUrl.replace(/[.,;:!?]+$/, "");
+      const trailing = bareUrl.slice(clean.length);
+      return `<${clean}>${trailing}`;
+    });
+  }
+  return lines.join("\n");
 }
 
 function normalizePosixPath(path) {

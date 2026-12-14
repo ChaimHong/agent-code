@@ -6,7 +6,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Editor, EditorState, TextView, Scrollbar, ScrollHandle, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, notify, run, focused, nextCommand, checking, props, shared, setShared, openOverlay, pickFolder, spaces, appHome } from "herdr";
 import { location, placeKey, shouldReloadTab, changedPaths, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath, diffMapBars } from "./model.js";
-import { markdownEnterEdit, toggleMarkdownWrap, insertMarkdownLink, toggleTaskCheckbox, parseMarkdownOutline, buildOutlineTree, flattenOutlineTree, activeOutlineIndex, parseMarkdownLinkAt, resolveMarkdownTarget } from "./markdown.js";
+import { markdownEnterEdit, toggleMarkdownWrap, insertMarkdownLink, toggleTaskCheckbox, parseMarkdownOutline, buildOutlineTree, flattenOutlineTree, activeOutlineIndex, parseMarkdownLinkAt, resolveMarkdownTarget, linkifyMarkdownBareUrls } from "./markdown.js";
 import { STORE, readBuckets, loadBucket, saveBucket, tabOrder, nextPinPlace } from "./store.js";
 import * as git from "./git.js";
 import { syncOf } from "./graph/repos.js";
@@ -928,6 +928,10 @@ class Workspace extends View {
     const resolved = resolveMarkdownTarget(tab.path, rawUrl, kind, this.filesRoot);
     if (!resolved) return;
     if (resolved.kind === "external") {
+      if (cx?.open_url) {
+        cx.open_url(resolved.url);
+        return;
+      }
       const platform = window()?.platform ?? "macos";
       const cmd = platform === "windows" ? "cmd" : platform === "linux" ? "xdg-open" : "open";
       const args = platform === "windows" ? ["/c", "start", "", resolved.url] : [resolved.url];
@@ -2808,7 +2812,7 @@ class Workspace extends View {
     if (!tab.state) return div().p(14).text_size(12).text_color(t.dim).child("Reading the file…");
     // A rendered page reads at the prose size, not at the code size the editor uses.
     if (renderedMd(tab)) {
-      const mdText = String(tab.state.value() ?? "");
+      const mdText = linkifyMarkdownBareUrls(String(tab.state.value() ?? ""));
       let tv = TextView.markdown(`ws-md-${tab.key}`, mdText).selectable(true).scrollable(false).text_size(13.5)
         .on_link_click((url, cx) => this.followMarkdownLink(tab, url, cx))
         .on_selection_change((sel, cx) => {
@@ -2834,7 +2838,9 @@ class Workspace extends View {
       .when(isMarkdown(tab.path) && this.mdAltHeld, (el) => el.cursor_pointer())
       .on_size_change((box) => { this.mdEditorBox = box; })
       .on_mouse_up("left", (e, cx) => {
-        if (isMarkdown(tab.path) && e.modifiers?.alt && !e.modifiers?.platform && !e.modifiers?.control) {
+        const jumpMod = (e.modifiers?.alt && !e.modifiers?.platform && !e.modifiers?.control)
+          || (e.modifiers?.platform && !e.modifiers?.alt && !e.modifiers?.control && !e.modifiers?.shift);
+        if (isMarkdown(tab.path) && jumpMod) {
           this.mdAltHandledAt = Date.now();
           cx.timer.after(10, (cx) => this.followLinkAtCursor(cx, { silent: true }));
         }
@@ -2970,7 +2976,9 @@ class Workspace extends View {
       .on_window_mouse_up("left", (e, cx) => {
         this.diffDrag = null;
         this.syncMdAlt(e.modifiers, cx);
-        if (e.modifiers?.alt && !e.modifiers?.platform && !e.modifiers?.control && Date.now() - (this.mdAltHandledAt ?? 0) > 80) {
+        const jumpMod = (e.modifiers?.alt && !e.modifiers?.platform && !e.modifiers?.control)
+          || (e.modifiers?.platform && !e.modifiers?.alt && !e.modifiers?.control && !e.modifiers?.shift);
+        if (jumpMod && Date.now() - (this.mdAltHandledAt ?? 0) > 80) {
           const tab = this.tab(), box = this.mdEditorBox, pos = e.position;
           if (tab && tab.kind === "file" && isMarkdown(tab.path) && !renderedMd(tab) && tab.state && box && pos) {
             const z = zoomOf();

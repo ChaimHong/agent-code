@@ -25,6 +25,7 @@ const {
   activeOutlineIndex,
   parseMarkdownLinkAt,
   resolveMarkdownTarget,
+  linkifyMarkdownBareUrls,
 } = mod;
 
 function applyEdit(text, edit) {
@@ -186,6 +187,47 @@ const norm = (v) => JSON.parse(JSON.stringify(v));
     kind: "external",
     url: "https://example.com",
   });
+
+  // Bare URLs with paths, query strings, and trailing slash
+  const bareDoc = [
+    "- 9号店铺 https://wzyp.cn/shop/9shop",
+    "- 16688 https://www.16688.com.cn/goods/G15267184?source=priceai&utm_source=priceai&utm_content=id-tz64c1",
+    "- https://gtfak.com/.",
+  ].join("\n");
+  assert.deepEqual(norm(parseMarkdownLinkAt(bareDoc, bareDoc.indexOf("9shop") + 2)), {
+    target: "https://wzyp.cn/shop/9shop",
+    kind: "link",
+  });
+  assert.deepEqual(norm(parseMarkdownLinkAt(bareDoc, bareDoc.indexOf("utm_content"))), {
+    target: "https://www.16688.com.cn/goods/G15267184?source=priceai&utm_source=priceai&utm_content=id-tz64c1",
+    kind: "link",
+  });
+  assert.deepEqual(norm(parseMarkdownLinkAt(bareDoc, bareDoc.indexOf("gtfak.com/") + 9)), {
+    target: "https://gtfak.com/",
+    kind: "link",
+  });
+
+  // Bare URL autolinking for rendered preview
+  const previewSrc = [
+    "- 9号店铺 https://wzyp.cn/shop/9shop",
+    "- [已带链接](https://example.com/a)",
+    "- <https://example.com/b>",
+    "- `https://example.com/code`",
+    "```sh",
+    "curl https://example.com/fence",
+    "```",
+    "[ref]: https://example.com/ref",
+  ].join("\n");
+  assert.equal(linkifyMarkdownBareUrls(previewSrc), [
+    "- 9号店铺 <https://wzyp.cn/shop/9shop>",
+    "- [已带链接](https://example.com/a)",
+    "- <https://example.com/b>",
+    "- `https://example.com/code`",
+    "```sh",
+    "curl https://example.com/fence",
+    "```",
+    "[ref]: https://example.com/ref",
+  ].join("\n"));
 }
 
 console.log("ok: markdown enter, formatting, outline, link jump");
