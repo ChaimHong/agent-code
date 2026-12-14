@@ -1,0 +1,265 @@
+// Headless UI checks for Source control rows (`on_hover` action buttons, folder-level
+// actions, and simplified row text) using Herdr's Proxy-element pattern (`check-kit`).
+// Run directly (`node mods/ac-workspace/_tests/check-changes-ui.cjs`) or via `check.cjs`.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const rootDir = path.resolve(__dirname, "..");
+const read = (name) => fs.readFileSync(path.join(rootDir, name), "utf8");
+
+function elements() {
+  function element(kind = "div", source = undefined) {
+    const node = { kind, source, key: null, items: [], handlers: {}, style: {}, hoverStyle: {} };
+    const proxy = new Proxy(node, {
+      get(target, key) {
+        if (key in target) return target[key];
+        return (...a) => {
+          if (key === "when") { if (a[0]) a[1](proxy); }
+          else if (key === "child" || key === "content" || key === "trigger") node.items.push(a[0]);
+          else if (key === "children") node.items.push(...a[0]);
+          else if (key === "id") node.key = a[0];
+          else if (key === "hover") { const hovered = element(); a[0](hovered); node.hoverStyle = hovered.style; }
+          else if (key === "on_mouse_down" || key === "on_mouse_up" || key === "on_action") {
+            const at = `${String(key)}:${a[0]}`, was = node.handlers[at], now = a[1];
+            node.handlers[at] = was ? (...e) => { was(...e); return now(...e); } : now;
+          } else if (String(key).startsWith("on_")) {
+            node.handlers[key] = a[0];
+          } else {
+            node.style[key] = a.length === 1 ? a[0] : a;
+          }
+          return proxy;
+        };
+      },
+    });
+    return proxy;
+  }
+  return element;
+}
+
+const find = (node, id) => {
+  if (!node || typeof node !== "object") return null;
+  if (node.key === id) return node;
+  for (const child of node.items) {
+    const hit = find(child, id);
+    if (hit) return hit;
+  }
+  return null;
+};
+
+const strings = (node) =>
+  typeof node === "string" ? [node] : node && typeof node === "object" ? node.items.flatMap(strings) : [];
+
+function fire(node, event, ...args) {
+  if (!node) throw new Error(`missing event target: ${event}`);
+  if (typeof node.handlers[event] !== "function") throw new Error(`no ${event} listener on ${node.key}`);
+  return node.handlers[event](...args);
+}
+
+const stripModule = (src) =>
+  src
+    .replace(/^import\s+[\s\S]*?\s+from\s+["'][^"']+["'];?\r?\n/gm, "")
+    .replace(/^export\s+(?!default\s+)/gm, "");
+
+function loadWorkspace() {
+  const el = elements();
+  const execCalls = [];
+  const sharedState = {};
+  const storage = new Map();
+  const spawned = [];
+  let notifyCount = 0;
+
+  const cx = {
+    notify() { notifyCount++; },
+    stop_propagation() {},
+    bind_keys() {},
+    focus_handle: () => ({ focus() {}, is_focused: () => false }),
+    timer: { every() { return { cancel() {} }; }, after() { return { cancel() {} }; } },
+    spawn(fn) { spawned.push(fn(cx)); },
+  };
+
+  const themeObj = new Proxy(
+    {
+      background: "#111", foreground: "#eee", muted: "#999", dim: "#666",
+      border: "#333", input: "#444", hover: "#222", selected: "#334",
+      raised: "#222", solid: "#48f", solid_foreground: "#fff",
+      accent: "#48f", ansi1: "#f55", ansi2: "#5c5", ansi3: "#ec5", ansi4: "#59f", ansi5: "#c5f",
+    },
+    { get: (t, k) => t[k] ?? "#aaa" }
+  );
+
+  const env = {
+    View: class {},
+    div: () => el("div"),
+    h_flex: () => el("h_flex"),
+    v_flex: () => el("v_flex"),
+    svg: (src) => el("svg", src),
+    InputState: { new: () => ({ on() {}, value: () => "", set_value() {}, focus() {} }) },
+    Input: { new: () => el("input") },
+    Editor: { new: () => el("editor") },
+    EditorState: { new: () => ({ on() {}, value: () => "", focus() {} }) },
+    TextView: { markdown: (id) => el("markdown").id(id) },
+    Scrollbar: { vertical: (id) => el("scrollbar").id(`scrollbar-${id}`) },
+    ScrollHandle: { new: () => ({ scroll_to_item() {} }) },
+    VirtualListScrollHandle: { new: () => ({ scroll_to_item() {} }) },
+    v_virtual_list: () => el("v_virtual_list"),
+    exec: async (cmd, args, opts) => {
+      execCalls.push({ cmd, args, opts });
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    readTextFile: async () => null,
+    writeTextFile: async () => {},
+    watchFolder: () => new Promise(() => {}),
+    theme: () => themeObj,
+    settings: () => ({ zoom: 1, font_size: 13, font_family: "JetBrains Mono" }),
+    notify: () => {},
+    run: () => {},
+    focused: () => ({ cwd: "/repo", on: null }),
+    nextCommand: () => new Promise(() => {}),
+    checking: () => false,
+    props: () => ({}),
+    shared: (k) => sharedState[k] ?? null,
+    setShared: (k, v) => { sharedState[k] = v; },
+    openOverlay: () => {},
+    pickFolder: async () => null,
+    spaces: () => [{ id: "s1", active: true, folder: "/repo" }],
+    appHome: () => "/tmp/herdr-test",
+    localStorage: {
+      getItem: (k) => storage.get(k) ?? null,
+      setItem: (k, v) => storage.set(k, v),
+      removeItem: (k) => storage.delete(k),
+    },
+    // Stubs for modules outside Source control row rendering
+    git: {
+      shouldScan: () => false,
+      repository: async () => "/repo",
+      scanRepositories: async () => [],
+      readRepositoryRows: async () => ({}),
+    },
+    syncOf: () => null,
+    FileName: class {},
+    FileMenu: class {},
+    TabMenu: class {},
+    items: () => [],
+    menuHeight: () => 0,
+    tabMenuItems: () => [],
+    removeEntry: async () => {},
+    Graph: class { init() {} pane() { return el("graph"); } refresh() {} dismissHover() {} },
+    graphHooks: { state: null, onDiff: null, showChanges: null },
+    KEYS: { changed: "ac-workspace.gitChanged" },
+    search: { blankOptions: () => ({ case: false, word: false, regex: false }) },
+    Services: class { init() {} render() { return el("services"); } },
+    perform: () => {},
+    openDialog: () => {},
+    silentValues: () => ({}),
+    GraphRole: class {},
+  };
+
+  const wrap = (file, exportsList) =>
+    `(() => {\n${stripModule(read(file))}\nObject.assign(globalThis, { ${exportsList.join(", ")} });\n})();`;
+
+  const context = vm.createContext({ ...env, console, setTimeout, clearTimeout });
+  vm.runInContext(
+    [
+      wrap("model.js", ["location", "placeKey", "gitError", "needsEditor", "tokenize", "familyOf", "markdownRow", "isMarkdownPath"]),
+      wrap("store.js", ["STORE", "readBuckets", "loadBucket", "saveBucket", "tabOrder", "nextPinPlace"]),
+      wrap("tree.js", ["listFolder", "joinPath", "nameOf", "dirOf", "ancestorsOf", "changedTree", "relativeTo", "changesUnder"]),
+      stripModule(read("main.js")).replace("export default class WorkspaceMod", "globalThis.WorkspaceMod = class WorkspaceMod"),
+    ].join("\n"),
+    context,
+    { filename: "main.js" }
+  );
+
+  const mod = new context.WorkspaceMod();
+  mod.init({}, cx);
+  const ws = mod.workspace;
+  const draw = () => mod.render(cx);
+  // Let placeState() latch the initial folder before seeding Source control state.
+  draw();
+  ws.refresh = () => {};
+  ws.view = "changes";
+  ws.root = "/repo";
+  ws.hasHead = true;
+  ws.ready = true;
+  ws.changeTree = true;
+  ws.changes = [
+    { path: "scripts/a.sh", indexStatus: "M", worktreeStatus: "M", index: { add: 4, del: 1 }, worktree: { add: 2, del: 3 } },
+    { path: "scripts/b.sh", indexStatus: null, worktreeStatus: "D", index: null, worktree: { add: 0, del: 31 } },
+  ];
+
+  return { ws, cx, draw, execCalls, getNotifyCount: () => notifyCount };
+}
+
+async function runChangesUiChecks() {
+  const { ws, cx, draw, execCalls } = loadWorkspace();
+
+  // 1. Resting state (not hovered): no action buttons exist anywhere in the tree, and no +N / -N line counts appear.
+  const resting = draw();
+  for (const id of [
+    "ws-group-staged-discard", "ws-group-staged-unstage",
+    "ws-group-unstaged-discard", "ws-group-unstaged-stage",
+    "ws-unstaged-dir-scripts-discard", "ws-unstaged-dir-scripts-stage",
+    "ws-unstaged-scripts/a.sh-discard", "ws-unstaged-scripts/a.sh-stage",
+    "ws-staged-scripts/a.sh-discard", "ws-staged-scripts/a.sh-unstage",
+  ]) {
+    assert.equal(find(resting, id), null, `resting tree must not render hidden button ${id}`);
+  }
+
+  const dirNode = find(resting, "ws-unstaged-dir-scripts");
+  assert.ok(dirNode, "unstaged folder row should render");
+  assert.ok(strings(dirNode).includes("2"), "folder row keeps its file count");
+  assert.ok(!strings(dirNode).some((s) => /^[+-]\d+$/.test(s)), "folder row omits +N/-N line counts");
+
+  const fileNode = find(resting, "ws-c-worktree:scripts/b.sh");
+  assert.ok(fileNode, "unstaged file row should render");
+  assert.ok(!strings(fileNode).some((s) => /^[+-]\d+$/.test(s)), "file row omits +N/-N line counts");
+
+  // Group headers keep their counts.
+  assert.ok(strings(find(resting, "ws-group-staged")).includes("Staged Changes  1"));
+  assert.ok(strings(find(resting, "ws-group-unstaged")).includes("Changes  2"));
+
+  // 2. Hovering a folder row reveals its discard/stage buttons, and clicking Stage batches all relative paths under it.
+  fire(dirNode, "on_hover", true, cx);
+  const dirHovered = draw();
+  assert.ok(find(dirHovered, "ws-unstaged-dir-scripts-discard"), "folder discard appears on hover");
+  const dirStageBtn = find(dirHovered, "ws-unstaged-dir-scripts-stage");
+  assert.ok(dirStageBtn, "folder stage appears on hover");
+
+  fire(dirStageBtn, "on_click", {}, cx);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(execCalls.length, 1, "staging a folder runs one batched git command");
+  assert.deepEqual([...execCalls[0].args], ["add", "-A", "--", "scripts/a.sh", "scripts/b.sh"]);
+  assert.equal(execCalls[0].opts.cwd, "/repo");
+
+  // Leaving the folder row hides its buttons again.
+  ws.busy = "";
+  fire(find(dirHovered, "ws-unstaged-dir-scripts"), "on_hover", false, cx);
+  assert.equal(find(draw(), "ws-unstaged-dir-scripts-stage"), null, "folder stage hides on hover exit");
+
+  // 3. Same file in both groups: hovering one group's row only reveals buttons on that side.
+  fire(find(draw(), "ws-c-worktree:scripts/a.sh"), "on_hover", true, cx);
+  const worktreeHovered = draw();
+  assert.ok(find(worktreeHovered, "ws-unstaged-scripts/a.sh-stage"), "unstaged file row shows stage on hover");
+  assert.ok(find(worktreeHovered, "ws-unstaged-scripts/a.sh-discard"), "unstaged file row shows discard on hover");
+  assert.equal(find(worktreeHovered, "ws-staged-scripts/a.sh-unstage"), null, "staged copy stays unhovered");
+
+  fire(find(worktreeHovered, "ws-c-index:scripts/a.sh"), "on_hover", true, cx);
+  const indexHovered = draw();
+  assert.ok(find(indexHovered, "ws-staged-scripts/a.sh-unstage"), "staged file row shows unstage on hover");
+  assert.equal(find(indexHovered, "ws-unstaged-scripts/a.sh-stage"), null, "previous row buttons hide when hover moves");
+
+  // 4. Hovering a group header reveals its batch buttons and hides them on exit.
+  fire(find(indexHovered, "ws-group-staged"), "on_hover", true, cx);
+  const groupHovered = draw();
+  assert.ok(find(groupHovered, "ws-group-staged-unstage"), "group unstage appears on hover");
+  assert.ok(find(groupHovered, "ws-group-staged-discard"), "group discard appears on hover");
+  fire(find(groupHovered, "ws-group-staged"), "on_hover", false, cx);
+  assert.equal(find(draw(), "ws-group-staged-unstage"), null, "group unstage hides on hover exit");
+}
+
+module.exports = { runChangesUiChecks };
+
+if (require.main === module) {
+  runChangesUiChecks().then(() => console.log("ok: changes ui hover & folder actions"));
+}

@@ -9,7 +9,7 @@ import { location, placeKey, gitError, needsEditor, tokenize, familyOf, markdown
 import { STORE, readBuckets, loadBucket, saveBucket, tabOrder, nextPinPlace } from "./store.js";
 import * as git from "./git.js";
 import { syncOf } from "./graph/repos.js";
-import { listFolder, joinPath, nameOf, dirOf, ancestorsOf, changedTree } from "./tree.js";
+import { listFolder, joinPath, nameOf, dirOf, ancestorsOf, changedTree, relativeTo, changesUnder } from "./tree.js";
 import { FileName, FileMenu, TabMenu, items as fileMenuItems, menuHeight as fileMenuHeight, tabMenuItems } from "./file-overlays.js";
 import { removeEntry } from "./file-actions.js";
 import { Graph, graphHooks, KEYS } from "./graph/graph.js";
@@ -100,6 +100,9 @@ class Workspace extends View {
     this.map = null;
     this.busy = "";
     this.note = null;
+    // The row under the pointer: a change row's stage/unstage/discard buttons only show
+    // while hovered, so the list stays quiet and the status letter keeps its place.
+    this.hoverChange = null;
     // A git action (commit here, or pull/push from the graph) stamps this; refresh our view too.
     this.seenChange = shared(KEYS.changed);
     // What the tab bar's view buttons light up, and what a press there asks for (its
@@ -1505,41 +1508,49 @@ class Workspace extends View {
 
     // A row's own buttons, by the side it belongs to. An index row unstages (removing the
     // change from the index, the folder untouched); a worktree row stages it, and either side
-    // can be discarded. `prefix` sets the group so a file listed twice keeps distinct ids.
-    const rowActions = (e2, group) => {
-      const id = `ws-${group}-${e2.path}`;
-      // The order the screenshot's row has: discard first, then the stage/unstage toggle.
-      return h_flex().flex_none().gap(2).items_center()
-        .child(this.iconButton(`${id}-discard`, "discard", e2.side === "index" ? "Discard staged change…" : "Discard change…", (_e, cx) => { cx.stop_propagation(); this.confirmDiscard(e2); }))
-        .when(e2.side === "index", (el) => el.child(this.iconButton(`${id}-unstage`, "minus", "Unstage", (_e, cx) => { cx.stop_propagation(); this.unstageEntry(e2, cx); })))
-        .when(e2.side === "worktree", (el) => el.child(this.iconButton(`${id}-stage`, "plus", "Stage change", (_e, cx) => { cx.stop_propagation(); this.stageEntry(e2, cx); })));
+    // can be discarded. `group` sets the prefix so a file listed twice keeps distinct ids.
+    // The buttons are hidden until the row is hovered (see `rowHover` below).
+    // `key` is `side:path`, so a file listed under both groups lights up only where the
+    // pointer is. Two 22px buttons with a 2px gap: the slot keeps that width even when hidden,
+    // so hovering never shifts the status letter. The buttons only exist while hovered, so an
+    // invisible button can never be clicked.
+    const rowActions = (e2, id, key) => {
+      const show = !this.busy && this.hoverChange === key;
+      return h_flex().w(46).flex_none().gap(2).items_center().justify_end()
+        .when(show, (el) => el
+          .child(this.iconButton(`${id}-discard`, "discard", e2.side === "index" ? "Discard staged change…" : "Discard change…", (_e, cx) => { cx.stop_propagation(); this.confirmDiscard(e2); }))
+          .when(e2.side === "index", (el2) => el2.child(this.iconButton(`${id}-unstage`, "minus", "Unstage", (_e, cx) => { cx.stop_propagation(); this.unstageEntry(e2, cx); })))
+          .when(e2.side === "worktree", (el2) => el2.child(this.iconButton(`${id}-stage`, "plus", "Stage change", (_e, cx) => { cx.stop_propagation(); this.stageEntry(e2, cx); }))));
+    };
+    const rowHover = (key) => (on, cx) => {
+      this.hoverChange = on ? key : this.hoverChange === key ? null : this.hoverChange;
+      cx.notify();
     };
 
-    const row = (f) => {
-      const parts = f.path.split("/"), name = parts.pop();
-      // R (renamed) reads like VS Code's: the new path with the old one under it, and no
-      // +0 -0 counts (a pure rename has none to show).
+    const row = (f, group) => {
+      const parts = f.path.split("/"), name = parts.pop(), key = rowKey(f);
+      // R (renamed) reads like VS Code's: the new path with the old one under it.
       const moved = f.status === "R" && f.from;
       const color = statusColorOf(f.status);
-      return h_flex().id(`ws-c-${rowKey(f)}`).h(moved ? 30 : 23).flex_none().px(10).gap(6).items_center().cursor_pointer()
+      return h_flex().id(`ws-c-${key}`).h(moved ? 30 : 23).flex_none().px(10).gap(6).items_center().cursor_pointer()
         .when(this.selected === f.path, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
+        .on_hover(rowHover(key))
         .on_click((_e, cx) => this.openWorktreeDiff(f, cx))
         .child(div().w(11).flex_none().text_size(10.5).text_color(color).child(f.status))
         .child(v_flex().flex_1().min_w(0).gap(0)
           .child(h_flex().flex_1().min_w(0).child(div().text_color(t.dim).truncate().text_size(11.5).child(parts.length ? parts.join("/") + "/" : ""))
             .child(div().min_w(0).truncate().text_size(11.5).text_color(t.foreground).child(name)))
           .when(Boolean(moved), (el) => el.child(div().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(f.from))))
-        .when(f.add > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi2).child(`+${f.add}`)))
-        .when(f.del > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi1).child(`-${f.del}`)))
-        .when(!this.busy, (e) => e.child(rowActions(f, f.side === "index" ? "staged" : "unstaged")));
+        .when(!this.busy, (e) => e.child(rowActions(f, `ws-${group}-${f.path}`, key)));
     };
     // A file row of the tree: folded under its folders, so it shows its name alone and the
     // folder it lives in is the row above it. The status letter sits at the right, as VS
     // Code's tree does.
     const treeFileRow = (r, group, side) => {
-      const f = { ...r.change, side }, moved = f.status === "R" && f.from;
-      return h_flex().id(`ws-c-${rowKey(f)}`).h(moved ? 30 : 23).flex_none().pl(10 + r.depth * 14).pr(10).gap(5).items_center().cursor_pointer()
+      const f = { ...r.change, side }, moved = f.status === "R" && f.from, key = rowKey(f);
+      return h_flex().id(`ws-c-${key}`).h(moved ? 30 : 23).flex_none().pl(10 + r.depth * 14).pr(10).gap(5).items_center().cursor_pointer()
         .when(this.selected === f.path, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
+        .on_hover(rowHover(key))
         .on_click((_e, cx) => this.openWorktreeDiff(f, cx))
         .child(div().w(10).flex_none())
         .child(svg(ICON("file")).size(12).flex_none().text_color(t.dim))
@@ -1547,31 +1558,33 @@ class Workspace extends View {
           .child(div().min_w(0).truncate().text_size(11.5).text_color(t.foreground).child(r.name))
           // A rename keeps the path it came from under the new name, as the flat list shows it.
           .when(Boolean(moved), (el) => el.child(div().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(f.from))))
-        .when(f.add > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi2).child(`+${f.add}`)))
-        .when(f.del > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi1).child(`-${f.del}`)))
-        .when(!this.busy, (e) => e.child(rowActions(f, group)))
+        .when(!this.busy, (e) => e.child(rowActions(f, `ws-${group}-${f.path}`, key)))
         .child(div().w(11).flex_none().text_right().text_size(10.5).text_color(statusColorOf(f.status)).child(f.status));
     };
     // A folder row: folded, it still counts what is under it and says what kind of change it
     // holds, so a collapsed folder reads as a summary instead of a heading with no content.
     // Its buttons act on every change under it, which is what makes a whole folder one press.
     const dirRow = (r, group, side, entries) => {
-      const under = entries.filter((e2) => e2.path === r.path || e2.path.startsWith(r.path + "/"));
-      const id = `ws-${group}-dir-${r.path}`;
+      // `r.path` is absolute (changedTree joins it to the repository root) while the entries
+      // keep the relative paths Git gave them, so `changesUnder` turns the row's path back
+      // before the two can be compared.
+      const under = changesUnder(this.root, r.path, entries);
+      const rel = relativeTo(this.root, r.path);
+      const id = `ws-${group}-dir-${rel}`, key = `dir:${group}:${rel}`;
+      const show = !this.busy && under.length > 0 && this.hoverChange === key;
       return h_flex().id(id).h(23).flex_none().pl(10 + r.depth * 14).pr(10).gap(5).items_center().cursor_pointer()
         .hover((s) => s.bg(t.hover))
+        .on_hover(rowHover(key))
         .on_click((_e, cx) => this.toggleChangeDir(`${group}:${r.path}`, cx))
         .child(svg(ICON(`chevron-${r.open ? "down" : "right"}`)).size(10).flex_none().text_color(t.dim))
         .child(svg(ICON(r.open ? "folder-open" : "folder")).size(12).flex_none().text_color(t.muted))
         .child(div().min_w(0).truncate().text_size(11.5).text_color(t.foreground).child(r.name))
         .child(div().text_size(10).text_color(t.dim).child(String(r.count)))
         .child(div().flex_1())
-        .when(r.add > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi2).child(`+${r.add}`)))
-        .when(r.del > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi1).child(`-${r.del}`)))
-        .when(!this.busy && under.length, (e) => e.child(h_flex().flex_none().gap(2).items_center()
+        .child(h_flex().w(46).flex_none().gap(2).items_center().justify_end().when(show, (el) => el
           .child(this.iconButton(`${id}-discard`, "discard", `Discard ${under.length} in this folder…`, (_e, cx) => { cx.stop_propagation(); this.confirmDiscardEntries(under); }))
-          .when(side === "index", (el) => el.child(this.iconButton(`${id}-unstage`, "minus", `Unstage ${under.length} in this folder`, (_e, cx) => { cx.stop_propagation(); this.unstageEntries(under, cx); })))
-          .when(side === "worktree", (el) => el.child(this.iconButton(`${id}-stage`, "plus", `Stage ${under.length} in this folder`, (_e, cx) => { cx.stop_propagation(); this.stageEntries(under, cx); })))))
+          .when(side === "index", (el2) => el2.child(this.iconButton(`${id}-unstage`, "minus", `Unstage ${under.length} in this folder`, (_e, cx) => { cx.stop_propagation(); this.unstageEntries(under, cx); })))
+          .when(side === "worktree", (el2) => el2.child(this.iconButton(`${id}-stage`, "plus", `Stage ${under.length} in this folder`, (_e, cx) => { cx.stop_propagation(); this.stageEntries(under, cx); })))))
         .child(div().w(11).flex_none().text_right().text_size(10.5)
           .text_color(r.status ? statusColorOf(r.status) : t.dim).child(r.status ?? ""));
     };
@@ -1580,7 +1593,7 @@ class Workspace extends View {
     // collapsed set is per group, so folding a folder in one group leaves the other open.
     const groupRows = (entries, group, side) => {
       if (!entries.length) return [];
-      if (!this.changeTree) return entries.map(row);
+      if (!this.changeTree) return entries.map((f) => row(f, group));
       const collapsed = new Set([...(this.collapsedDirs ?? [])].filter((p) => p.startsWith(group + ":")).map((p) => p.slice(group.length + 1)));
       return changedTree(this.root, entries, collapsed).map((r) => r.dir ? dirRow(r, group, side, entries) : treeFileRow(r, group, side));
     };
@@ -1607,13 +1620,16 @@ class Workspace extends View {
       const open = fold(id);
       const all = entries.length;
       const id2 = `ws-group-${id}`;
+      const key = `group:${id}`;
+      const show = !this.busy && all > 0 && this.hoverChange === key;
       return h_flex().id(id2).h(24).flex_none().px(10).gap(5).items_center().cursor_pointer()
         .hover((s) => s.bg(t.hover))
+        .on_hover(rowHover(key))
         .on_click((_e, cx) => { this.folds = { ...(this.folds ?? {}), [id]: !open }; this.keep(); cx.notify(); })
         .child(svg(ICON(`chevron-${open ? "down" : "right"}`)).size(10).flex_none().text_color(t.dim))
         .child(div().text_size(11).font_semibold().text_color(t.muted).child(`${title}  ${all}`))
         .child(div().flex_1())
-        .when(!this.busy && all > 0, (e) => e.child(h_flex().flex_none().gap(2).items_center()
+        .child(h_flex().w(46).flex_none().gap(2).items_center().justify_end().when(show, (e) => e
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .child(this.iconButton(`${id2}-discard`, "discard", `Discard all ${all} changes…`, (_e, cx) => { cx.stop_propagation(); this.confirmDiscardEntries(entries); }))
           .when(side === "index", (el) => el.child(this.iconButton(`${id2}-unstage`, "minus", `Unstage all ${all}`, (_e, cx) => { cx.stop_propagation(); this.unstageEntries(entries, cx); })))

@@ -86,6 +86,26 @@ function splitPath(path) {
   return { name: parts.pop() ?? String(path ?? ""), dirs: parts };
 }
 
+/** A changed file's path relative to `root`: what `git status` reports, and what a folder
+ *  row's own path has to be turned into before the two can be compared.
+ *
+ *  `changedTree` builds a folder row's path with `joinPath(root, ...)`, so the row carries an
+ *  absolute path while the changes it should gather carry relative ones. Comparing the two
+ *  as they are matches nothing, and the folder's stage/discard buttons never appear. A path
+ *  already relative, or outside `root`, comes back untouched. */
+export function relativeTo(root, path) {
+  const base = String(root ?? "").replace(/[/\\]+$/, ""), clean = String(path ?? "");
+  return base && clean.startsWith(base + "/") ? clean.slice(base.length + 1) : clean;
+}
+
+/** The changes under a tree row: the row itself when it is a file, or everything below a
+ *  folder row. `rowPath` is the row's own path (absolute, for a folder row), `root` the
+ *  repository it was built against; `entries` keep the relative paths Git gave them. */
+export function changesUnder(root, rowPath, entries) {
+  const rel = relativeTo(root, rowPath);
+  return (entries ?? []).filter((e) => e?.path === rel || String(e?.path).startsWith(rel + "/"));
+}
+
 /** The changed files as the rows a tree shows, depth-first: folders first, then their files,
  *  in locale order. `root` names the folder the paths are relative to and is not a row itself.
  *

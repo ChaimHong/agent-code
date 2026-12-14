@@ -74,7 +74,7 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
 
   // The tree: a file's path from the root, and the folders above it.
   const tree = read("tree.js").replace(/^import .*$/m, "").replace(/^export /gm, "");
-  const t = new Function(tree + "\nreturn { joinPath, nameOf, dirOf, ancestorsOf, changedTree };")();
+  const t = new Function(tree + "\nreturn { joinPath, nameOf, dirOf, ancestorsOf, changedTree, relativeTo, changesUnder };")();
   assert.strictEqual(t.joinPath("/a", "b/c"), "/a/b/c");
   assert.strictEqual(t.joinPath("/a/", "b"), "/a/b");
   assert.strictEqual(t.nameOf("/a/b/c.js"), "c.js");
@@ -109,6 +109,33 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
   // A conflict anywhere under a folder shows on the folder even when it is folded.
   const conflict = t.changedTree("/repo", [{ path: "a/b.js", status: "U" }, { path: "a/c.js", status: "M" }], new Set(["/repo/a"]));
   assert.strictEqual(conflict[0].status, "U");
+
+  // A folder row's buttons act on the changes under it, so the row's path has to be turned
+  // back into the relative one Git reported — otherwise the filter matches nothing and the
+  // folder's stage/discard buttons never appear. A folder row is absolute, a file's path relative.
+  assert.strictEqual(t.relativeTo("/repo", "/repo/scripts"), "scripts");
+  assert.strictEqual(t.relativeTo("/repo/", "/repo/scripts"), "scripts");
+  // Already relative, or outside the repository: untouched.
+  assert.strictEqual(t.relativeTo("/repo", "scripts"), "scripts");
+  assert.strictEqual(t.relativeTo("/repo", "/elsewhere/x"), "/elsewhere/x");
+  // A root that is a prefix of the folder's name is not the folder’s parent.
+  assert.strictEqual(t.relativeTo("/repo", "/repo-other/x"), "/repo-other/x");
+
+  const scripts = [{ path: "scripts/start.sh", status: "M" }, { path: "scripts/sub/x.sh", status: "M" }, { path: "src/a.js", status: "M" }];
+  // A folder gathers itself and everything below it, and nothing beside it.
+  assert.deepStrictEqual(t.changesUnder("/repo", "/repo/scripts", scripts).map((e) => e.path),
+    ["scripts/start.sh", "scripts/sub/x.sh"]);
+  // A nested folder gathers only its own subtree.
+  assert.deepStrictEqual(t.changesUnder("/repo", "/repo/scripts/sub", scripts).map((e) => e.path), ["scripts/sub/x.sh"]);
+  // A file row gathers itself alone; a folder nobody changed gathers nothing.
+  assert.deepStrictEqual(t.changesUnder("/repo", "/repo/scripts/start.sh", scripts).map((e) => e.path), ["scripts/start.sh"]);
+  assert.deepStrictEqual(t.changesUnder("/repo", "/repo/gone", scripts), []);
+
+  // The two together, as the view calls them: every folder a tree draws finds its own changes.
+  const treeOf = t.changedTree("/repo", scripts);
+  for (const row of treeOf.filter((r) => r.dir)) {
+    assert.ok(t.changesUnder("/repo", row.path, scripts).length > 0, `folder ${row.path} gathered nothing`);
+  }
 
   // The store keeps one workspace per space: tabs, view and active tab don't leak.
   const storeCode = read("store.js").replace(/^import .*$/gm, "").replace(/^export /gm, "");
@@ -349,5 +376,7 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
   // No output of its own: the binary is named after the service, in the repo's bin/.
   assert.ok(sm.launchScript({ program: "/repo/cmd/x" }, "/repo", "x").endsWith("-o '/repo/bin/svc-x' '/repo/cmd/x' && exec '/repo/bin/svc-x'"));
 
-  console.log("ok: model, tree, store, push preferences, file menu, services");
+  await require("./check-changes-ui.cjs").runChangesUiChecks();
+
+  console.log("ok: model, tree, store, push preferences, file menu, services, changes ui");
 })();
