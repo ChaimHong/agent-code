@@ -6,6 +6,15 @@
     { "title": "Reload File from Disk", "command": "ac-workspace.reload", "words": "reload 重载 刷新 磁盘 disk refresh file 撤回" },
     { "title": "Overwrite File on Disk", "command": "ac-workspace.overwrite", "words": "overwrite 覆盖 写入 overwrite disk save" },
     { "title": "Save File", "command": "ac-workspace.save", "words": "save 保存 写入" },
-    { "title": "Close Editor Tab", "command": "ac-workspace.close-tab", "words": "close 关闭 tab 标签" }
+    { "title": "Close Editor Tab", "command": "ac-workspace.close-tab", "words": "close 关闭 tab 标签" },
+    { "title": "Markdown: Toggle Preview / Source", "command": "ac-workspace.md-toggle", "words": "markdown preview source 预览 源码 切换" },
+    { "title": "Markdown: Toggle Bold", "command": "ac-workspace.md-bold", "words": "markdown bold 加粗 粗体" },
+    { "title": "Markdown: Toggle Italic", "command": "ac-workspace.md-italic", "words": "markdown italic 斜体" },
+    { "title": "Markdown: Toggle Strikethrough", "command": "ac-workspace.md-strike", "words": "markdown strikethrough 删除线" },
+    { "title": "Markdown: Toggle Inline Code", "command": "ac-workspace.md-code", "words": "markdown code 行内代码" },
+    { "title": "Markdown: Insert Link", "command": "ac-workspace.md-link", "words": "markdown link 链接 插入" },
+    { "title": "Markdown: Toggle Task Checkbox", "command": "ac-workspace.md-task", "words": "markdown task checkbox todo 待办 复选框" },
+    { "title": "Markdown: Follow Link / Jump to File", "command": "ac-workspace.md-follow-link", "words": "markdown follow link jump file 跳转 打开链接" },
+    { "title": "Markdown: Toggle Outline", "command": "ac-workspace.md-outline", "words": "markdown outline 大纲 目录 侧边栏" }
   ]
 }

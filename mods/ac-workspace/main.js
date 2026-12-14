@@ -6,6 +6,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Editor, EditorState, TextView, Scrollbar, ScrollHandle, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, notify, run, focused, nextCommand, checking, props, shared, setShared, openOverlay, pickFolder, spaces, appHome } from "herdr";
 import { location, placeKey, shouldReloadTab, changedPaths, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath } from "./model.js";
+import { markdownEnterEdit, toggleMarkdownWrap, insertMarkdownLink, toggleTaskCheckbox, parseMarkdownOutline, buildOutlineTree, flattenOutlineTree, activeOutlineIndex, parseMarkdownLinkAt, resolveMarkdownTarget } from "./markdown.js";
 import { STORE, readBuckets, loadBucket, saveBucket, tabOrder, nextPinPlace } from "./store.js";
 import * as git from "./git.js";
 import { syncOf } from "./graph/repos.js";
@@ -69,6 +70,8 @@ class Workspace extends View {
     this.changeTree = saved.changeTree !== false;
     this.collapsedDirs = new Set(saved.collapsedDirs);
     this.diffSplit = saved.diffSplit; this.historyHeight = saved.historyHeight || null;
+    this.outlineHeight = saved.outlineHeight || null;
+    this.outlineCollapsed = new Set();
     this.tabs = saved.tabs; this.active = saved.active; this.picked = saved.picked ?? null;
     // Source control's repository list: scanned folders and each repository's git status.
     this.repos = []; this.repoStatus = {}; this.scanning = false;
@@ -81,6 +84,7 @@ class Workspace extends View {
     // of probing focus, because the editor's focus/blur events aren't reliable enough to read.
     this.editorFocused = false;
     this.focusInEditor = false;
+    this.mdAltHeld = false;
     // The agent terminal to return to when ⌘. leaves the editor (saved on the way in).
     this.agentTerminal = null;
     this.searchHandle = cx.focus_handle();
@@ -234,6 +238,20 @@ class Workspace extends View {
         else if (what === "commit") this.commit(cx);
         else if (what === "find") this.openFind(cx);
         else if (what === "search") this.show("search", cx);
+        else if (what === "md-toggle") this.toggleMarkdownMode(cx);
+        else if (what === "md-bold") this.runMarkdownFormat((txt, r) => toggleMarkdownWrap(txt, r, "**"), cx);
+        else if (what === "md-italic") this.runMarkdownFormat((txt, r) => toggleMarkdownWrap(txt, r, "*"), cx);
+        else if (what === "md-strike") this.runMarkdownFormat((txt, r) => toggleMarkdownWrap(txt, r, "~~"), cx);
+        else if (what === "md-code") this.runMarkdownFormat((txt, r) => toggleMarkdownWrap(txt, r, "`"), cx);
+        else if (what === "md-link") this.runMarkdownFormat((txt, r) => insertMarkdownLink(txt, r), cx);
+        else if (what === "md-task") this.runMarkdownFormat((txt, r) => toggleTaskCheckbox(txt, r), cx);
+        else if (what === "md-follow-link") this.followLinkAtCursor(cx);
+        else if (what === "md-outline") {
+          this.view = "files";
+          this.folds = { ...(this.folds ?? {}), outline: this.folds?.outline === false };
+          this.keep();
+          cx.notify();
+        }
         else if (what === "open") { if (arg) this.openFile(arg, cx); }
         // A file under a commit in the history, opened as a diff tab in the editor.
         else if (what === "diff") { try { this.openDiff(JSON.parse(arg), cx); } catch { /* a malformed press */ } }
@@ -267,7 +285,7 @@ class Workspace extends View {
   adopt(id) { return loadBucket(this.buckets, id); }
 
   keep() {
-    saveBucket(this.buckets, this.space, { view: this.view, sidebar: this.sidebar, split: this.split, diffSplit: this.diffSplit, folds: this.folds, historyHeight: this.historyHeight, tabs: this.tabs, active: this.active, picked: this.picked, changeTree: this.changeTree, collapsedDirs: [...(this.collapsedDirs ?? [])] });
+    saveBucket(this.buckets, this.space, { view: this.view, sidebar: this.sidebar, split: this.split, diffSplit: this.diffSplit, folds: this.folds, historyHeight: this.historyHeight, outlineHeight: this.outlineHeight, tabs: this.tabs, active: this.active, picked: this.picked, changeTree: this.changeTree, collapsedDirs: [...(this.collapsedDirs ?? [])] });
     try { localStorage.setItem(STORE, JSON.stringify(this.buckets)); } catch {}
   }
 
@@ -281,6 +299,8 @@ class Workspace extends View {
     this.view = saved.view; this.sidebar = saved.sidebar; this.split = saved.split; this.folds = saved.folds;
     this.changeTree = saved.changeTree !== false; this.collapsedDirs = new Set(saved.collapsedDirs);
     this.diffSplit = saved.diffSplit; this.historyHeight = saved.historyHeight || null;
+    this.outlineHeight = saved.outlineHeight || null;
+    this.outlineCollapsed = new Set();
     this.tabs = saved.tabs; this.active = saved.active; this.picked = saved.picked ?? null;
     this.repos = []; this.repoStatus = {}; this.scannedKey = null; this.repoSkipped = false;
     // History reads from the picked repository, which belongs to this space. Carry it over,
@@ -716,7 +736,8 @@ class Workspace extends View {
       else if (tab.stale === "gone") tab.error = "This file is gone. It was deleted, or moved away from this path.";
     }
     if (tab.kind === "diff" && tab.rows === null && !tab.error) this.loadDiff(tab, cx);
-    if (focus) this.focusTab(tab, cx);
+    if (tab.pendingJump && tab.text !== null) this.applyPendingJump(tab, cx);
+    else if (focus) this.focusTab(tab, cx);
     if (this.findOpen) this.runFind(cx);
     if (this.view === "files" && tab.kind === "file" && tab.path) this.reveal(tab.path, cx);
   }
@@ -735,9 +756,10 @@ class Workspace extends View {
         tab.preview = null;
         if (this.active === key) {
           this.makeEditor(tab);
+          if (tab.pendingJump) this.applyPendingJump(tab, cx);
           // Give the keyboard to the workspace/editor only when opened/picked directly,
           // not when restoring tabs on space switch or startup.
-          if (focus) this.focusTab(tab, cx);
+          else if (focus) this.focusTab(tab, cx);
           if (this.findOpen) this.runFind(cx);
         }
       } catch (e) {
@@ -764,7 +786,32 @@ class Workspace extends View {
         list: t.ansi6, link: t.ansi4,
       },
     });
-    tab.state.on("change", (_e, cx) => { tab.dirty = tab.state.value() !== tab.saved; tab.mdSelText = null; cx.notify(); });
+    tab.mdLastText = tab.text;
+    tab.mdSuppressAuto = false;
+    tab.state.on("change", (_e, cx) => {
+      let val = tab.state.value();
+      if (isMarkdown(tab.path) && !tab.readonly && !tab.mdSuppressAuto) {
+        const sel = tab.state.selected_range();
+        if (sel && sel.start === sel.end) {
+          const edit = markdownEnterEdit(tab.mdLastText, val, sel.start);
+          if (edit) {
+            tab.mdSuppressAuto = true;
+            try {
+              tab.state.set_selected_range({ start: edit.start, end: edit.end });
+              tab.state.replace(edit.text);
+              tab.state.set_selected_range({ start: edit.cursor, end: edit.cursor });
+              val = tab.state.value();
+            } finally {
+              tab.mdSuppressAuto = false;
+            }
+          }
+        }
+      }
+      tab.mdLastText = val;
+      tab.dirty = val !== tab.saved;
+      tab.mdSelText = null;
+      cx.notify();
+    });
     tab.state.on("focus", () => { this.editorFocused = true; this.focusInEditor = true; });
     tab.state.on("blur", () => { this.editorFocused = false; this.focusInEditor = false; });
   }
@@ -784,10 +831,139 @@ class Workspace extends View {
     // saved first: the editor's change event reads it, so the tab is not left looking dirty.
     tab.text = shown; tab.saved = shown; tab.truncated = text.length > MAX_TEXT;
     tab.preview = null; tab.error = null; tab.stale = null; tab.dirty = false;
-    if (tab.state) tab.state.set_value(shown);
+    tab.mdLastText = shown;
+    if (tab.state) {
+      tab.mdSuppressAuto = true;
+      try { tab.state.set_value(shown); } finally { tab.mdSuppressAuto = false; }
+    }
     // A Markdown tab cannot build an editor while it shows the rendered page; it reads the
     // new text from `tab.text` when the person switches to the source (see fileBody).
     else if (this.active === tab.key && !renderedMd(tab)) this.makeEditor(tab);
+  }
+
+  // ---- Markdown language features (formatting, outline jump, link/file navigation)
+
+  toggleMarkdownMode(cx) {
+    const tab = this.tab();
+    if (!tab || tab.kind !== "file" || !isMarkdown(tab.path) || tab.preview || tab.error) return;
+    tab.rendered = !renderedMd(tab);
+    if (!tab.rendered) {
+      this.makeEditor(tab);
+      if (tab.state) {
+        this.handle.focus();
+        tab.state.focus();
+      }
+    }
+    cx.notify();
+  }
+
+  runMarkdownFormat(fn, cx) {
+    const tab = this.tab();
+    if (!tab || tab.kind !== "file" || !isMarkdown(tab.path) || tab.readonly || !tab.state) return;
+    if (renderedMd(tab)) tab.rendered = false;
+    const text = tab.state.value() ?? "";
+    const range = tab.state.selected_range() ?? { start: 0, end: 0 };
+    const edit = fn(text, range);
+    if (!edit) return;
+    tab.mdSuppressAuto = true;
+    try {
+      tab.state.set_selected_range({ start: edit.start, end: edit.end });
+      tab.state.replace(edit.text);
+      tab.state.set_selected_range({ start: edit.cursorStart ?? edit.start, end: edit.cursorEnd ?? edit.cursorStart ?? edit.start });
+      tab.mdLastText = tab.state.value();
+      tab.dirty = tab.mdLastText !== tab.saved;
+    } finally {
+      tab.mdSuppressAuto = false;
+    }
+    tab.state.focus();
+    cx.notify();
+  }
+
+  jumpToOffset(tab, start, end = start, cx = null) {
+    if (!tab || tab.kind !== "file") return;
+    if (isMarkdown(tab.path) && renderedMd(tab)) tab.rendered = false;
+    this.makeEditor(tab);
+    const apply = () => {
+      if (!tab.state) return;
+      const len = (tab.state.value() ?? "").length;
+      const s = Math.max(0, Math.min(start, len));
+      const e = Math.max(s, Math.min(end, len));
+      tab.state.set_selected_range({ start: s, end: e });
+      this.handle.focus();
+      tab.state.focus();
+    };
+    apply();
+    if (cx) {
+      cx.timer.after(30, () => apply());
+      cx.notify();
+    }
+  }
+
+  applyPendingJump(tab, cx) {
+    const jump = tab?.pendingJump;
+    if (!jump) return;
+    tab.pendingJump = null;
+    const text = tab.state ? (tab.state.value() ?? "") : (tab.text ?? "");
+    if (jump.line) {
+      const lines = text.split("\n");
+      let offset = 0;
+      for (let i = 1; i < jump.line && i <= lines.length; i++) offset += lines[i - 1].length + 1;
+      const lineLen = (lines[jump.line - 1] ?? "").length;
+      this.jumpToOffset(tab, offset, offset + lineLen, cx);
+      return;
+    }
+    if (jump.slug) {
+      const headings = parseMarkdownOutline(text);
+      const hit = headings.find((h) => h.slug === jump.slug) ?? headings.find((h) => h.slug.startsWith(jump.slug));
+      if (hit) {
+        this.jumpToOffset(tab, hit.offset, hit.endOffset, cx);
+        return;
+      }
+    }
+    this.focusTab(tab, cx);
+  }
+
+  followMarkdownLink(tab, rawUrl, cx, kind = "link") {
+    if (!tab || !rawUrl) return;
+    const resolved = resolveMarkdownTarget(tab.path, rawUrl, kind, this.filesRoot);
+    if (!resolved) return;
+    if (resolved.kind === "external") {
+      const platform = window()?.platform ?? "macos";
+      const cmd = platform === "windows" ? "cmd" : platform === "linux" ? "xdg-open" : "open";
+      const args = platform === "windows" ? ["/c", "start", "", resolved.url] : [resolved.url];
+      exec(cmd, args).catch(() => {});
+      return;
+    }
+    if (resolved.kind === "anchor") {
+      tab.pendingJump = { slug: resolved.slug, line: resolved.line };
+      this.applyPendingJump(tab, cx);
+      return;
+    }
+    if (resolved.kind === "file") {
+      const on = tab.on ?? this.place().on ?? null;
+      const key = `file:${on ?? ""}:${resolved.path}`;
+      const existing = this.tabs.find((t) => t.key === key);
+      if (existing) {
+        if (resolved.slug || resolved.line) existing.pendingJump = { slug: resolved.slug, line: resolved.line };
+        this.pickTab(key, cx);
+        return;
+      }
+      this.openFile(resolved.path, cx, on, resolved.slug || resolved.line ? { slug: resolved.slug, line: resolved.line } : null);
+    }
+  }
+
+  followLinkAtCursor(cx, { silent = false } = {}) {
+    const tab = this.tab();
+    if (!tab || tab.kind !== "file" || !tab.state) return;
+    const text = tab.state.value() ?? "";
+    const sel = tab.state.selected_range();
+    if (!sel) return;
+    const hit = parseMarkdownLinkAt(text, sel.start);
+    if (!hit) {
+      if (!silent) notify({ title: "No link at cursor", body: "Place the cursor on a Markdown link, [[wikilink]], or file path.", level: "info" });
+      return;
+    }
+    this.followMarkdownLink(tab, hit.target, cx, hit.kind);
   }
 
   // Another writer changed files on disk — a Git discard or checkout, a pull, another editor —
@@ -967,14 +1143,19 @@ class Workspace extends View {
     cx.notify();
   }
 
-  openFile(path, cx, on = this.place().on) {
+  openFile(path, cx, on = this.place().on, pendingJump = null) {
     const key = `file:${on ?? ""}:${path}`;
     const had = this.tabs.find((t) => t.key === key);
     // This file's own folder, so a change to it shows even when it is outside the folder the
     // panel is pointed at (opening a file does not move that folder). Before the early return
     // too: a restored tab is picked without passing through the branch below.
-    if (had) { this.watchOpenFiles(cx); this.pickTab(key, cx); return; }
-    const tab = { kind: "file", key, path, on, text: null, saved: null, state: null, error: null, preview: null, rendered: isMarkdown(path) };
+    if (had) {
+      if (pendingJump) had.pendingJump = pendingJump;
+      this.watchOpenFiles(cx);
+      this.pickTab(key, cx);
+      return;
+    }
+    const tab = { kind: "file", key, path, on, text: null, saved: null, state: null, error: null, preview: null, rendered: isMarkdown(path), pendingJump };
     this.tabs = [...this.tabs, tab];
     this.active = key;
     this.keep();
@@ -1541,21 +1722,94 @@ class Workspace extends View {
         this.pendingScroll = null;
       }
     }
+    const tab = this.tab();
+    const mdText = tab && tab.kind === "file" && isMarkdown(tab.path) && !tab.preview && !tab.error
+      ? (tab.state ? (tab.state.value() ?? "") : (tab.text ?? ""))
+      : null;
+    const outlineHeadings = mdText !== null ? parseMarkdownOutline(mdText) : [];
+    const showOutline = mdText !== null;
+    const outlineOpen = showOutline && this.folds?.outline !== false;
+
+    const treePane = div().flex_1().min_h(0).relative()
+      .child(v_flex().id("ws-tree").absolute().inset_0().overflow_y_scroll().track_scroll(this.treeScroll).py(4).p(4).children(rows.map(row))
+        // A right-click on the empty part of the tree aims at the root, so New File and
+        // New Folder are reachable without first finding a row to press.
+        .on_mouse_down("right", (e, cx) => {
+          const fill = 8 + rows.length * TREE_ROW;
+          if ((e.local_position?.y ?? 0) <= fill) return;
+          cx.stop_propagation();
+          this.selected = null;
+          this.openRowMenu({ path: root, rel: "", name: nameOf(root) ?? root, dir: true, parent: root, parentLabel: "" }, root, cx);
+        })
+        .when(empty, (e) => e.child(div().p(8).text_size(11).text_color(t.dim)
+          .child(this.folders.get(root)?.loading ? "Loading…" : this.folders.get(root)?.error ?? "This folder is empty."))))
+      .child(Scrollbar.vertical("ws-tree").absolute().inset_0());
+
+    if (!showOutline) return v_flex().flex_1().min_h(0).child(head).child(treePane);
+
+    const outlineTree = buildOutlineTree(outlineHeadings);
+    const outlineRows = flattenOutlineTree(outlineTree, this.outlineCollapsed);
+    const cursorPos = tab?.state ? (tab.state.selected_range()?.start ?? 0) : 0;
+    const activeIdx = activeOutlineIndex(outlineHeadings, cursorPos);
+    const activeHeading = activeIdx >= 0 ? outlineHeadings[activeIdx] : null;
+
+    const room = Math.max(90, (this.columnHeight ?? 600) - 34 - 24 - (SPLIT + 1));
+    const clampOutline = (h) => Math.round(Math.max(80, Math.min(Math.max(80, room - 80), h)));
+    const outlineH = clampOutline(this.outlineHeight || room * 0.36);
+
+    const levelColor = (lvl) => lvl === 1 ? t.accent : lvl === 2 ? t.ansi4 : lvl === 3 ? t.ansi6 : t.dim;
+    const outlineBar = h_flex().id("ws-sec-outline").h(24).flex_none().px(10).gap(5).items_center().cursor_pointer()
+      .border_t(1).border_color(t.border)
+      .hover((s) => s.bg(t.hover))
+      .on_click((_e, cx) => { this.folds = { ...(this.folds ?? {}), outline: !outlineOpen }; this.keep(); cx.notify(); })
+      .child(svg(ICON(`chevron-${outlineOpen ? "down" : "right"}`)).size(10).flex_none().text_color(t.dim))
+      .child(div().text_size(11).font_semibold().text_color(t.muted).child(`Outline${outlineHeadings.length ? `  ${outlineHeadings.length}` : ""}`))
+      .child(div().flex_1())
+      .when(outlineOpen && outlineTree.some((n) => n.children.length > 0), (e) => e
+        .child(div().on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .child(this.iconButton("ws-outline-collapse", "collapse-all",
+            this.outlineCollapsed.size ? "Expand All Headings" : "Collapse All Headings",
+            (_e, cx) => {
+              cx.stop_propagation();
+              if (this.outlineCollapsed.size) this.outlineCollapsed.clear();
+              else for (const h of outlineHeadings) this.outlineCollapsed.add(`${h.line}:${h.offset}`);
+              cx.notify();
+            }))));
+
+    const outlineRow = (r) => {
+      const active = activeHeading && activeHeading.offset === r.offset && activeHeading.line === r.line;
+      return h_flex().id(`ws-ol-${r.id}`).h(22).flex_none().pl(8 + r.depth * 12).pr(8).gap(4).items_center().cursor_pointer()
+        .when(active, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => this.jumpToOffset(tab, r.offset, r.endOffset, cx))
+        .child(r.hasChildren
+          ? div().w(12).h(16).flex_none().flex().items_center().justify_center()
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              if (this.outlineCollapsed.has(r.id)) this.outlineCollapsed.delete(r.id);
+              else this.outlineCollapsed.add(r.id);
+              cx.notify();
+            })
+            .child(svg(ICON(`chevron-${r.collapsed ? "right" : "down"}`)).size(9).text_color(t.dim))
+          : div().w(12).flex_none())
+        .child(div().w(18).flex_none().text_size(9.5).font_semibold().text_color(levelColor(r.level)).child(`H${r.level}`))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(active ? t.foreground : t.muted).child(r.title));
+    };
+
+    const outlineBody = v_flex().flex_none().h(outlineH).min_h(0).relative()
+      .child(v_flex().id("ws-outline").absolute().inset_0().overflow_y_scroll().py(3)
+        .children(outlineRows.map(outlineRow))
+        .when(!outlineRows.length, (e) => e.child(div().px(10).py(6).text_size(11).text_color(t.dim).child("No headings in this Markdown file."))))
+      .child(Scrollbar.vertical("ws-outline").absolute().inset_0());
+
     return v_flex().flex_1().min_h(0).child(head)
-      .child(div().flex_1().min_h(0).relative()
-        .child(v_flex().id("ws-tree").absolute().inset_0().overflow_y_scroll().track_scroll(this.treeScroll).py(4).p(4).children(rows.map(row))
-          // A right-click on the empty part of the tree aims at the root, so New File and
-          // New Folder are reachable without first finding a row to press.
-          .on_mouse_down("right", (e, cx) => {
-            const fill = 8 + rows.length * TREE_ROW;
-            if ((e.local_position?.y ?? 0) <= fill) return;
-            cx.stop_propagation();
-            this.selected = null;
-            this.openRowMenu({ path: root, rel: "", name: nameOf(root) ?? root, dir: true, parent: root, parentLabel: "" }, root, cx);
-          })
-          .when(empty, (e) => e.child(div().p(8).text_size(11).text_color(t.dim)
-            .child(this.folders.get(root)?.loading ? "Loading…" : this.folders.get(root)?.error ?? "This folder is empty."))))
-        .child(Scrollbar.vertical("ws-tree").absolute().inset_0()));
+      .child(treePane)
+      .when(outlineOpen, (e) => e.child(this.divider("ws-split-outline", "y", (dy, cx) => {
+        const h = clampOutline((this.drag?.base ?? outlineH) - dy / zoomOf());
+        if (h !== this.outlineHeight) { this.outlineHeight = h; cx.notify(); }
+      }, t, { base: outlineH })))
+      .child(outlineBar)
+      .when(outlineOpen, (e) => e.child(outlineBody));
   }
 
   // The tree row's right-click menu. `target` names the row the menu acts on; the menu
@@ -2119,7 +2373,7 @@ class Workspace extends View {
     return !r || r.kind === "@" ? null : r;
   }
 
-  colAtX(text, localX, codeOffsetX, shift, charW) {
+  colAtX(text, localX, codeOffsetX, shift, charW, size = charW / 0.6) {
     const x = Math.max(0, localX - codeOffsetX + shift);
     let acc = 0;
     for (let i = 0; i < text.length; ) {
@@ -2127,8 +2381,7 @@ class Workspace extends View {
       const wide = (cp >= 0x1100 && cp <= 0x115f) || (cp >= 0x2e80 && cp <= 0xa4cf)
         || (cp >= 0xac00 && cp <= 0xd7a3) || (cp >= 0xf900 && cp <= 0xfaff)
         || (cp >= 0xfe10 && cp <= 0xfe6f) || (cp >= 0xff00 && cp <= 0xff60) || (cp >= 0xffe0 && cp <= 0xffe6);
-      const cols = cp === 9 ? 4 : wide ? 2 : 1;
-      const w = cols * charW;
+      const w = wide ? size : charW;
       if (x < acc + w * 0.5) return i;
       acc += w;
       i += step;
@@ -2164,14 +2417,14 @@ class Workspace extends View {
     return from <= to ? { from, to } : null;
   }
 
-  diffHit(tab, e, splitX, gw, hxL, hxR, charW, forcedSide = null) {
+  diffHit(tab, e, splitX, gw, hxL, hxR, charW, size, panel, forcedSide = null) {
     const local = e.local_position ?? (e.bounds
       ? { x: e.position.x - e.bounds.x, y: e.position.y - e.bounds.y } : null);
     if (!local) return null;
     const split = this.diffSplitEnabled();
     const list = split ? tab.pairs : tab.rows;
     if (!list?.length) return null;
-    const lx = local.x / zoomOf();
+    const lx = (e.bounds?.width > 0 && panel > 0) ? (local.x / e.bounds.width) * panel : (local.x / zoomOf());
     let ly = local.y / zoomOf(), scrollY = 0;
     try {
       const offY = Math.abs(this.diffScroll.offset()?.y ?? 0);
@@ -2188,7 +2441,7 @@ class Workspace extends View {
     const cellX = side === "right" ? lx - splitX : lx;
     const codeOffsetX = this.diffSplitEnabled() ? (4 + gw + 8) : (gw + 8);
     const shift = side === "right" ? hxR : hxL;
-    const col = this.colAtX(text, cellX, codeOffsetX, shift, charW);
+    const col = this.colAtX(text, cellX, codeOffsetX, shift, charW, size);
     return { rowIdx, side, text, col };
   }
 
@@ -2437,7 +2690,7 @@ class Workspace extends View {
       })
       .on_mouse_down("left", (e, cx) => {
         if (!this.findOpen) this.handle.focus();
-        const hit = this.diffHit(tab, e, splitX, gw, hxL, hxR, selCharW);
+        const hit = this.diffHit(tab, e, splitX, gw, hxL, hxR, selCharW, size, panel);
         if (!hit) return;
         const { rowIdx, side, text, col } = hit;
         if (e.click_count >= 3) {
@@ -2459,7 +2712,7 @@ class Workspace extends View {
       .on_mouse_move((e, cx) => {
         if (!this.diffDrag || this.diffDrag.tabKey !== tab.key) return;
         if (e.pressed_button !== "left") { this.diffDrag = null; return; }
-        const hit = this.diffHit(tab, e, splitX, gw, hxL, hxR, selCharW, this.diffDrag.side);
+        const hit = this.diffHit(tab, e, splitX, gw, hxL, hxR, selCharW, size, panel, this.diffDrag.side);
         if (!hit) return;
         tab.sel = { side: hit.side, anchor: tab.sel?.anchor ?? { row: hit.rowIdx, col: hit.col }, focus: { row: hit.rowIdx, col: hit.col } };
         cx.notify();
@@ -2533,6 +2786,33 @@ class Workspace extends View {
           .child(tab.readonly ? (tab.reading ? "Reading…" : "Reload") : tab.dirty ? "Save" : "Saved")));
   }
 
+  mdToolbar(tab, t, cx) {
+    if (tab.readonly) return null;
+    const item = (id, label, tip, fn) => div().id(id).px(6).py(1).rounded(4).text_size(10.5)
+      .text_color(t.muted).cursor_pointer().tooltip(tip)
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => fn(cx))
+      .child(label);
+    const sel = tab?.state ? tab.state.selected_range() : null;
+    const altHit = this.mdAltHeld && tab?.state && sel ? parseMarkdownLinkAt(tab.state.value() ?? "", sel.start) : null;
+    return h_flex().id("ws-md-bar").h(26).flex_none().px(8).gap(4).items_center()
+      .bg(t.chrome).border_b(1).border_color(t.border)
+      .child(item("ws-md-bold", "B", "Bold (**text**)", (cx) => this.runMarkdownFormat((txt, r) => toggleMarkdownWrap(txt, r, "**"), cx)))
+      .child(item("ws-md-italic", "I", "Italic (*text*)", (cx) => this.runMarkdownFormat((txt, r) => toggleMarkdownWrap(txt, r, "*"), cx)))
+      .child(item("ws-md-strike", "S", "Strikethrough (~~text~~)", (cx) => this.runMarkdownFormat((txt, r) => toggleMarkdownWrap(txt, r, "~~"), cx)))
+      .child(item("ws-md-code", "</>", "Inline Code (`code`)", (cx) => this.runMarkdownFormat((txt, r) => toggleMarkdownWrap(txt, r, "`"), cx)))
+      .child(item("ws-md-link", "Link", "Insert Link ([text](url))", (cx) => this.runMarkdownFormat((txt, r) => insertMarkdownLink(txt, r), cx)))
+      .child(item("ws-md-task", "☑ Task", "Toggle Task Checkbox (⌥C)", (cx) => this.runMarkdownFormat((txt, r) => toggleTaskCheckbox(txt, r), cx)))
+      .child(div().w(1).h(12).bg(t.border).mx(2))
+      .child(item("ws-md-follow", "Follow Link", "Follow Link / Jump to File at Cursor (F12 / ⌥Click)", (cx) => this.followLinkAtCursor(cx))
+        .when(this.mdAltHeld, (el) => el.bg(t.selected).text_color(t.accent)))
+      .child(div().flex_1())
+      .when(this.mdAltHeld, (el) => el.child(div().px(6).py(1).rounded(4).bg(t.selected).text_size(10).text_color(t.accent).max_w(260).truncate()
+        .child(altHit ? `⌥ Click → ${altHit.target}` : "⌥ Click link to jump")))
+      .when(!this.mdAltHeld, (el) => el.child(div().text_size(10).text_color(t.dim).child("Alt+Click: jump · Enter: auto-list · ⌘⇧V: preview")));
+  }
+
   fileBody(tab, t, size, mono) {
     if (tab.error) return div().p(14).text_size(12).text_color(t.ansi1).child(tab.error);
     if (tab.preview === "image") return v_flex().flex_1().min_h(0).items_center().justify_center().gap(8)
@@ -2544,6 +2824,7 @@ class Workspace extends View {
     if (renderedMd(tab)) {
       const mdText = String(tab.state.value() ?? "");
       let tv = TextView.markdown(`ws-md-${tab.key}`, mdText).selectable(true).scrollable(false).text_size(13.5)
+        .on_link_click((url, cx) => this.followMarkdownLink(tab, url, cx))
         .on_selection_change((sel, cx) => {
           const next = sel?.text && !sel.text.includes("\n") && sel.text.trim() ? sel.text : null;
           if (tab.mdSelText !== next) { tab.mdSelText = next; cx.notify(); }
@@ -2563,7 +2844,23 @@ class Workspace extends View {
         })
         .child(tv);
     }
-    return div().flex_1().min_w(0).min_h(0).overflow_hidden().p(4).child(Editor.new(tab.state).font_family(mono).text_size(size).size_full());
+    const ed = div().id("ws-md-editor-wrap").flex_1().min_w(0).min_h(0).overflow_hidden().p(4)
+      .when(isMarkdown(tab.path) && this.mdAltHeld, (el) => el.cursor_pointer())
+      .on_size_change((box) => { this.mdEditorBox = box; })
+      .on_mouse_up("left", (e, cx) => {
+        if (isMarkdown(tab.path) && e.modifiers?.alt && !e.modifiers?.platform && !e.modifiers?.control) {
+          this.mdAltHandledAt = Date.now();
+          cx.timer.after(10, (cx) => this.followLinkAtCursor(cx, { silent: true }));
+        }
+      })
+      .child(Editor.new(tab.state).font_family(mono).text_size(size).size_full());
+    if (isMarkdown(tab.path)) {
+      const bar = this.mdToolbar(tab, t);
+      return v_flex().flex_1().min_w(0).min_h(0)
+        .when(Boolean(bar), (e) => e.child(bar))
+        .child(ed);
+    }
+    return ed;
   }
 
   // The editor's own width in layout units, for a side-by-side diff to halve.
@@ -2664,6 +2961,14 @@ class Workspace extends View {
       .child(div().w(SPLIT).h_full().bg(dragging() ? t.accent : t.border).hover((s) => s.bg(t.accent)));
   }
 
+  syncMdAlt(modifiers, cx) {
+    const next = Boolean(modifiers?.alt && !modifiers?.platform && !modifiers?.control && !modifiers?.shift);
+    if (next === this.mdAltHeld) return;
+    this.mdAltHeld = next;
+    const tab = this.tab();
+    if (tab && tab.kind === "file" && isMarkdown(tab.path) && !renderedMd(tab)) cx.notify();
+  }
+
   render(cx) {
     const t = theme(), size = settings().font_size ?? 14, mono = settings().font_family ?? "JetBrains Mono";
     this.placeState(cx);
@@ -2675,7 +2980,20 @@ class Workspace extends View {
       : this.changesView(t, cx);
     return h_flex().id("ws").size_full().min_w(0).min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground)
       .track_focus(this.view === "search" ? this.searchHandle : this.handle)
-      .on_window_mouse_up("left", () => { this.diffDrag = null; })
+      .on_modifiers_changed((e, cx) => this.syncMdAlt(e.modifiers, cx))
+      .on_window_mouse_up("left", (e, cx) => {
+        this.diffDrag = null;
+        this.syncMdAlt(e.modifiers, cx);
+        if (e.modifiers?.alt && !e.modifiers?.platform && !e.modifiers?.control && Date.now() - (this.mdAltHandledAt ?? 0) > 80) {
+          const tab = this.tab(), box = this.mdEditorBox, pos = e.position;
+          if (tab && tab.kind === "file" && isMarkdown(tab.path) && !renderedMd(tab) && tab.state && box && pos) {
+            const z = zoomOf();
+            const inRaw = pos.x >= box.x && pos.x <= box.x + box.width && pos.y >= box.y && pos.y <= box.y + box.height;
+            const inScaled = pos.x * z >= box.x && pos.x * z <= box.x + box.width && pos.y * z >= box.y && pos.y * z <= box.y + box.height;
+            if (inRaw || inScaled) cx.timer.after(10, (cx) => this.followLinkAtCursor(cx, { silent: true }));
+          }
+        }
+      })
       // Esc closes the file's find widget even when the keyboard drifted back to the editor
       // (the widget's own handler stops propagation when it has focus, so no double close).
       .on_key_down((e, cx) => {
@@ -2728,6 +3046,14 @@ export default class WorkspaceMod extends View {
   // Reach the record without touching the window:
   //   herdr-app do mod.open --name ac-workspace  (the panel shows it), or
   //   python3 -c 'import json;print(json.load(open("shared.json"))["ac-workspace.error"])',
+  syncMdAlt(modifiers, cx) {
+    const next = Boolean(modifiers?.alt && !modifiers?.platform && !modifiers?.control && !modifiers?.shift);
+    if (next === this.mdAltHeld) return;
+    this.mdAltHeld = next;
+    const tab = this.tab();
+    if (tab && tab.kind === "file" && isMarkdown(tab.path) && !renderedMd(tab)) cx.notify();
+  }
+
   render(cx) {
     if (this.role) return this.role.render(cx);
     try { return this.workspace.render(cx); }

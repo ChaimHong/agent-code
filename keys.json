@@ -12,7 +12,13 @@
     "cmd-]": "agent.next",
     "cmd-[": "agent.prev",
     "cmd-shift-x": "ac-workspace.tab-pin",
-    "ctrl-shift-x": "ac-workspace.tab-pin"
+    "ctrl-shift-x": "ac-workspace.tab-pin",
+    "cmd-shift-v": "ac-workspace.md-toggle",
+    "ctrl-shift-v": "ac-workspace.md-toggle",
+    "alt-c": "ac-workspace.md-task",
+    "f12": "ac-workspace.md-follow-link",
+    "cmd-shift-o": "ac-workspace.md-outline",
+    "ctrl-shift-o": "ac-workspace.md-outline"
   },
   "layout:agent-code": {
     "cmd-p": "mod.open:ac-picker",

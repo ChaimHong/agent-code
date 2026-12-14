@@ -29,7 +29,7 @@ export function nextPinPlace(tabs) {
 }
 
 export function blank() {
-  return { view: "files", sidebar: SIDEBAR, split: true, diffSplit: DIFF_DEFAULT, historyHeight: null, folds: {}, changeTree: true, collapsedDirs: [], tabs: [], active: null, picked: null };
+  return { view: "files", sidebar: SIDEBAR, split: true, diffSplit: DIFF_DEFAULT, historyHeight: null, outlineHeight: null, folds: {}, changeTree: true, collapsedDirs: [], tabs: [], active: null, picked: null };
 }
 
 function clean(v) {
@@ -41,11 +41,12 @@ function clean(v) {
     split: v.split !== false,
     diffSplit: ratio >= DIFF_MIN && ratio <= DIFF_MAX ? ratio : DIFF_DEFAULT,
     historyHeight: Number(v.historyHeight) > 0 ? Number(v.historyHeight) : null,
+    outlineHeight: Number(v.outlineHeight) > 0 ? Number(v.outlineHeight) : null,
     folds: v.folds && typeof v.folds === "object" && !Array.isArray(v.folds) ? v.folds : {},
     // Changes as a tree of folders, and the folders folded in it (paths, as absolute ones).
     changeTree: v.changeTree !== false,
     collapsedDirs: Array.isArray(v.collapsedDirs) ? v.collapsedDirs.filter((p) => typeof p === "string") : [],
-    tabs: Array.isArray(v.tabs) ? v.tabs.filter((t) => t && typeof t.path === "string").map((t) => ({ ...t, state: null, text: null, saved: null, rows: null, pairs: null, stale: null, reading: false, dirty: false, overwriting: false, mdSelText: null, mdScanned: false, tokens: null, sel: null })) : [],
+    tabs: Array.isArray(v.tabs) ? v.tabs.filter((t) => t && typeof t.path === "string").map((t) => ({ ...t, state: null, text: null, saved: null, rows: null, pairs: null, stale: null, reading: false, dirty: false, overwriting: false, mdSelText: null, mdLastText: null, mdSuppressAuto: false, pendingJump: null, mdScanned: false, tokens: null, sel: null })) : [],
     active: typeof v.active === "string" ? v.active : null,
     picked: v.picked && typeof v.picked.cwd === "string"
       ? { cwd: v.picked.cwd, on: typeof v.picked.on === "string" ? v.picked.on : null } : null,
@@ -78,10 +79,11 @@ export function loadBucket(buckets, id) {
 export function saveBucket(buckets, id, state) {
   const tabs = (state.tabs ?? []).map(({ state: _state, text: _text, saved: _saved, rows: _rows, pairs: _pairs,
     stale: _stale, reading: _reading, dirty: _dirty, overwriting: _overwriting, mdSelText: _mdSelText,
+    mdLastText: _mdLastText, mdSuppressAuto: _mdSuppressAuto, pendingJump: _pendingJump,
     mdScanned: _mdScanned, tokens: _tokens, sel: _sel, jumped: _jumped, ...rest }) => rest);
   buckets.spaces[id] = {
     view: state.view, sidebar: state.sidebar, split: state.split, diffSplit: state.diffSplit,
-    historyHeight: state.historyHeight, folds: state.folds, changeTree: state.changeTree !== false,
+    historyHeight: state.historyHeight, outlineHeight: state.outlineHeight, folds: state.folds, changeTree: state.changeTree !== false,
     collapsedDirs: Array.isArray(state.collapsedDirs) ? state.collapsedDirs : [],
     tabs, active: state.active, picked: state.picked ?? null,
   };
