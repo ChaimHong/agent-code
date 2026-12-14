@@ -34,7 +34,7 @@ const VIEWS = [
 // the workspace's columns and sections, which can be dragged too.
 const SIDEBAR = 268, SIDEBAR_MIN = 140, SIDEBAR_MAX = 640, SPLIT = 1, DIFF_ROW = 19, TREE_ROW = 23, MAX_TEXT = 800000;
 // The share of the editor a side-by-side diff gives the old side, dragged between these bounds.
-const DIFF_DEFAULT = 0.5, DIFF_MIN = 0.18, DIFF_MAX = 0.82;
+const DIFF_DEFAULT = 0.5, DIFF_MIN = 0.18, DIFF_MAX = 0.82, DIFF_SPLIT_MIN_WIDTH = 760, DIFF_MAP_WIDTH = 12;
 
 // The Editor's languages that color something (the Files mod's set); anything else is plain.
 const LANGUAGES = {
@@ -139,7 +139,7 @@ class Workspace extends View {
       { keystroke: "cmd-f", action: "ac_workspace_find", context: "acEditor > Editor" },
       { keystroke: "ctrl-f", action: "ac_workspace_find", context: "acEditor > Editor" },
     ]);
-    this.commitInput = InputState.new({ placeholder: "Message (⌘Enter commits every change)" });
+    this.commitInput = InputState.new({ placeholder: "Message (⌘Enter commits what is staged)" });
     this.commitInput.on("submit", (_e, cx) => this.commit(cx));
     this.commitInput.on("change", (_e, cx) => cx.notify());
     // The graph column, drawn in this view's own frame: what it can't draw itself (a commit,
@@ -226,6 +226,15 @@ class Workspace extends View {
         else if (what === "diff") { try { this.openDiff(JSON.parse(arg), cx); } catch { /* a malformed press */ } }
         else if (what === "fileevent") { try { this.fileEvent(JSON.parse(arg), cx); } catch { /* a malformed press */ } }
         else if (what === "filedelete") { try { this.deleteEntry(JSON.parse(arg), cx); } catch { /* a malformed press */ } }
+        else if (what === "git-file") {
+          try {
+            const v = JSON.parse(arg);
+            const entries = v.entries ?? (v.file ? [{ ...v.file, side: v.file.side ?? "worktree" }] : []);
+            if (v.action === "stage") this.stageEntries(entries, cx);
+            else if (v.action === "unstage") this.unstageEntries(entries, cx);
+            else if (v.action === "discard-confirmed") this.discardEntries(entries, cx);
+          } catch { /* a malformed press */ }
+        }
         else continue;
         cx.notify();
       }
@@ -253,8 +262,6 @@ class Workspace extends View {
     this.keep();
     for (const tab of this.tabs) this.closeState(tab);
     this.space = spaceId();
-    // Services belong to the space, as its tabs do: the new one brings its own list back.
-    this.services?.enter(this.space, cx);
     const saved = this.adopt(this.space);
     this.view = saved.view; this.sidebar = saved.sidebar; this.split = saved.split; this.folds = saved.folds;
     this.changeTree = saved.changeTree !== false; this.collapsedDirs = new Set(saved.collapsedDirs);
@@ -740,7 +747,7 @@ class Workspace extends View {
         let read;
         if (tab.kind !== "diff") return;
         if (tab.commit) read = await git.commitDiff(tab.root, tab.on, tab.commit, tab.path);
-        else read = await git.worktreeDiff(tab.root, tab.on, tab.file, tab.hasHead);
+        else read = await git.worktreeDiff(tab.root, tab.on, tab.file, tab.hasHead, tab.side ?? null);
         if (!this.tabs.includes(tab)) return;
         const shape = git.shapeDiff(read.lines);
         tab.rows = shape.rows; tab.pairs = shape.pairs; tab.width = shape.widest; tab.longest = shape.longest;
@@ -767,12 +774,15 @@ class Workspace extends View {
 
   openDiff(spec, cx) {
     if (!spec.root) { this.note = "Not a Git repository yet: no diff to show."; return; }
-    const key = `diff:${spec.on ?? ""}:${spec.path}:${spec.commit?.hash ?? "work"}`;
+    // The staged and the unstaged view of one file are different diffs: the tab key carries the
+    // side so pressing the row under either group opens (or reuses) that group's own tab.
+    const side = spec.side ?? null;
+    const key = `diff:${spec.on ?? ""}:${spec.path}:${spec.commit?.hash ?? "work"}:${side ?? "head"}`;
     const had = this.tabs.find((t) => t.key === key);
     if (had) { this.pickTab(key, cx); return; }
-    const tab = { kind: "diff", key, path: spec.path, root: spec.root, on: spec.on, commit: spec.commit,
+    const tab = { kind: "diff", key, path: spec.path, root: spec.root, on: spec.on, commit: spec.commit, side,
       uncommitted: spec.uncommitted, hasHead: this.hasHead, status: spec.status, subject: spec.subject, short: spec.short,
-      source: spec.commit ? `commit ${spec.short}` : "uncommitted", file: spec.file ?? { path: spec.path, status: spec.status, untracked: spec.untracked, binary: spec.binary },
+      source: spec.commit ? `commit ${spec.short}` : side === "index" ? "staged" : "uncommitted", file: spec.file ?? { path: spec.path, status: spec.status, untracked: spec.untracked, binary: spec.binary },
       rows: null, pairs: null };
     this.tabs = [...this.tabs, tab];
     this.active = key;
@@ -825,14 +835,20 @@ class Workspace extends View {
   async commit(cx) {
     const message = this.commitInput.value().trim(), root = this.root, on = this.repoPlace().on;
     if (!message || !root || this.busy) return;
+    // With something staged, the commit takes exactly the index — the Staged Changes group —
+    // as VS Code does. With nothing staged there is no index to honour, so every change goes
+    // in (the box's own promise: it commits every change).
+    const staged = (this.changes ?? []).some((f) => f.indexStatus !== null);
     this.busy = "Committing…";
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        for (const args of [["add", "-A"], ["commit", "-m", message]]) {
-          const r = await exec("git", args, { cwd: root, on });
-          if (r.code !== 0) throw new Error(gitError(r));
+        if (!staged) {
+          const added = await exec("git", ["add", "-A"], { cwd: root, on });
+          if (added.code !== 0) throw new Error(gitError(added));
         }
+        const r = await exec("git", ["commit", "-m", message], { cwd: root, on });
+        if (r.code !== 0) throw new Error(gitError(r));
         this.commitInput.set_value("");
         notify({ title: "Committed", body: message, level: "success", timeout: 2500 });
         // The history column reads again (its change stamp), and this view's own files after it.
@@ -1457,7 +1473,7 @@ class Workspace extends View {
   // in the same column. Changes and History each fold, and the line between them is dragged to
   // give one more room than the other; both scroll when their contents don't fit.
   changesView(t, cx) {
-    const files = this.changes ?? [], add = files.reduce((n, f) => n + f.add, 0), del = files.reduce((n, f) => n + f.del, 0);
+    const files = this.changes ?? [];
     // Pull and Push belong to a repository, so each row of the list carries its own, and the
     // one refresh on the Repositories heading reads the list and the Changes under it.
     const head = this.sidebarHead(t, "Source control", null);
@@ -1473,14 +1489,39 @@ class Workspace extends View {
         .child(div().flex_1())
         .when(Boolean(extra), (e) => e.child(extra));
     };
+
+    // Source control lists two groups, as VS Code does: what is in the index ("staged", a
+    // commit would take it) and what is only in the folder ("unstaged"). Each group's rows
+    // carry only that side's actions — a staged row unstages, an unstaged row stages — so
+    // the same file can sit in both groups with its own edits counted on each side.
+    const stagedEntries = [], unstagedEntries = [];
+    for (const f of files) {
+      if (f.indexStatus !== null) stagedEntries.push({ ...f, side: "index", status: f.indexStatus, ...(f.index ?? {}) });
+      if (f.worktreeStatus !== null) unstagedEntries.push({ ...f, side: "worktree", status: f.worktreeStatus, ...(f.worktree ?? {}) });
+    }
+
+    const statusColorOf = (s) => this.statusColor(s, t);
+    const rowKey = (e) => `${e.side}:${e.path}`;
+
+    // A row's own buttons, by the side it belongs to. An index row unstages (removing the
+    // change from the index, the folder untouched); a worktree row stages it, and either side
+    // can be discarded. `prefix` sets the group so a file listed twice keeps distinct ids.
+    const rowActions = (e2, group) => {
+      const id = `ws-${group}-${e2.path}`;
+      // The order the screenshot's row has: discard first, then the stage/unstage toggle.
+      return h_flex().flex_none().gap(2).items_center()
+        .child(this.iconButton(`${id}-discard`, "discard", e2.side === "index" ? "Discard staged change…" : "Discard change…", (_e, cx) => { cx.stop_propagation(); this.confirmDiscard(e2); }))
+        .when(e2.side === "index", (el) => el.child(this.iconButton(`${id}-unstage`, "minus", "Unstage", (_e, cx) => { cx.stop_propagation(); this.unstageEntry(e2, cx); })))
+        .when(e2.side === "worktree", (el) => el.child(this.iconButton(`${id}-stage`, "plus", "Stage change", (_e, cx) => { cx.stop_propagation(); this.stageEntry(e2, cx); })));
+    };
+
     const row = (f) => {
       const parts = f.path.split("/"), name = parts.pop();
       // R (renamed) reads like VS Code's: the new path with the old one under it, and no
       // +0 -0 counts (a pure rename has none to show).
       const moved = f.status === "R" && f.from;
-      const color = f.status === "A" ? t.ansi2 : f.status === "D" || f.status === "U" ? t.ansi1
-        : f.status === "R" ? t.accent : t.blocked;
-      return h_flex().id(`ws-c-${f.path}`).h(moved ? 30 : 23).flex_none().px(10).gap(6).items_center().cursor_pointer()
+      const color = statusColorOf(f.status);
+      return h_flex().id(`ws-c-${rowKey(f)}`).h(moved ? 30 : 23).flex_none().px(10).gap(6).items_center().cursor_pointer()
         .when(this.selected === f.path, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
         .on_click((_e, cx) => this.openWorktreeDiff(f, cx))
         .child(div().w(11).flex_none().text_size(10.5).text_color(color).child(f.status))
@@ -1489,14 +1530,15 @@ class Workspace extends View {
             .child(div().min_w(0).truncate().text_size(11.5).text_color(t.foreground).child(name)))
           .when(Boolean(moved), (el) => el.child(div().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(f.from))))
         .when(f.add > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi2).child(`+${f.add}`)))
-        .when(f.del > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi1).child(`-${f.del}`)));
+        .when(f.del > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi1).child(`-${f.del}`)))
+        .when(!this.busy, (e) => e.child(rowActions(f, f.side === "index" ? "staged" : "unstaged")));
     };
     // A file row of the tree: folded under its folders, so it shows its name alone and the
     // folder it lives in is the row above it. The status letter sits at the right, as VS
     // Code's tree does.
-    const treeFileRow = (r) => {
-      const f = r.change, moved = f.status === "R" && f.from;
-      return h_flex().id(`ws-c-${f.path}`).h(moved ? 30 : 23).flex_none().pl(10 + r.depth * 14).pr(10).gap(5).items_center().cursor_pointer()
+    const treeFileRow = (r, group, side) => {
+      const f = { ...r.change, side }, moved = f.status === "R" && f.from;
+      return h_flex().id(`ws-c-${rowKey(f)}`).h(moved ? 30 : 23).flex_none().pl(10 + r.depth * 14).pr(10).gap(5).items_center().cursor_pointer()
         .when(this.selected === f.path, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
         .on_click((_e, cx) => this.openWorktreeDiff(f, cx))
         .child(div().w(10).flex_none())
@@ -1507,16 +1549,18 @@ class Workspace extends View {
           .when(Boolean(moved), (el) => el.child(div().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(f.from))))
         .when(f.add > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi2).child(`+${f.add}`)))
         .when(f.del > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi1).child(`-${f.del}`)))
-        .child(div().w(11).flex_none().text_right().text_size(10.5).text_color(this.statusColor(f.status, t)).child(f.status));
+        .when(!this.busy, (e) => e.child(rowActions(f, group)))
+        .child(div().w(11).flex_none().text_right().text_size(10.5).text_color(statusColorOf(f.status)).child(f.status));
     };
     // A folder row: folded, it still counts what is under it and says what kind of change it
     // holds, so a collapsed folder reads as a summary instead of a heading with no content.
-    // The status cell keeps its width when a folder's files are of mixed kinds and it says
-    // nothing, so its counts stay in the column the rows above and below use.
-    const dirRow = (r) => {
-      return h_flex().id(`ws-d-${r.path}`).h(23).flex_none().pl(10 + r.depth * 14).pr(10).gap(5).items_center().cursor_pointer()
+    // Its buttons act on every change under it, which is what makes a whole folder one press.
+    const dirRow = (r, group, side, entries) => {
+      const under = entries.filter((e2) => e2.path === r.path || e2.path.startsWith(r.path + "/"));
+      const id = `ws-${group}-dir-${r.path}`;
+      return h_flex().id(id).h(23).flex_none().pl(10 + r.depth * 14).pr(10).gap(5).items_center().cursor_pointer()
         .hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => this.toggleChangeDir(r.path, cx))
+        .on_click((_e, cx) => this.toggleChangeDir(`${group}:${r.path}`, cx))
         .child(svg(ICON(`chevron-${r.open ? "down" : "right"}`)).size(10).flex_none().text_color(t.dim))
         .child(svg(ICON(r.open ? "folder-open" : "folder")).size(12).flex_none().text_color(t.muted))
         .child(div().min_w(0).truncate().text_size(11.5).text_color(t.foreground).child(r.name))
@@ -1524,14 +1568,23 @@ class Workspace extends View {
         .child(div().flex_1())
         .when(r.add > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi2).child(`+${r.add}`)))
         .when(r.del > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi1).child(`-${r.del}`)))
+        .when(!this.busy && under.length, (e) => e.child(h_flex().flex_none().gap(2).items_center()
+          .child(this.iconButton(`${id}-discard`, "discard", `Discard ${under.length} in this folder…`, (_e, cx) => { cx.stop_propagation(); this.confirmDiscardEntries(under); }))
+          .when(side === "index", (el) => el.child(this.iconButton(`${id}-unstage`, "minus", `Unstage ${under.length} in this folder`, (_e, cx) => { cx.stop_propagation(); this.unstageEntries(under, cx); })))
+          .when(side === "worktree", (el) => el.child(this.iconButton(`${id}-stage`, "plus", `Stage ${under.length} in this folder`, (_e, cx) => { cx.stop_propagation(); this.stageEntries(under, cx); })))))
         .child(div().w(11).flex_none().text_right().text_size(10.5)
-          .text_color(r.status ? this.statusColor(r.status, t) : t.dim).child(r.status ?? ""));
+          .text_color(r.status ? statusColorOf(r.status) : t.dim).child(r.status ?? ""));
     };
-    // Tree or flat: the tree folds a folder away, and the two buttons in the heading say which
-    // one is showing. The choice is per space, kept with the rest of the panel's layout.
-    const changedRows = this.changeTree
-      ? changedTree(this.root, files, this.collapsedDirs).map((r) => r.dir ? dirRow(r) : treeFileRow(r))
-      : files.map(row);
+
+    // One group's rows: flat rows, or the same changes folded into folders. The tree's own
+    // collapsed set is per group, so folding a folder in one group leaves the other open.
+    const groupRows = (entries, group, side) => {
+      if (!entries.length) return [];
+      if (!this.changeTree) return entries.map(row);
+      const collapsed = new Set([...(this.collapsedDirs ?? [])].filter((p) => p.startsWith(group + ":")).map((p) => p.slice(group.length + 1)));
+      return changedTree(this.root, entries, collapsed).map((r) => r.dir ? dirRow(r, group, side, entries) : treeFileRow(r, group, side));
+    };
+
     const treeToggle = (tree, icon, label) => div().id(`ws-changes-${tree ? "tree" : "flat"}`).size(18).flex_none()
       .flex().items_center().justify_center().rounded(4).cursor_pointer()
       .when(this.changeTree === tree, (e) => e.bg(t.selected))
@@ -1544,11 +1597,31 @@ class Workspace extends View {
         this.changeTree = tree; this.keep(); cx.notify();
       }).child(svg(ICON(icon)).size(12));
     const counts = h_flex().flex_none().gap(6).items_center()
-      .when(add + del > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi2).child(`+${add}`))
-        .child(div().text_size(10.5).text_color(t.ansi1).child(`-${del}`)))
-      .when(files.length > 0, (e) => e
+      .when(Boolean(files.length), (e) => e
         .child(treeToggle(true, "list-tree", "Show files as a tree"))
         .child(treeToggle(false, "list-flat", "Show every changed file in one list")));
+
+    // A group's heading: its own fold, its count, and the whole group in one press (stage or
+    // unstage everything under it), as VS Code's group header does.
+    const groupHead = (id, title, entries, side) => {
+      const open = fold(id);
+      const all = entries.length;
+      const id2 = `ws-group-${id}`;
+      return h_flex().id(id2).h(24).flex_none().px(10).gap(5).items_center().cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => { this.folds = { ...(this.folds ?? {}), [id]: !open }; this.keep(); cx.notify(); })
+        .child(svg(ICON(`chevron-${open ? "down" : "right"}`)).size(10).flex_none().text_color(t.dim))
+        .child(div().text_size(11).font_semibold().text_color(t.muted).child(`${title}  ${all}`))
+        .child(div().flex_1())
+        .when(!this.busy && all > 0, (e) => e.child(h_flex().flex_none().gap(2).items_center()
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .child(this.iconButton(`${id2}-discard`, "discard", `Discard all ${all} changes…`, (_e, cx) => { cx.stop_propagation(); this.confirmDiscardEntries(entries); }))
+          .when(side === "index", (el) => el.child(this.iconButton(`${id2}-unstage`, "minus", `Unstage all ${all}`, (_e, cx) => { cx.stop_propagation(); this.unstageEntries(entries, cx); })))
+          .when(side === "worktree", (el) => el.child(this.iconButton(`${id2}-stage`, "plus", `Stage all ${all}`, (_e, cx) => { cx.stop_propagation(); this.stageEntries(entries, cx); })))));
+    };
+
+    const groupBody = (entries, group, side) => v_flex().flex_none().children(groupRows(entries, group, side));
+
     const changesOpen = fold("changes"), historyOpen = fold("history");
     const commitBox = h_flex().flex_none().p(8).gap(6).border_b(1).border_color(t.border)
       .child(div().id("ws-commit").flex_1().min_w(0).h(30).px(8).flex().items_center().rounded(6).border_1().border_color(t.input)
@@ -1559,16 +1632,20 @@ class Workspace extends View {
         .text_size(11.5).cursor_pointer().on_click((_e, cx) => this.commit(cx))
         .child(this.busy === "Committing…" ? "…" : "Commit"));
     const changesBody = v_flex().flex_1().min_h(0).relative()
-      .child(v_flex().id("ws-changes").absolute().inset_0().overflow_y_scroll().py(2).children(changedRows)
+      .child(v_flex().id("ws-changes").absolute().inset_0().overflow_y_scroll().py(2)
+        // Staged first, then what is still only in the folder — the order a commit reads in.
+        .when(Boolean(files.length), (e) => e
+          .child(groupHead("staged", "Staged Changes", stagedEntries, "index"))
+          .when(fold("staged"), (el) => el.child(groupBody(stagedEntries, "staged", "index")))
+          .child(groupHead("unstaged", "Changes", unstagedEntries, "worktree"))
+          .when(fold("unstaged"), (el) => el.child(groupBody(unstagedEntries, "unstaged", "worktree"))))
         .when(!files.length, (e) => e.child(div().p(10).text_size(11).text_color(t.dim)
           .child(this.error ?? (this.ready ? "No changes. Everything is committed." : "Reading…"))))
         .when(this.limited, (e) => e.child(div().px(8).py(3).text_size(10.5).text_color(t.dim).child("Showing the first 1,000 changed files")))
         .when(Boolean(this.note), (e) => e.child(div().px(8).py(3).text_size(10.5).text_color(t.ansi1).child(this.note))))
       .child(Scrollbar.vertical("ws-changes").absolute().inset_0());
-    // The two sections share the sidebar's height: each list gets the room the drag leaves it
+
     const openRepoList = this.folds?.repos !== false;
-    // and scrolls when its rows don't fit. History keeps a small floor (toolbar and a few rows);
-    // Changes can fold down to its heading. When either is folded, the other takes all the room.
     const room = Math.max(90, (this.columnHeight ?? 600) - 34 - 46 - 24 - 24 - (SPLIT + 1)
       - (openRepoList ? 30 + Math.min(160, (this.repos?.length ?? 0) * 23 + 4) + (this.picked ? 23 : 0) : 0));
     const clampHistory = (h) => Math.round(Math.max(120, Math.min(Math.max(120, room - 24), h)));
@@ -1577,7 +1654,6 @@ class Workspace extends View {
       .child(repoList)
       .when(changesOpen, (e) => e
         .child(commitBox)
-        .child(bar("changes", `Changes${files.length ? `  ${files.length}` : ""}`, counts))
         .child(changesBody))
       .when(!changesOpen, (e) => e.child(commitBox).child(bar("changes", `Changes${files.length ? `  ${files.length}` : ""}`, counts)))
       // Horizontal hairline: dragged down to give Changes more room, up for History.
@@ -1593,11 +1669,114 @@ class Workspace extends View {
         : v_flex().flex_1().min_h(0).overflow_hidden().child(this.graph.pane(t, settings().font_family ?? "JetBrains Mono", cx))));
   }
 
+  // ---- Source control's per-entry actions
+
+  // An entry carries `side`: "index" (in the index, a commit would take it) or "worktree"
+  // (only in the folder). The two sides act differently: staging adds to the index, unstaging
+  // takes the path out of it and leaves the folder alone, and discarding throws one side away.
+  // `from` is a rename's old path and travels with every command so Git sees both halves.
+  entryPaths(entries) {
+    const out = [];
+    for (const e of entries ?? []) {
+      const paths = [e.path];
+      if (e.from && e.from !== e.path) paths.push(e.from);
+      for (const p of paths) if (p && !out.includes(p)) out.push(p);
+    }
+    return out;
+  }
+
+  // One git call for a whole set of entries, so staging a folder is one command, not N.
+  gitEntryCommand(args, entries, label, verb, cx) {
+    if (!entries?.length || !this.root || this.busy) return;
+    const root = this.root, on = this.repoPlace().on ?? null, paths = this.entryPaths(entries);
+    if (!paths.length) return;
+    this.busy = `${label} ${paths.length === 1 ? nameOf(paths[0]) : `${paths.length} files`}…`;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("git", [...args, "--", ...paths], { cwd: root, on });
+        if (r.code !== 0) throw new Error(gitError(r));
+        this.refresh(cx, true);
+      } catch (e) { this.note = `${verb} failed: ${String(e?.message ?? e)}`; }
+      finally { this.busy = ""; cx.notify(); }
+    });
+  }
+
+  stageEntry(entry, cx) { this.stageEntries([entry], cx); }
+  stageEntries(entries, cx) { this.gitEntryCommand(["add", "-A"], entries, "Staging", "Stage", cx); }
+
+  unstageEntry(entry, cx) { this.unstageEntries([entry], cx); }
+  unstageEntries(entries, cx) {
+    // Before the first commit there is nothing to reset to: `rm --cached` is the same thing.
+    if (!this.hasHead) return this.gitEntryCommand(["rm", "--cached", "-r", "-q"], entries, "Unstaging", "Unstage", cx);
+    this.gitEntryCommand(["reset", "-q", "HEAD"], entries, "Unstaging", "Unstage", cx);
+  }
+
+  // Discarding a staged entry only drops it from the index (the folder keeps the text);
+  // discarding an unstaged one restores the file from the index — or from HEAD before there
+  // is an index — and deletes it when it was never tracked at all.
+  discardEntry(entry, cx) { this.discardEntries([entry], cx); }
+  discardEntries(entries, cx) {
+    if (!entries?.length || !this.root || this.busy) return;
+    const root = this.root, on = this.repoPlace().on ?? null;
+    const label = entries.length === 1 ? nameOf(entries[0].path) : `${entries.length} files`;
+    this.busy = `Discarding ${label}…`;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const staged = entries.filter((e) => e.side === "index"), unstaged = entries.filter((e) => e.side === "worktree");
+        if (staged.length) {
+          const args = this.hasHead ? ["reset", "-q", "HEAD"] : ["rm", "--cached", "-r", "-q"];
+          const r = await exec("git", [...args, "--", ...this.entryPaths(staged)], { cwd: root, on });
+          if (r.code !== 0) throw new Error(gitError(r));
+        }
+        // Untracked files have nothing to restore from: Git removes them from the folder.
+        const untracked = unstaged.filter((e) => e.status === "A" && (e.fresh || !this.hasHead));
+        const tracked = unstaged.filter((e) => !untracked.includes(e));
+        if (untracked.length) {
+          const r = await exec("git", ["clean", "-f", "-d", "-q", "--", ...this.entryPaths(untracked)], { cwd: root, on });
+          if (r.code !== 0) throw new Error(gitError(r));
+        }
+        if (tracked.length) {
+          const r = await exec("git", ["restore", "--worktree", "--", ...this.entryPaths(tracked)], { cwd: root, on });
+          if (r.code !== 0) throw new Error(gitError(r));
+        }
+        this.refresh(cx, true);
+      } catch (e) { this.note = `Discard failed: ${String(e?.message ?? e)}`; }
+      finally { this.busy = ""; cx.notify(); }
+    });
+  }
+
+  // A discard is not undoable, so it asks first — one file or a whole folder alike.
+  confirmDiscardEntries(entries) {
+    if (!entries?.length) return;
+    const one = entries.length === 1, e = entries[0];
+    const removes = entries.filter((x) => x.side === "worktree" && x.status === "A");
+    const detail = one
+      ? e.side === "index"
+        ? "This takes the change out of the index. The file in the folder stays as it is."
+        : removes.length ? "This permanently deletes the untracked file from disk." : "This restores the file from the index, throwing its edits away."
+      : removes.length === entries.length
+        ? `This permanently deletes ${entries.length} untracked files from disk.`
+        : `This throws away the changes of ${entries.length} files.${removes.length ? ` ${removes.length} untracked of them are deleted from disk.` : ""}`;
+    openOverlay({ mod: "confirm", kind: "dialog", width: 430, height: 200, props: {
+      title: one ? (e.side === "index" ? `Unstage and discard ${nameOf(e.path)}?` : `Discard changes to ${nameOf(e.path)}?`) : `Discard ${entries.length} changes?`,
+      detail,
+      command: { name: `ac-workspace.git-file:${JSON.stringify({ action: "discard-confirmed", entries })}` },
+    } });
+  }
+
+  // Kept for the old single-entry call shape.
+  confirmDiscard(file) { this.confirmDiscardEntries([file.side ? file : { ...file, side: "worktree" }]); }
+
+  // A changed file's stage and discard actions act on the repository currently shown here.
   openWorktreeDiff(f, cx) {
     if (!this.root) return;
     this.selected = f.path;
-    this.openDiff({ root: this.root, on: this.repoPlace().on, path: f.path, file: f, status: f.status,
-      subject: "Uncommitted changes", short: "work" }, cx);
+    // `side` is the group the row sits under, and it picks which diff the tab shows: the
+    // index's (HEAD → index) or the folder's (index → working tree).
+    this.openDiff({ root: this.root, on: this.repoPlace().on, path: f.path, file: f, status: f.status, side: f.side ?? null,
+      subject: f.side === "index" ? "Staged changes" : "Uncommitted changes", short: "work" }, cx);
   }
 
   // A folder in the changes tree, folded or opened again. A folded folder stays in the saved
@@ -1692,8 +1871,12 @@ class Workspace extends View {
     return text.trim() ? text : null;
   }
 
+  diffSplitEnabled() {
+    return Boolean(this.split && (this.editorWidth ?? 600) >= DIFF_SPLIT_MIN_WIDTH);
+  }
+
   diffLineAt(tab, rowIdx, side) {
-    if (this.split) {
+    if (this.diffSplitEnabled()) {
       const r = tab.pairs?.[rowIdx];
       return !r || r.kind === "@" ? null : (side === "left" ? r.left : r.right) ?? null;
     }
@@ -1750,7 +1933,8 @@ class Workspace extends View {
     const local = e.local_position ?? (e.bounds
       ? { x: e.position.x - e.bounds.x, y: e.position.y - e.bounds.y } : null);
     if (!local) return null;
-    const list = this.split ? tab.pairs : tab.rows;
+    const split = this.diffSplitEnabled();
+    const list = split ? tab.pairs : tab.rows;
     if (!list?.length) return null;
     const lx = local.x / zoomOf();
     let ly = local.y / zoomOf(), scrollY = 0;
@@ -1763,11 +1947,11 @@ class Workspace extends View {
       if (e.bounds?.height > 0 && viewH > 0) ly = (local.y / e.bounds.height) * (viewH * scale);
     } catch {}
     const rowIdx = Math.max(0, Math.min(list.length - 1, Math.floor((ly + scrollY) / DIFF_ROW)));
-    const side = forcedSide ?? (this.split ? (lx >= splitX ? "right" : "left") : "unified");
+    const side = forcedSide ?? (this.diffSplitEnabled() ? (lx >= splitX ? "right" : "left") : "unified");
     const line = this.diffLineAt(tab, rowIdx, side);
     const text = line?.text ?? "";
     const cellX = side === "right" ? lx - splitX : lx;
-    const codeOffsetX = this.split ? (4 + gw + 8) : (gw + 8);
+    const codeOffsetX = this.diffSplitEnabled() ? (4 + gw + 8) : (gw + 8);
     const shift = side === "right" ? hxR : hxL;
     const col = this.colAtX(text, cellX, codeOffsetX, shift, charW);
     return { rowIdx, side, text, col };
@@ -1795,9 +1979,10 @@ class Workspace extends View {
   selectAllDiff(cx) {
     const tab = this.tab();
     if (!tab || tab.kind !== "diff") return false;
-    const list = this.split ? tab.pairs : tab.rows;
+    const split = this.diffSplitEnabled();
+    const list = split ? tab.pairs : tab.rows;
     if (!list?.length) return false;
-    const side = this.split ? (tab.sel?.side === "left" ? "left" : "right") : "unified";
+    const side = split ? (tab.sel?.side === "left" ? "left" : "right") : "unified";
     let first = -1, last = -1, lastLen = 0;
     for (let i = 0; i < list.length; i++) {
       const line = this.diffLineAt(tab, i, side);
@@ -1825,7 +2010,7 @@ class Workspace extends View {
     const sel = this.selRangeForRow(tab, rowIdx, "unified", (text ?? "").length);
     const matches = matchLine && text ? matchLine(text) : null;
     return h_flex().w(clipW).h(DIFF_ROW).flex_none().gap(8).overflow_hidden()
-      .when(kind === "+", (e) => e.bg(t.ansi2 + "18")).when(kind === "-", (e) => e.bg(t.ansi1 + "18"))
+      .when(kind === "+", (e) => e.bg(t.ansi2 + "45")).when(kind === "-", (e) => e.bg(t.ansi1 + "45"))
       .child(div().w(gw).flex_none().text_right().text_color(t.dim).child(number === undefined ? "" : String(number)))
       .child(div().flex_none().ml(-shift).child(this.codeSpans(row, family, t, sel, matches)));
   }
@@ -1850,9 +2035,9 @@ class Workspace extends View {
     if (row.kind === "@") return div().w(leftW + rightW).px(10).h(DIFF_ROW).flex_none().truncate().bg(t.raised).text_color(t.dim).child(row.text);
     const removed = row.left?.kind === "-", added = row.right?.kind === "+", width = this.gutterWidth(gutter, size);
     return h_flex().w(leftW + rightW).h(DIFF_ROW).flex_none()
-      .child(div().w(leftW).flex_none().h_full().px(4).when(removed, (e) => e.bg(t.ansi1 + "20")).child(this.sideCell(tab, rowIdx, "left", row.left, t, width, family, leftShift, matchLine)))
+      .child(div().w(leftW).flex_none().h_full().px(4).when(removed, (e) => e.bg(t.ansi1 + "45")).child(this.sideCell(tab, rowIdx, "left", row.left, t, width, family, leftShift, matchLine)))
       .child(div().w(rightW).flex_none().h_full().px(4)
-        .when(added, (e) => e.bg(t.ansi2 + "20")).child(this.sideCell(tab, rowIdx, "right", row.right, t, width, family, rightShift, matchLine)));
+        .when(added, (e) => e.bg(t.ansi2 + "45")).child(this.sideCell(tab, rowIdx, "right", row.right, t, width, family, rightShift, matchLine)));
   }
 
   // A horizontal scrollbar for one side. Both sides share one progress (0..1), so a wheel
@@ -1883,6 +2068,51 @@ class Workspace extends View {
     cx.notify();
   }
 
+  diffMap(tab, list, t) {
+    const height = Math.max(1, this.diffViewportHeight ?? 1);
+    const changed = (row) => {
+      if (row.kind === "pair") return [row.left, row.right].filter(Boolean);
+      return [row];
+    };
+    const totalRows = Math.max(list.length, height / DIFF_ROW);
+    // Collapse rows into one mark per map pixel: a large generated diff must not create
+    // hundreds of thousands of native elements just to paint the overview ruler.
+    const bins = new Array(Math.ceil(height)).fill(0);
+    for (let i = 0; i < list.length; i++) {
+      const lines = changed(list[i]);
+      const removed = lines.some((line) => line.kind === "-");
+      const added = lines.some((line) => line.kind === "+");
+      if (!removed && !added) continue;
+      const bin = Math.min(bins.length - 1, Math.floor(i / totalRows * bins.length));
+      bins[bin] |= (removed ? 1 : 0) | (added ? 2 : 0);
+    }
+    const half = Math.floor(DIFF_MAP_WIDTH / 2);
+    const marks = bins.flatMap((mask, top) => {
+      if (!mask) return [];
+      if (mask === 3) {
+        return [
+          div().absolute().top(top).left(0).w(half).h(4).bg(t.ansi1),
+          div().absolute().top(top).left(half).w(DIFF_MAP_WIDTH - half).h(4).bg(t.ansi2),
+        ];
+      }
+      return [div().absolute().top(top).left(0).w_full().h(4).bg(mask === 1 ? t.ansi1 : t.ansi2)];
+    });
+    const jump = (e, cx) => {
+      const local = e.local_position ?? (e.bounds
+        ? { x: e.position.x - e.bounds.x, y: e.position.y - e.bounds.y } : null);
+      if (!local || !list.length) return;
+      const row = Math.max(0, Math.min(list.length - 1, Math.floor((local.y / zoomOf()) / height * totalRows)));
+      this.diffScroll.scroll_to_item(row, "center");
+      cx.notify();
+    };
+    return div().id(`ws-diff-map-${tab.key}`).absolute().top(0).bottom(0).right(0).w(DIFF_MAP_WIDTH)
+      .bg(t.chrome).border_l(1).border_color(t.border).cursor_pointer()
+      .tooltip("Changes in this file · click to jump")
+      .on_mouse_down("left", (e, cx) => { jump(e, cx); cx.stop_propagation(); })
+      .on_mouse_move((e, cx) => { if (e.pressed_button === "left") { jump(e, cx); cx.stop_propagation(); } })
+      .children(marks);
+  }
+
   diffBody(tab, t, size, mono, cx) {
     if (tab.error) return div().p(14).text_size(12).text_color(t.ansi1).child(tab.error);
     if (tab.rows === null) return div().p(14).text_size(12).text_color(t.dim).child("Reading the diff…");
@@ -1900,7 +2130,8 @@ class Workspace extends View {
       }
       tab.mdScanned = true;
     }
-    const list = this.split ? tab.pairs : rows;
+    const split = this.diffSplitEnabled();
+    const list = split ? tab.pairs : rows;
     // A whole-file diff buries the first edit deep in the file. The same pattern the tab strip
     // uses: call scroll_to_item from render and again from the list's size signal with a notify,
     // because the handle only binds to the list after the first layout. Mark the tab only after
@@ -1929,11 +2160,11 @@ class Workspace extends View {
     // converts that progress to its own pixel shift, so the wider side travels further.
     const charW = size * 0.62, gw = this.gutterWidth(gutter, size), panel = this.editorWidth ?? 600;
     const splitX = Math.round(panel * this.diffSplit);
-    const leftW = this.split ? splitX : panel, rightW = this.split ? panel - splitX : 0;
+    const leftW = split ? splitX : panel, rightW = split ? panel - splitX : 0;
     const leftContent = Math.max(0, gw + 8 + (tab.leftWidest ?? tab.width ?? 0) * charW + 8);
     const rightContent = Math.max(0, gw + 8 + (tab.rightWidest ?? tab.width ?? 0) * charW + 8);
     const unifiedContent = Math.max(0, gw + 8 + (tab.longest ?? tab.width ?? 0) * charW + 8);
-    const leftMax = Math.max(0, (this.split ? leftContent : unifiedContent) - leftW);
+    const leftMax = Math.max(0, (split ? leftContent : unifiedContent) - leftW);
     const rightMax = Math.max(0, rightContent - rightW);
     tab.hx ??= { progress: 0, left: 0, right: 0 };
     tab.hx.progress = Math.max(0, Math.min(1, tab.hx.progress ?? 0));
@@ -1947,7 +2178,7 @@ class Workspace extends View {
       const horizontal = Math.abs(dx) > Math.abs(dy);
       if (!horizontal && !e.modifiers.shift) return;
       const x = (e.local_position?.x ?? e.position.x) / zoomOf();
-      const side = this.split && x >= splitX ? "right" : "left";
+      const side = split && x >= splitX ? "right" : "left";
       // Scale by the hovered side's range; if that side has no overflow, use the other's.
       const scale = (side === "right" ? rightMax : leftMax) || (side === "right" ? leftMax : rightMax);
       if (scale <= 0) return;
@@ -1961,7 +2192,14 @@ class Workspace extends View {
     const hxL = tab.hx.left, hxR = tab.hx.right, progress = tab.hx.progress, selCharW = size * 0.6;
     const selQuery = this.selectedDiffQuery(tab);
     const matchLine = selQuery ? search.compileMatcher(selQuery, { case: true }) : null;
-    return div().flex_1().min_h(0).relative().font_family(mono).text_size(size).cursor_text().on_scroll_wheel(wheel)
+    return div().flex_1().min_w(0).min_h(0).overflow_hidden().relative().font_family(mono).text_size(size).cursor_text().on_scroll_wheel(wheel)
+      .on_size_change((box, cx) => {
+        const h = box.height / zoomOf();
+        if (Math.abs((this.diffViewportHeight ?? 0) - h) > 1) {
+          this.diffViewportHeight = h;
+          cx.notify();
+        }
+      })
       .on_mouse_down("left", (e, cx) => {
         if (!this.findOpen) this.handle.focus();
         const hit = this.diffHit(tab, e, splitX, gw, hxL, hxR, selCharW);
@@ -1993,34 +2231,35 @@ class Workspace extends View {
       })
       .child(v_virtual_list(`ws-diff-${tab.key}`, list.length, DIFF_ROW, (i) => String(i),
         (range) => list.slice(range.start, range.end)
-          .map((r, offset) => this.split ? this.pairRow(tab, range.start + offset, r, t, size, gutter, family, leftW, rightW, hxL, hxR, matchLine)
+          .map((r, offset) => split ? this.pairRow(tab, range.start + offset, r, t, size, gutter, family, leftW, rightW, hxL, hxR, matchLine)
             : this.diffRow(tab, range.start + offset, r, t, size, gutter, family, hxL, leftW, matchLine)))
         .size_full().track_scroll(this.diffScroll).on_size_change(armJump))
+      .when(list.length > 0, (e) => e.child(this.diffMap(tab, list, t)))
       .child(Scrollbar.vertical(`ws-diff-${tab.key}`).viewport_from_layout().absolute().inset_0())
       // The divider and both bars are drawn over the list, so they stay put while code slides.
-      .when(this.split, (e) => e.child(this.divider("ws-split-diff", "x", (dx, cx) => {
+      .when(split, (e) => e.child(this.divider("ws-split-diff", "x", (dx, cx) => {
         const ratio = Math.round(Math.max(panel * DIFF_MIN, Math.min(panel * DIFF_MAX, (this.drag?.base ?? splitX) + dx)) / panel * 1000) / 1000;
         if (ratio !== this.diffSplit) { this.diffSplit = ratio; cx.notify(); }
       }, t, { at: splitX, base: splitX, reset: (cx) => { this.diffSplit = DIFF_DEFAULT; cx.notify(); } })))
-      .child(this.hbar("left", 0, leftW, this.split ? leftContent : unifiedContent, leftW, progress, t))
-      .when(this.split, (e) => e.child(this.hbar("right", splitX, rightW, rightContent, rightW, progress, t)));
+      .child(this.hbar("left", 0, leftW, split ? leftContent : unifiedContent, leftW, progress, t))
+      .when(split, (e) => e.child(this.hbar("right", splitX, rightW, rightContent, rightW, progress, t)));
   }
 
   diffHeader(tab, t, cx) {
     const parts = tab.path.split("/"), name = parts.pop(), dir = parts.join("/");
     const color = tab.kind === "file" ? t.foreground : tab.status === "A" ? t.ansi2 : tab.status === "D" || tab.status === "U" ? t.ansi1 : t.blocked;
-    return h_flex().h(30).flex_none().px(10).gap(6).items_center().border_b(1).border_color(t.border).bg(t.background)
+    return h_flex().h(30).flex_none().min_w(0).overflow_hidden().px(10).gap(6).items_center().border_b(1).border_color(t.border).bg(t.background)
       .on_mouse_down("left", () => { if (!this.findOpen) this.handle.focus(); })
       .when(tab.kind === "diff", (e) => e
         .child(div().text_size(10.5).px(5).py(1).rounded(4).bg(t.raised).text_color(color).child(tab.status ?? "M"))
         .child(div().flex_1().min_w(0).truncate().text_size(11.5)
           .child(div().text_color(t.dim).child(dir ? dir + "/" : "")).child(div().text_color(t.foreground).child(name)))
         .child(div().text_size(10.5).text_color(t.dim).child(tab.source ?? ""))
-        .child(div().id("ws-split").px(6).py(1).rounded(4).border_1().border_color(this.split ? t.accent : t.border).cursor_pointer()
-          .text_size(10).text_color(this.split ? t.accent : t.muted)
-          .tooltip(this.split ? "Showing both sides · click for one" : "Showing one side · click for both")
+        .child(div().id("ws-split").px(6).py(1).rounded(4).border_1().border_color(this.diffSplitEnabled() ? t.accent : t.border).cursor_pointer()
+          .text_size(10).text_color(this.diffSplitEnabled() ? t.accent : t.muted)
+          .tooltip(this.diffSplitEnabled() ? "Showing both sides · click for one" : this.split ? `Split view needs ${DIFF_SPLIT_MIN_WIDTH}px` : "Showing one side · click for both")
           .on_click((_e, cx) => { this.split = !this.split; this.keep(); cx.notify(); })
-          .child(this.split ? "◫ Split" : "▤ Unified")))
+          .child(this.diffSplitEnabled() ? "◫ Split" : "▤ Unified")))
       .when(tab.kind === "file", (e) => e
         .child(svg(ICON("file")).size(12).flex_none().text_color(t.dim))
         .child(div().flex_1().min_w(0).truncate().text_size(11.5).child(div().text_color(t.dim).child(dir ? dir + "/" : "")).child(div().text_color(t.foreground).child(name)))
@@ -2029,7 +2268,7 @@ class Workspace extends View {
         .when(isMarkdown(tab.path) && !tab.preview && !tab.error, (e) => e.child(div().id("ws-md-mode").px(7).py(1).rounded(4).border_1()
           .border_color(renderedMd(tab) ? t.accent : t.border).text_size(10).cursor_pointer()
           .text_color(renderedMd(tab) ? t.accent : t.muted)
-          .tooltip(renderedMd(tab) ? "Showing the rendered page · click for the Markdown source" : "Showing the Markdown source · click for the rendered page")
+          .tooltip(renderedMd(tab) ? "Showing the rendered page · double-click the page for the Markdown source" : "Showing the Markdown source · click for the rendered page")
           .on_click((_e, cx) => { tab.rendered = !renderedMd(tab); cx.notify(); })
           .child(renderedMd(tab) ? "Preview" : "Source")))
         .child(div().id("ws-save").px(7).py(1).rounded(4).border_1().border_color(tab.dirty ? t.accent : t.border).text_size(10)
@@ -2058,11 +2297,16 @@ class Workspace extends View {
           tv = tv.highlight_range(m.start, m.end, hlBg);
         }
       }
-      return div().id("ws-md").flex_1().min_h(0).overflow_y_scrollbar().px(18).py(14)
-        .on_mouse_down("left", () => { if (!this.findOpen) this.handle.focus(); })
+      return div().id("ws-md").flex_1().min_w(0).min_h(0).overflow_y_scrollbar().px(18).py(14)
+        // A double-click on the page is the press a reader reaches for: show the source, which
+        // is the editor, so the page can be changed where it is read.
+        .on_mouse_down("left", (e, cx) => {
+          if (!this.findOpen) this.handle.focus();
+          if (e.click_count >= 2 && renderedMd(tab)) { tab.rendered = false; cx.notify(); }
+        })
         .child(tv);
     }
-    return div().flex_1().min_h(0).overflow_hidden().p(4).child(Editor.new(tab.state).font_family(mono).text_size(size).size_full());
+    return div().flex_1().min_w(0).min_h(0).overflow_hidden().p(4).child(Editor.new(tab.state).font_family(mono).text_size(size).size_full());
   }
 
   // The editor's own width in layout units, for a side-by-side diff to halve.

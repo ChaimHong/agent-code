@@ -75,7 +75,7 @@ export function parseStatusV2(stdout) {
   for (let i = 0; i < fields.length; i++) {
     const line = fields[i];
     if (!line || line.startsWith("# ")) continue;
-    if (line.startsWith("? ")) { out.push({ path: line.slice(2), status: "A", fresh: true, staged: false }); continue; }
+    if (line.startsWith("? ")) { out.push({ path: line.slice(2), status: "A", indexStatus: null, worktreeStatus: "A", from: null, fresh: true, staged: false }); continue; }
     if (line.startsWith("! ")) continue; // ignored
     const kind = line[0], parts = line.split(" ");
     // "1 XY sub mH mI mW hH hI path": the path starts at field 8 (a path may hold spaces).
@@ -83,17 +83,35 @@ export function parseStatusV2(stdout) {
     // "u XY sub m1 m2 m3 mW h1 h2 h3 path": three modes and hashes more before the path.
     const at = kind === "2" ? 9 : kind === "u" ? 10 : 8;
     const xy = parts[1] ?? "", path = parts.slice(at).join(" ");
-    if (kind === "u") { out.push({ path, status: "U", fresh: false, staged: false }); continue; }
+    if (kind === "u") { out.push({ path, status: "U", indexStatus: "U", worktreeStatus: "U", from: null, fresh: false, staged: false }); continue; }
     if (kind !== "1" && kind !== "2") continue;
     // A rename or copy carries the path it came from as the next NUL field.
     const from = kind === "2" ? fields[++i] ?? null : null;
-    // X is the index's letter, Y the worktree's; either side can hold the rename/copy, and
-    // a conflict was handled above. "M" is the fallback for a plain unstaged edit.
-    const letter = xy.split("").find((c) => "RCDA".includes(c));
-    const status = letter ?? "M";
-    out.push({ path, status, from, fresh: false, staged: xy[0] !== "." });
+    // X is the index's letter, Y the worktree's. Each side is its own row in Source control:
+    // a staged edit and a later worktree edit of the same file are two changes, as in VS Code.
+    const x = xy[0] ?? ".", y = xy[1] ?? ".";
+    const indexStatus = x === "." ? null : x === "?" ? "A" : x;
+    const worktreeStatus = y === "." ? null : y === "?" ? "A" : y;
+    out.push({ path, status: indexStatus ?? worktreeStatus ?? "M", indexStatus, worktreeStatus, from, fresh: false, staged: indexStatus !== null });
   }
   return out;
+}
+
+/** `--numstat -z` as { path: {add, del, binary} }. A rename's entry is "1\t0\t" with the
+ *  old path and the new one as their own NUL fields; a plain one keeps its path inline. */
+function parseNumstat(stdout, stats = {}) {
+  const fields = stdout.split("\0");
+  for (let i = 0; i < fields.length; i++) {
+    const parts = fields[i].split("\t");
+    if (parts.length < 3) continue;
+    const [a, d] = parts;
+    let path;
+    if (parts[2] === "") { path = fields[i + 2]; i += 2; } else path = parts.slice(2).join("\t");
+    if (!path) continue;
+    const prev = stats[path] ?? { add: 0, del: 0 };
+    stats[path] = { add: prev.add + (Number(a) || 0), del: prev.del + (Number(d) || 0), binary: a === "-" };
+  }
+  return stats;
 }
 
 export async function readChanges(root, on) {
@@ -103,34 +121,33 @@ export async function readChanges(root, on) {
   const all = parseStatusV2(status.stdout), shown = all.slice(0, MAX_FILES);
   const tracked = shown.some((f) => !f.fresh);
   const hasHead = tracked && (await git(["rev-parse", "--verify", "HEAD"])).code === 0;
-  const stats = {};
   // -M so a renamed file is two paths with one score rather than a delete plus an add.
-  const results = !tracked ? [] : hasHead
-    ? [await git(["diff", "HEAD", "--numstat", "-z", "-M"])]
-    : [await git(["diff", "--cached", "--numstat", "-z", "-M"]), await git(["diff", "--numstat", "-z", "-M"])];
-  for (const result of results) {
-    if (result.code !== 0) throw new Error(result.stderr);
-    const fields = result.stdout.split("\0");
-    for (let i = 0; i < fields.length; i++) {
-      const parts = fields[i].split("\t");
-      if (parts.length < 3) continue;
-      const [a, d] = parts;
-      // A rename's numstat is "1\t0\t" with an empty third field, then the old path and the
-      // new one as their own NUL fields. A plain entry keeps its path in the third field.
-      let path;
-      if (parts[2] === "") { path = fields[i + 2]; i += 2; } else path = parts.slice(2).join("\t");
-      if (!path) continue;
-      const prev = stats[path] ?? { add: 0, del: 0 };
-      stats[path] = { add: prev.add + (Number(a) || 0), del: prev.del + (Number(d) || 0), binary: a === "-" };
-    }
-  }
-  const files = shown.map((f) => ({ ...f, ...(stats[f.path] ?? { add: 0, del: 0 }) }));
+  // The index's numbers (what a commit would take) and the worktree's are read apart: each
+  // side of a file is a row of its own, with the lines that side holds.
+  const [staged, unstaged] = !tracked ? [{}, {}] : await Promise.all([
+    git(["diff", "--cached", "--numstat", "-z", "-M"]),
+    git(["diff", "--numstat", "-z", "-M"]),
+  ]);
+  const stagedStats = staged.code === 0 ? parseNumstat(staged.stdout) : {};
+  const worktreeStats = unstaged.code === 0 ? parseNumstat(unstaged.stdout) : {};
+  const files = shown.map((f) => {
+    const index = f.indexStatus !== null ? (stagedStats[f.path] ?? { add: 0, del: 0 }) : null;
+    const worktree = f.worktreeStatus !== null ? (worktreeStats[f.path] ?? { add: 0, del: 0 }) : null;
+    // The row's own numbers are the side it is listed under; a file with both sides shows
+    // the index's here and the worktree's as its own row.
+    const own = index ?? worktree ?? { add: 0, del: 0 };
+    return { ...f, ...own, index: index ? { ...index } : null, worktree: worktree ? { ...worktree } : null };
+  });
   return { files, hasHead, limited: all.length > MAX_FILES };
 }
 
-/** Head against one file: a changed file's text diff, or a new file read as all added. */
-export async function worktreeDiff(root, on, file, hasHead) {
-  if (file.fresh || (!hasHead && file.status === "A")) {
+/** One file against one side of the index: `side` is "index" (what a commit would take,
+ *  `HEAD` against the index), "worktree" (the index against the folder), or omitted for
+ *  `HEAD` against the folder. A new file is read as all added when there is no HEAD. */
+export async function worktreeDiff(root, on, file, hasHead, side = null) {
+  const added = file.fresh || (side !== "index" ? file.worktreeStatus === "A" && !file.indexStatus : false)
+    || (!hasHead && (file.status === "A"));
+  if (side !== "index" && added) {
     const text = await readTextFile(`${root}/${file.path}`, { on }).catch(() => null);
     if (text === null) return { lines: ["Cannot preview this file (binary, too large, or unreadable)"], truncated: false };
     if (text.includes("\0")) return { lines: ["Binary file · no text diff"], truncated: false };
@@ -140,7 +157,8 @@ export async function worktreeDiff(root, on, file, hasHead) {
   // A renamed file is asked for as both paths, with -M so Git pairs them: naming only the new
   // one would compare it against nothing and come back as an all-added file.
   const paths = file.from && file.from !== file.path ? ["--", file.from, file.path] : ["--", file.path];
-  const r = await exec("git", [...READ, "diff", ...(hasHead ? ["HEAD"] : []), "-M", ...CONTEXT, "--no-ext-diff", "--no-textconv", "--no-color", ...paths], { cwd: root, on });
+  const base = side === "index" ? ["--cached"] : side === "worktree" ? [] : (hasHead ? ["HEAD"] : []);
+  const r = await exec("git", [...READ, "diff", ...base, "-M", ...CONTEXT, "--no-ext-diff", "--no-textconv", "--no-color", ...paths], { cwd: root, on });
   if (r.code !== 0) throw new Error(r.stderr);
   const all = r.stdout.replace(/\n$/, "").split("\n"), first = all.findIndex((l) => l.startsWith("@@"));
   if (first < 0) return { lines: [file.binary ? "Binary file changed" : "No text diff available"], truncated: false };

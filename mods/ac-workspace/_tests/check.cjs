@@ -180,29 +180,41 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
     + "UNCOMMITTED='*',displayColumns=()=>0,diffRows=()=>[],sideBySide=()=>[],untab=x=>x,"
     + "findArgs=()=>[],parseFound=()=>[],unsearched=()=>false,REPO_STATUS=[],REMOTES=[],"
     + "parseRepoStatus=()=>({}),parseRemotes=()=>[];"))).replace(/^export /gm, "");
-  const g = new Function(gitCode + "\nreturn { parseStatusV2 };")();
+  const g = new Function(gitCode + "\nreturn { parseStatusV2, parseNumstat };")();
   const one = (raw) => g.parseStatusV2(raw)[0];
   // A plain edit: X is the index, Y the worktree, and the path starts at the 8th field.
+  // Each side is kept on its own, because Source control lists them as separate groups.
   assert.deepStrictEqual(one("1 .M N... 100644 100644 100644 abc abc f.txt\0"),
-    { path: "f.txt", status: "M", from: null, fresh: false, staged: false });
+    { path: "f.txt", status: "M", indexStatus: null, worktreeStatus: "M", from: null, fresh: false, staged: false });
   assert.strictEqual(one("1 M. N... 100644 100644 100644 abc abc f.txt\0").staged, true);
+  assert.strictEqual(one("1 M. N... 100644 100644 100644 abc abc f.txt\0").indexStatus, "M");
+  // Edited, staged, then edited again: both sides hold a change, each read apart.
+  assert.deepStrictEqual(one("1 MM N... 100644 100644 100644 abc abc f.txt\0"),
+    { path: "f.txt", status: "M", indexStatus: "M", worktreeStatus: "M", from: null, fresh: false, staged: true });
   // A rename is kind 2: one extra field (the score) before the path, then the old path as
   // the next NUL field. This is what a moved or renamed folder/file has to show as R.
   assert.deepStrictEqual(one("2 R. N... 100644 100644 100644 abc abc R100 new.txt\0old.txt\0"),
-    { path: "new.txt", status: "R", from: "old.txt", fresh: false, staged: true });
+    { path: "new.txt", status: "R", indexStatus: "R", worktreeStatus: null, from: "old.txt", fresh: false, staged: true });
   // Renamed and edited: "RM", still one row, still both paths.
   assert.deepStrictEqual(one("2 RM N... 100644 100644 100644 abc abc R090 sub/new.txt\0sub/old.txt\0"),
-    { path: "sub/new.txt", status: "R", from: "sub/old.txt", fresh: false, staged: true });
+    { path: "sub/new.txt", status: "R", indexStatus: "R", worktreeStatus: "M", from: "sub/old.txt", fresh: false, staged: true });
   // A path with spaces survives (the path is everything after the fixed fields).
   assert.strictEqual(one("1 .M N... 100644 100644 100644 abc abc my dir/a b.txt\0").path, "my dir/a b.txt");
-  // Untracked counts as added; a conflict is one record with three modes before the path.
-  assert.deepStrictEqual(one("? u.txt\0"), { path: "u.txt", status: "A", fresh: true, staged: false });
+  // Untracked sits on the worktree side only; it has nothing in the index yet.
+  assert.deepStrictEqual(one("? u.txt\0"),
+    { path: "u.txt", status: "A", indexStatus: null, worktreeStatus: "A", from: null, fresh: true, staged: false });
   assert.strictEqual(one("u UU N... 100644 100644 100644 100644 a b c both.txt\0").path, "both.txt");
   assert.strictEqual(one("u UU N... 100644 100644 100644 100644 a b c both.txt\0").status, "U");
   // A delete stays a delete (it used to be read as C by matching letters in the wrong order).
   assert.strictEqual(one("1 .D N... 100644 100644 100644 abc abc gone.txt\0").status, "D");
   // Branch headers carry no file: they are skipped, so the list starts at the first change.
   assert.deepStrictEqual(g.parseStatusV2("# branch.oid abc\0# branch.head main\0? u.txt\0").map((f) => f.path), ["u.txt"]);
+  // numstat: a plain entry keeps its path inline; a rename carries both paths as their own
+  // fields. Two entries for one path add up, and a binary pair stays marked.
+  assert.deepStrictEqual(g.parseNumstat("1\t2\ta b.txt\0"), { "a b.txt": { add: 1, del: 2, binary: false } });
+  assert.deepStrictEqual(g.parseNumstat("1\t0\t\0old.txt\0new.txt\0"), { "new.txt": { add: 1, del: 0, binary: false } });
+  assert.deepStrictEqual(g.parseNumstat("3\t0\tx\0"), { x: { add: 3, del: 0, binary: false } });
+  assert.strictEqual(g.parseNumstat("-\t-\tbin.png\0")["bin.png"].binary, true);
 
   // A repository scan walks three levels down and reports what sits in them, the folder
   // itself not among them (main.js puts it in front of the list).
