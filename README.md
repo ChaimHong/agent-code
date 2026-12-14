@@ -1,6 +1,6 @@
-# Agent Code
+# Agent Code (VSCode for Herdr)
 
-An agent-first Herdr layout: a Herdr terminal workbench on the left, a VS Code-style code editor that opens on the right. The `ac-` prefix on the bundled mods stands for **agent-code**.
+A VSCode-faithful (`agent-code`) Herdr layout: Herdr's terminal workbench on the left, and a full VS Code-style code editor (`ac-workspace`) that opens on the right. The `ac-` prefix on the bundled mods stands for **agent-code**.
 
 ![Agent Code](preview.png)
 
