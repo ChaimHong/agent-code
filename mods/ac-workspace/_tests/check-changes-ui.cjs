@@ -162,7 +162,7 @@ function loadWorkspace() {
   const context = vm.createContext({ ...env, console, setTimeout, clearTimeout });
   vm.runInContext(
     [
-      wrap("model.js", ["location", "placeKey", "normPath", "shouldReloadTab", "changeStamp", "changedPaths", "gitError", "needsEditor", "tokenize", "familyOf", "markdownRow", "isMarkdownPath"]),
+      wrap("model.js", ["location", "placeKey", "normPath", "shouldReloadTab", "changeStamp", "changedPaths", "gitError", "needsEditor", "tokenize", "familyOf", "markdownRow", "isMarkdownPath", "diffMapBars"]),
       wrap("store.js", ["STORE", "readBuckets", "loadBucket", "saveBucket", "tabOrder", "nextPinPlace"]),
       wrap("tree.js", ["listFolder", "joinPath", "nameOf", "dirOf", "ancestorsOf", "changedTree", "relativeTo", "changesUnder"]),
       stripModule(read("main.js")).replace("export default class WorkspaceMod", "globalThis.WorkspaceMod = class WorkspaceMod"),

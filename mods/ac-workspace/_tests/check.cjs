@@ -11,7 +11,7 @@ const read = (name) => fs.readFileSync(path.join(here, "..", name), "utf8");
 
 // import-free checks: the module text, with its one Herdr import dropped.
 const model = read("model.js").replace(/^import .*$/m, "").replace(/^export /gm, "");
-const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, readDiff, displayColumns, untab, location, placeKey, normPath, shouldReloadTab, changeStamp, changedPaths, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath };")();
+const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, readDiff, diffMapBars, displayColumns, untab, location, placeKey, normPath, shouldReloadTab, changeStamp, changedPaths, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath };")();
 
 (async () => {
   const m = load(model);
@@ -40,6 +40,37 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
 
   // No hunk: no rows (the caller says so in words), never a crash.
   assert.deepStrictEqual(m.readDiff("diff --git a/x b/x\nindex 1..2\n").rows, []);
+
+  // The right-side overview: a single edit spanning blank lines is one continuous bar,
+  // not a dash per changed row. A short 30-row edit in a 190px ruler used to make 29
+  // separated 4px stripes; it now paints one bar covering the whole run.
+  const edit = Array.from({ length: 30 }, (_, i) => ({ kind: "+", number: i, text: `line ${i}` }));
+  const oneBar = m.diffMapBars(edit, 190, { rowHeight: 19 });
+  assert.strictEqual(oneBar.length, 1, "a run of added rows is one bar");
+  assert.strictEqual(oneBar[0].mask, 2, "added rows paint the add color");
+  assert.ok(oneBar[0].height >= 180, "the bar covers the whole edit block");
+
+  // Blank context lines inside a block do not split it; real context lines do, after a gap.
+  const withBlank = [
+    ...Array.from({ length: 3 }, () => ({ kind: "+", text: "a" })),
+    { kind: " ", text: "" },
+    ...Array.from({ length: 3 }, () => ({ kind: "+", text: "b" })),
+  ];
+  assert.strictEqual(m.diffMapBars(withBlank, 200, { rowHeight: 19 }).length, 1,
+    "an empty line inside an edit does not split the bar");
+  const twoBlocks = [
+    ...Array.from({ length: 3 }, () => ({ kind: "+", text: "a" })),
+    ...Array.from({ length: 8 }, (_, i) => ({ kind: " ", text: `context ${i}` })),
+    ...Array.from({ length: 3 }, () => ({ kind: "+", text: "b" })),
+  ];
+  assert.strictEqual(m.diffMapBars(twoBlocks, 400, { rowHeight: 19 }).length, 2,
+    "a long stretch of real context separates two edit blocks");
+
+  // A removed+added run paints both colors as one mixed bar, and pairs are understood.
+  const mixed = [{ kind: "pair", left: { kind: "-", text: "old" }, right: { kind: "+", text: "new" } }];
+  const mixedBars = m.diffMapBars(mixed, 100, { rowHeight: 19 });
+  assert.strictEqual(mixedBars.length, 1);
+  assert.strictEqual(mixedBars[0].mask, 3, "a paired remove/add is one mixed bar");
 
   // Where the tab works: an explicit folder is that folder, on this machine.
   assert.deepStrictEqual(m.location("/tmp"), { cwd: "/tmp", on: null });

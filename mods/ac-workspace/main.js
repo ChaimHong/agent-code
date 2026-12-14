@@ -5,7 +5,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Editor, EditorState, TextView, Scrollbar, ScrollHandle, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, notify, run, focused, nextCommand, checking, props, shared, setShared, openOverlay, pickFolder, spaces, appHome } from "herdr";
-import { location, placeKey, shouldReloadTab, changedPaths, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath } from "./model.js";
+import { location, placeKey, shouldReloadTab, changedPaths, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath, diffMapBars } from "./model.js";
 import { markdownEnterEdit, toggleMarkdownWrap, insertMarkdownLink, toggleTaskCheckbox, parseMarkdownOutline, buildOutlineTree, flattenOutlineTree, activeOutlineIndex, parseMarkdownLinkAt, resolveMarkdownTarget } from "./markdown.js";
 import { STORE, readBuckets, loadBucket, saveBucket, tabOrder, nextPinPlace } from "./store.js";
 import * as git from "./git.js";
@@ -2558,32 +2558,18 @@ class Workspace extends View {
 
   diffMap(tab, list, t) {
     const height = Math.max(1, this.diffViewportHeight ?? 1);
-    const changed = (row) => {
-      if (row.kind === "pair") return [row.left, row.right].filter(Boolean);
-      return [row];
-    };
     const totalRows = Math.max(list.length, height / DIFF_ROW);
-    // Collapse rows into one mark per map pixel: a large generated diff must not create
-    // hundreds of thousands of native elements just to paint the overview ruler.
-    const bins = new Array(Math.ceil(height)).fill(0);
-    for (let i = 0; i < list.length; i++) {
-      const lines = changed(list[i]);
-      const removed = lines.some((line) => line.kind === "-");
-      const added = lines.some((line) => line.kind === "+");
-      if (!removed && !added) continue;
-      const bin = Math.min(bins.length - 1, Math.floor(i / totalRows * bins.length));
-      bins[bin] |= (removed ? 1 : 0) | (added ? 2 : 0);
-    }
+    // One continuous bar per edit block: an edit spanning blank lines is one block, not a
+    // stripe per row. The pure builder in model.js keeps the ruler testable.
+    const bars = diffMapBars(list, height, { rowHeight: DIFF_ROW });
     const half = Math.floor(DIFF_MAP_WIDTH / 2);
-    const marks = bins.flatMap((mask, top) => {
-      if (!mask) return [];
-      if (mask === 3) {
-        return [
-          div().absolute().top(top).left(0).w(half).h(4).bg(t.ansi1),
-          div().absolute().top(top).left(half).w(DIFF_MAP_WIDTH - half).h(4).bg(t.ansi2),
-        ];
-      }
-      return [div().absolute().top(top).left(0).w_full().h(4).bg(mask === 1 ? t.ansi1 : t.ansi2)];
+    const marks = bars.flatMap(({ top, height: barHeight, mask }) => {
+      const color = mask === 3 ? null : mask === 1 ? t.ansi1 : t.ansi2;
+      if (color) return [div().absolute().top(top).left(0).w_full().h(barHeight).rounded(2).bg(color)];
+      return [
+        div().absolute().top(top).left(0).w(half).h(barHeight).rounded(2).bg(t.ansi1),
+        div().absolute().top(top).left(half).w(DIFF_MAP_WIDTH - half).h(barHeight).rounded(2).bg(t.ansi2),
+      ];
     });
     const jump = (e, cx) => {
       const local = e.local_position ?? (e.bounds

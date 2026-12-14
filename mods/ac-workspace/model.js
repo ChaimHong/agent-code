@@ -114,6 +114,65 @@ export function sideBySide(rows) {
   return out;
 }
 
+/** The right-side overview ruler as continuous bars instead of one dash per changed row.
+ *
+ *  Each `row` is a row of the diff list (unified, or the aligned pairs). Its `kind` is
+ *  "-"/"+" for a changed line, "@" for a hunk header, " " for context, or "pair" for a
+ *  side-by-side row whose left/right are their own rows. A run of changed lines is one
+ *  edit block: blank context lines *inside* it (a single edit spanning paragraphs) do not
+ *  split it, only a stretch of real context lines does. Consecutive bins of the same run
+ *  are merged, so a large edit paints one native element rather than hundreds.
+ *
+ *  `height` is the ruler's height in px; the returned bars use `{ top, height, mask }`
+ *  in those same px (mask 1 = removed, 2 = added, 3 = both). `gapRows` is how many
+ *  unchanged rows may sit between changed ones before a new block starts: an empty line
+ *  is free, a real line of context costs one.
+ */
+export function diffMapBars(list, height, { gapRows = 3, minBar = 3, rowHeight = 19 } = {}) {
+  const size = Math.max(1, Math.ceil(height));
+  const totalRows = Math.max(list.length, height / rowHeight);
+  const perRow = size / totalRows;
+  const maskAt = (row) => {
+    const lines = row.kind === "pair" ? [row.left, row.right].filter(Boolean) : [row];
+    return (lines.some((r) => r.kind === "-") ? 1 : 0) | (lines.some((r) => r.kind === "+") ? 2 : 0);
+  };
+  // Each changed row covers `[row * perRow, (row+1) * perRow)` on the ruler. Walk the rows
+  // in order, closing the current bar only when a real context gap has passed. Adjacent
+  // bars of the same mask coalesce, so a run never shows seams between its bins.
+  const bars = [];
+  let cur = null, gap = 0;
+  for (let i = 0; i < list.length; i++) {
+    const mask = maskAt(list[i]);
+    if (!mask) {
+      // An empty line weighs nothing (an edit spans paragraphs); a line of real context
+      // counts toward the gap that ends a block.
+      if (cur) gap += list[i].kind === " " && !list[i].text?.trim() ? 0 : 1;
+      continue;
+    }
+    if (cur && (gap > gapRows || cur.mask !== mask)) {
+      bars.push(cur);
+      cur = null;
+    }
+    gap = 0;
+    const top = Math.floor(i * perRow), bottom = Math.ceil((i + 1) * perRow);
+    if (!cur) cur = { top, bottom, mask };
+    else cur.bottom = bottom;
+  }
+  if (cur) bars.push(cur);
+  // Also merge bars that ended up overlapping or touching after pixel rounding.
+  const merged = [];
+  for (const b of bars) {
+    const last = merged[merged.length - 1];
+    if (last && last.mask === b.mask && b.top <= last.bottom + 1) last.bottom = b.bottom;
+    else merged.push({ ...b });
+  }
+  return merged.map((b) => ({
+    top: b.top,
+    height: Math.max(minBar, b.bottom - b.top),
+    mask: b.mask,
+  }));
+}
+
 /** A diff's text as the unified rows and the aligned ones, in one pass: the aligned
  *  rows are built once, not on every frame's list slice. */
 export function readDiff(text) {
