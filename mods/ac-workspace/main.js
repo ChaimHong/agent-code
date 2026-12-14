@@ -149,6 +149,7 @@ class Workspace extends View {
     // a file's diff, "Show in Changes panel") comes here.
     graphHooks.state = this;
     graphHooks.onDiff = (spec) => this.openDiff(spec, cx);
+    graphHooks.onOpenFile = (spec) => this.openRepoFile(spec.root, spec.path, cx, spec.on ?? null);
     graphHooks.showChanges = () => this.show("changes", cx);
     this.graph = new Graph();
     this.graph.init(cx);
@@ -794,16 +795,23 @@ class Workspace extends View {
     cx.notify();
   }
 
-  openFile(path, cx) {
-    const p = this.place(), key = `file:${p.on ?? ""}:${path}`;
+  openFile(path, cx, on = this.place().on) {
+    const key = `file:${on ?? ""}:${path}`;
     const had = this.tabs.find((t) => t.key === key);
     if (had) { this.pickTab(key, cx); return; }
-    const tab = { kind: "file", key, path, on: p.on, text: null, saved: null, state: null, error: null, preview: null, rendered: isMarkdown(path) };
+    const tab = { kind: "file", key, path, on, text: null, saved: null, state: null, error: null, preview: null, rendered: isMarkdown(path) };
     this.tabs = [...this.tabs, tab];
     this.active = key;
     this.keep();
     cx.spawn(async (cx) => this.openActive(cx));
     cx.notify();
+  }
+
+  openRepoFile(root, relPath, cx, on = this.place().on) {
+    if (!relPath) return;
+    const isAbs = relPath.startsWith("/") || /^[A-Za-z]:[/\\]/.test(relPath);
+    const full = isAbs || !root ? relPath : `${root.replace(/[/\\]+$/, "")}/${relPath.replace(/^[/\\]+/, "")}`;
+    this.openFile(full, cx, on);
   }
 
   // Everything saved: each changed file tab, or nothing.
@@ -1516,8 +1524,9 @@ class Workspace extends View {
     // invisible button can never be clicked.
     const rowActions = (e2, id, key) => {
       const show = !this.busy && this.hoverChange === key;
-      return h_flex().w(46).flex_none().gap(2).items_center().justify_end()
+      return h_flex().w(70).flex_none().gap(2).items_center().justify_end()
         .when(show, (el) => el
+          .when(e2.status !== "D", (el2) => el2.child(this.iconButton(`${id}-open`, "go-to-file", "Open File", (_e, cx) => { cx.stop_propagation(); this.openRepoFile(this.root, e2.path, cx, this.repoPlace().on ?? null); })))
           .child(this.iconButton(`${id}-discard`, "discard", e2.side === "index" ? "Discard staged change…" : "Discard change…", (_e, cx) => { cx.stop_propagation(); this.confirmDiscard(e2); }))
           .when(e2.side === "index", (el2) => el2.child(this.iconButton(`${id}-unstage`, "minus", "Unstage", (_e, cx) => { cx.stop_propagation(); this.unstageEntry(e2, cx); })))
           .when(e2.side === "worktree", (el2) => el2.child(this.iconButton(`${id}-stage`, "plus", "Stage change", (_e, cx) => { cx.stop_propagation(); this.stageEntry(e2, cx); }))));
@@ -2271,6 +2280,7 @@ class Workspace extends View {
         .child(div().flex_1().min_w(0).truncate().text_size(11.5)
           .child(div().text_color(t.dim).child(dir ? dir + "/" : "")).child(div().text_color(t.foreground).child(name)))
         .child(div().text_size(10.5).text_color(t.dim).child(tab.source ?? ""))
+        .when(tab.status !== "D" && Boolean(tab.root), (el) => el.child(this.iconButton("ws-diff-open", "go-to-file", "Open File", (_e, cx) => { cx.stop_propagation(); this.openRepoFile(tab.root, tab.path, cx, tab.on ?? null); })))
         .child(div().id("ws-split").px(6).py(1).rounded(4).border_1().border_color(this.diffSplitEnabled() ? t.accent : t.border).cursor_pointer()
           .text_size(10).text_color(this.diffSplitEnabled() ? t.accent : t.muted)
           .tooltip(this.diffSplitEnabled() ? "Showing both sides · click for one" : this.split ? `Split view needs ${DIFF_SPLIT_MIN_WIDTH}px` : "Showing one side · click for both")
@@ -2512,7 +2522,7 @@ export default class WorkspaceMod extends View {
     if (this.role) return;
     // The hooks point at this copy: drop them, then let go of every editor it kept.
     if (graphHooks.state === this.workspace) graphHooks.state = null;
-    graphHooks.onDiff = graphHooks.showChanges = null;
+    graphHooks.onDiff = graphHooks.onOpenFile = graphHooks.showChanges = null;
     this.workspace.graph.dismissHover();
     this.workspace.keep();
     for (const tab of this.workspace.tabs) this.workspace.closeState(tab);

@@ -17,7 +17,7 @@ import { depthOf, unsearched, findArgs, parseFound, REPO_STATUS, LATEST_TAG, FET
 // its own. The hooks, all optional: `state` draws it without its own frame and with no details
 // strip of its own; `onDiff` gets a file's changes, to open as a tab in the workspace's editor;
 // `showChanges` takes "Show in Changes panel" to the workspace's Source control view.
-export const graphHooks = { state: null, details: false, onDiff: null, showChanges: null };
+export const graphHooks = { state: null, details: false, onDiff: null, onOpenFile: null, showChanges: null };
 // The settings a workspace and this vendored graph share, under the names the mod it came
 // from kept them (they were already in shared.json, so a person's choices survive).
 export const KEYS = { changed: "git-graph.changed", columns: "git-graph.columns", details: "git-graph.details",
@@ -549,7 +549,13 @@ export class Graph {
       const rest = key.slice(5), cut = rest.indexOf(":");
       const commit = this.commits[this.index.get(rest.slice(0, cut))];
       const file = this.details?.files?.find((f) => f.path === rest.slice(cut + 1));
-      if (commit && file) this.openFile(commit, file);
+      if (commit && file) {
+        const w = this.width ?? ((this.hoverBounds?.width ?? 0) / this.unit());
+        const px = press?.x ?? this.lastHoverX ?? -1;
+        const hitOpen = file.status !== "D" && w > 0 && px >= w - 34 && px <= w - 6;
+        if (hitOpen && graphHooks.onOpenFile) graphHooks.onOpenFile({ root: this.root, on: this.on, path: file.path });
+        else this.openFile(commit, file);
+      }
       return;
     }
     if (key.startsWith("note:")) return;
@@ -665,34 +671,61 @@ export class Graph {
     });
   }
 
-  leaveHover() {
+  leaveCommitHover() {
     if (!this.hoverHash) return;
     this.hoverHash = null;
     this.hoverSeq = (this.hoverSeq ?? 0) + 1;
     if (this.hoverOverlay) this.leaveAt = Date.now();
   }
 
+  leaveHover(cx) {
+    if (this.hoverFileKey || this.hoverFileOpen) {
+      this.hoverFileKey = null;
+      this.hoverFileOpen = false;
+      if (cx) cx.notify();
+    }
+    this.leaveCommitHover();
+  }
+
   dismissHover() {
     this.hoverHash = null;
+    this.hoverFileKey = null;
+    this.hoverFileOpen = false;
     this.hoverSeq = (this.hoverSeq ?? 0) + 1;
     this.leaveAt = 0;
     if (this.hoverOverlay) { closeOverlay(this.hoverOverlay); this.hoverOverlay = null; }
   }
 
   moveHover(e, cx) {
-    if (!this.lastRows?.length || !this.lastHeights?.length) return;
+    if (!this.lastRows?.length || !this.lastHeights?.length || !e.bounds) return;
     this.hoverPoint = e.position ?? null;
     this.hoverBounds = e.bounds ?? null;
-    const localY = e.local_position?.y ?? -1;
-    if (localY < 0) { this.leaveHover(); return; }
-    const y = (listsZoom() ? localY / this.unit() : localY) + (this.listScroll?.offset()?.y ?? 0);
+    const localX = e.local_position?.x ?? (e.position ? e.position.x - e.bounds.x : -1);
+    const localY = e.local_position?.y ?? (e.position ? e.position.y - e.bounds.y : -1);
+    if (localX < 0 || localY < 0 || localX >= e.bounds.width || localY >= e.bounds.height) {
+      this.leaveHover(cx);
+      return;
+    }
+    const unit = this.unit();
+    const scrollY = this.listScroll?.offset()?.y ?? 0;
+    const y = (listsZoom() ? localY / unit : localY) + (listsZoom() ? scrollY : scrollY * unit);
     let acc = 0, hit = null;
     for (let i = 0; i < this.lastHeights.length; i++) {
       acc += this.lastHeights[i];
       if (y < acc) { hit = this.lastRows[i]; break; }
     }
+    const x = localX / unit;
+    const w = this.width ?? (e.bounds.width / unit);
+    this.lastHoverX = x;
+    const nextKey = hit?.kind === "file" ? this.rowKey(hit) : null;
+    const nextOpen = Boolean(nextKey) && w > 0 && x >= w - 34 && x <= w - 6;
+    if (nextKey !== this.hoverFileKey || nextOpen !== this.hoverFileOpen) {
+      this.hoverFileKey = nextKey;
+      this.hoverFileOpen = nextOpen;
+      cx.notify();
+    }
     if (hit?.kind === "commit") this.hover(this.commits[hit.i], cx);
-    else this.leaveHover();
+    else this.leaveCommitHover();
   }
 
   hoverSweep(cx) {
@@ -832,13 +865,19 @@ export class Graph {
     const parts = file.path.split("/"), name = parts.pop();
     const color = file.status === "A" ? t.ansi2 : file.status === "D" || file.status === "U" ? t.ansi1
       : file.status === "R" || file.status === "C" ? t.accent : t.blocked;
+    const key = this.rowKey(row);
+    const hovered = this.hoverFileKey === key;
+    const showOpen = file.status !== "D" && hovered;
     return h_flex().id(`gf-${commit.hash.slice(0, 8)}-${file.path}`).h(this.unitH(FILE_H)).flex_none().pl(30).pr(10).gap(6).items_center()
-      .text_size(11.5).overflow_hidden()
+      .text_size(11.5).overflow_hidden().when(hovered, (e) => e.bg(t.hover))
       .child(div().w(10).flex_none().text_size(10.5).text_color(color).child(file.status ?? "M"))
       .child(h_flex().flex_1().min_w(0).child(div().font_family(mono).text_color(t.dim).truncate().child(parts.length ? parts.join("/") + "/" : ""))
         .child(div().min_w(0).truncate().text_color(t.foreground).child(name)))
       .when(file.add > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi2).child(`+${file.add}`)))
-      .when(file.del > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi1).child(`-${file.del}`)));
+      .when(file.del > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi1).child(`-${file.del}`)))
+      .when(showOpen, (e) => e.child(div().size(20).flex_none().flex().items_center().justify_center().rounded(4)
+        .when(this.hoverFileOpen, (s) => s.bg(t.hover)).text_color(this.hoverFileOpen ? t.foreground : t.muted)
+        .child(svg(icon("go-to-file")).size(12))));
   }
 
   // A file row's press: the diff, in the workspace's editor (or this column's own strip when the
@@ -1028,10 +1067,13 @@ export class Graph {
     if (!count) return div().p(10).text_size(11).text_color(t.dim).child("No commits yet.");
     const heights = rows.map((row) => row.kind === "commit" ? this.listRow() : this.unitH(row.kind === "file" ? FILE_H : NOTE_H));
     this.lastRows = rows; this.lastHeights = heights;
-    return div().flex_1().min_h(0).relative()
-      .on_hover((on) => { if (!on) this.leaveHover(); })
-      .on_mouse_move((e, cx) => this.moveHover(e, cx))
-      .on_mouse_down("left", (e) => { this.press = { x: (e.local_position?.x ?? 0) / this.unit(), count: e.click_count }; })
+    return div().id(`${this.listId}-wrap`).flex_1().min_h(0).relative()
+      .on_hover((on, cx) => { if (!on) this.leaveHover(cx); })
+      .on_window_mouse_move((e, cx) => this.moveHover(e, cx))
+      .on_mouse_down("left", (e) => {
+        const localX = e.local_position?.x ?? (e.position && e.bounds ? e.position.x - e.bounds.x : 0);
+        this.press = { x: localX / this.unit(), count: e.click_count };
+      })
       .child(v_virtual_list(this.listId, count, heights,
         (i) => this.rowKey(rows[i]),
         (range, cx) => {

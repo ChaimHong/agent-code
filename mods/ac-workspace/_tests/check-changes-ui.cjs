@@ -240,16 +240,40 @@ async function runChangesUiChecks() {
   // 3. Same file in both groups: hovering one group's row only reveals buttons on that side.
   fire(find(draw(), "ws-c-worktree:scripts/a.sh"), "on_hover", true, cx);
   const worktreeHovered = draw();
+  assert.ok(find(worktreeHovered, "ws-unstaged-scripts/a.sh-open"), "unstaged file row shows open-file on hover");
   assert.ok(find(worktreeHovered, "ws-unstaged-scripts/a.sh-stage"), "unstaged file row shows stage on hover");
   assert.ok(find(worktreeHovered, "ws-unstaged-scripts/a.sh-discard"), "unstaged file row shows discard on hover");
   assert.equal(find(worktreeHovered, "ws-staged-scripts/a.sh-unstage"), null, "staged copy stays unhovered");
 
-  fire(find(worktreeHovered, "ws-c-index:scripts/a.sh"), "on_hover", true, cx);
+  // Deleted file row must not offer Open File.
+  fire(find(worktreeHovered, "ws-c-worktree:scripts/b.sh"), "on_hover", true, cx);
+  const deletedHovered = draw();
+  assert.equal(find(deletedHovered, "ws-unstaged-scripts/b.sh-open"), null, "deleted file row omits open-file");
+
+  fire(find(deletedHovered, "ws-c-index:scripts/a.sh"), "on_hover", true, cx);
   const indexHovered = draw();
+  assert.ok(find(indexHovered, "ws-staged-scripts/a.sh-open"), "staged file row shows open-file on hover");
   assert.ok(find(indexHovered, "ws-staged-scripts/a.sh-unstage"), "staged file row shows unstage on hover");
   assert.equal(find(indexHovered, "ws-unstaged-scripts/a.sh-stage"), null, "previous row buttons hide when hover moves");
 
-  // 4. Hovering a group header reveals its batch buttons and hides them on exit.
+  // Clicking Open File in the changes list opens the file tab.
+  fire(find(indexHovered, "ws-staged-scripts/a.sh-open"), "on_click", {}, cx);
+  assert.equal(ws.active, "file::/repo/scripts/a.sh", "open-file button in changes list opens file tab");
+
+  // 4. Diff header shows Open File for non-deleted diffs and opens the file tab.
+  ws.tabs = [{ kind: "diff", key: "diff::scripts/a.sh:work:head", path: "scripts/a.sh", root: "/repo", on: null, status: "M", source: "uncommitted", rows: [{ kind: "ctx", text: "ok" }], pairs: [] }];
+  ws.active = "diff::scripts/a.sh:work:head";
+  const diffView = draw();
+  const diffOpenBtn = find(diffView, "ws-diff-open");
+  assert.ok(diffOpenBtn, "diff header shows open-file button");
+  fire(diffOpenBtn, "on_click", {}, cx);
+  assert.equal(ws.active, "file::/repo/scripts/a.sh", "open-file button in diff header opens file tab");
+
+  ws.tabs = [{ kind: "diff", key: "diff::scripts/b.sh:work:head", path: "scripts/b.sh", root: "/repo", on: null, status: "D", source: "uncommitted", rows: [{ kind: "ctx", text: "gone" }], pairs: [] }];
+  ws.active = "diff::scripts/b.sh:work:head";
+  assert.equal(find(draw(), "ws-diff-open"), null, "diff header omits open-file for deleted files");
+
+  // 5. Hovering a group header reveals its batch buttons and hides them on exit.
   fire(find(indexHovered, "ws-group-staged"), "on_hover", true, cx);
   const groupHovered = draw();
   assert.ok(find(groupHovered, "ws-group-staged-unstage"), "group unstage appears on hover");
