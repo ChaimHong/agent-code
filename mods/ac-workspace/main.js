@@ -4,12 +4,12 @@
 // is the vendored git-graph column in graph/, whose pressed commit spreads its files out under it.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Editor, EditorState, TextView, Scrollbar, ScrollHandle, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
-import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, notify, run, focused, nextCommand, checking, props, shared, setShared, openOverlay, pickFolder, spaces, appHome } from "herdr";
+import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, notify, run, focused, nextCommand, checking, props, shared, setShared, openOverlay, pickFolder, spaces, appHome, home } from "herdr";
 import { location, placeKey, shouldReloadTab, changedPaths, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath, diffMapBars } from "./model.js";
 import { markdownEnterEdit, toggleMarkdownWrap, insertMarkdownLink, toggleTaskCheckbox, parseMarkdownOutline, buildOutlineTree, flattenOutlineTree, activeOutlineIndex, parseMarkdownLinkAt, resolveMarkdownTarget, linkifyMarkdownBareUrls } from "./markdown.js";
 import { STORE, readBuckets, loadBucket, saveBucket, tabOrder, nextPinPlace } from "./store.js";
 import * as git from "./git.js";
-import { syncOf } from "./graph/repos.js";
+import { syncOf, ignoredRepositoriesFromSettings, isRepoIgnored } from "./graph/repos.js";
 import { listFolder, joinPath, nameOf, dirOf, ancestorsOf, changedTree, relativeTo, changesUnder } from "./tree.js";
 import { FileName, FileMenu, TabMenu, items as fileMenuItems, menuHeight as fileMenuHeight, tabMenuItems } from "./file-overlays.js";
 import { removeEntry } from "./file-actions.js";
@@ -431,10 +431,23 @@ class Workspace extends View {
     this.repoSkipped = !git.shouldScan(p.cwd, p.on);
     cx.spawn(async (cx) => {
       try {
+        const ignored = [...ignoredRepositoriesFromSettings(settings())];
+        const base = appHome();
+        if (base) {
+          for (const file of [`${base}/settings.json`, `${base}/ac-workspace.json`]) {
+            try {
+              const raw = await readTextFile(file, { on: null });
+              if (raw) ignored.push(...ignoredRepositoriesFromSettings(JSON.parse(raw)));
+            } catch {}
+          }
+        }
+        const uniqueIgnored = [...new Set(ignored)];
+        const homeDir = p.on ? null : home();
         const root = await git.repository(p.cwd, p.on);
         // The folder itself when it is a repository, then what `find` finds below it.
-        const found = this.repoSkipped ? [] : await git.scanRepositories(root ?? p.cwd, p.on);
-        const repos = root ? [{ path: root, name: nameOf(root) ?? root, group: "" }, ...found.filter((r) => r.path !== root)] : [...found];
+        const found = this.repoSkipped ? [] : await git.scanRepositories(root ?? p.cwd, p.on, uniqueIgnored);
+        const rootVisible = root && !isRepoIgnored(root, uniqueIgnored, homeDir);
+        const repos = rootVisible ? [{ path: root, name: nameOf(root) ?? root, group: "" }, ...found.filter((r) => r.path !== root)] : [...found];
         // A pinned repository outside this folder still belongs in the list: it is what the
         // Changes and History beside it are reading.
         if (this.picked && !repos.some((r) => r.path === this.picked.cwd)) {
@@ -1570,8 +1583,7 @@ class Workspace extends View {
       .child(trail);
     const row = (r) => {
       const here = r.path === current, label = r.path === p.cwd ? "." : (r.group ? `${r.group}/${r.name}` : r.name);
-      const st = this.repoStatus?.[r.path], sync = syncOf(st, null);
-      const counts = st && !st.error && ["ahead", "behind", "diverged"].includes(sync.kind);
+      const st = this.repoStatus?.[r.path];
       // A repository whose status hasn't been read yet says so, rather than showing nothing.
       const detail = !st ? "…" : st.error ? "!" : st.detached ? "detached" : (st.branch ?? "no commits");
       return h_flex().id(`ws-repo-${r.path}`).h(23).flex_none().pl(14).pr(8).gap(6).items_center().cursor_pointer()
@@ -1580,8 +1592,6 @@ class Workspace extends View {
         .child(svg(ICON("folder")).size(12).flex_none().text_color(here ? t.accent : t.muted))
         .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(here ? t.accent : t.foreground).child(label))
         .when(Boolean(st?.dirty), (e) => e.child(div().size(6).rounded(3).flex_none().bg(t.blocked)).child(div().text_size(10.5).text_color(t.blocked).child(String(st.dirty))))
-        .when(Boolean(counts && st.ahead > 0), (e) => e.child(div().text_size(10.5).text_color(t.ansi2).child(`\u2191${st.ahead}`)))
-        .when(Boolean(counts && st.behind > 0), (e) => e.child(div().text_size(10.5).text_color(t.ansi1).child(`\u2193${st.behind}`)))
         .child(div().flex_none().max_w(140).truncate().text_size(10.5).text_color(st?.error ? t.ansi1 : t.muted).child(detail))
         // A row whose status hasn't been read (or errored, or is detached) has no Pull/Push
         // to offer: rowSyncButton answers null there, and children() rejects a null child.

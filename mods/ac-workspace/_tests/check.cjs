@@ -265,7 +265,7 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
   const gitCode = read("git.js").replace(/^import .*$/gm, () => (seenImport ? "" : (seenImport = true,
     "const exec=null,readTextFile=null,home=null,"
     + "UNCOMMITTED='*',displayColumns=()=>0,diffRows=()=>[],sideBySide=()=>[],untab=x=>x,"
-    + "findArgs=()=>[],parseFound=()=>[],unsearched=()=>false,REPO_STATUS=[],REMOTES=[],"
+    + "findArgs=()=>[],symlinkFindArgs=()=>[],parseFound=()=>[],insideAnyRoot=()=>false,unsearched=()=>false,isRepoIgnored=()=>false,REPO_STATUS=[],REMOTES=[],"
     + "parseRepoStatus=()=>({}),parseRemotes=()=>[];"))).replace(/^export /gm, "");
   const g = new Function(gitCode + "\nreturn { parseStatusV2, parseNumstat };")();
   const one = (raw) => g.parseStatusV2(raw)[0];
@@ -438,7 +438,7 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
 
   // Symlink repository discovery: shallow depth (default 2) and root-containment check.
   const reposMod = read("graph/repos.js").replace(/^import .*$/m, "").replace(/^export /gm, "");
-  const rp = new Function("const READ = [];\n" + reposMod + "\nreturn { SYMLINK_DEPTH, symlinkFindArgs, insideAnyRoot };")();
+  const rp = new Function("const READ = [];\n" + reposMod + "\nreturn { SYMLINK_DEPTH, symlinkFindArgs, insideAnyRoot, ignoredRepositoriesFromSettings, isRepoIgnored };")();
   assert.strictEqual(rp.SYMLINK_DEPTH, 2);
   const sArgs = rp.symlinkFindArgs("/cfg");
   assert.strictEqual(sArgs[0], "-H");
@@ -448,6 +448,16 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
   assert.strictEqual(rp.insideAnyRoot("/repo/agent-code/mods/ac-workspace", new Set(["/repo/agent-code"])), true);
   assert.strictEqual(rp.insideAnyRoot("/repo/agent-code", new Set(["/repo/agent-code/"])), true);
   assert.strictEqual(rp.insideAnyRoot("/repo/agent-code-extra", new Set(["/repo/agent-code"])), false);
+
+  // Global git.ignoredRepositories rules: flat or nested settings, absolute, ~/ and relative segments.
+  assert.deepStrictEqual(rp.ignoredRepositoriesFromSettings({ "git.ignoredRepositories": [" HybridCLRData ", "", 123] }), ["HybridCLRData"]);
+  assert.deepStrictEqual(rp.ignoredRepositoriesFromSettings({ git: { ignoredRepositories: ["a/b"] } }), ["a/b"]);
+  assert.strictEqual(rp.isRepoIgnored("/w/client/HybridCLRData/hybridclr_repo", ["HybridCLRData/hybridclr_repo"]), true);
+  assert.strictEqual(rp.isRepoIgnored("/w/client/HybridCLRData/other", ["HybridCLRData/hybridclr_repo"]), false);
+  assert.strictEqual(rp.isRepoIgnored("/w/client/HybridCLRData/il2cpp_plus_repo", ["HybridCLRData"]), true);
+  assert.strictEqual(rp.isRepoIgnored("/Users/alice/proj/sub", ["~/proj/sub"], "/Users/alice"), true);
+  assert.strictEqual(rp.isRepoIgnored("/Users/alice/proj/sub2", ["~/proj/sub"], "/Users/alice"), false);
+  assert.strictEqual(rp.isRepoIgnored("/w/client", ["HybridCLRData"]), false);
 
   await require("./check-changes-ui.cjs").runChangesUiChecks();
 

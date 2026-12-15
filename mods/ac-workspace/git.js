@@ -2,7 +2,7 @@
 // files and message, and one file's diff text. No drawing; main.js execs it.
 import { exec, readTextFile, home } from "herdr";
 import { UNCOMMITTED, displayColumns, diffRows, sideBySide, untab } from "./model.js";
-import { findArgs, symlinkFindArgs, parseFound, insideAnyRoot, unsearched, REPO_STATUS, REMOTES, parseRepoStatus, parseRemotes } from "./graph/repos.js";
+import { findArgs, symlinkFindArgs, parseFound, insideAnyRoot, unsearched, isRepoIgnored, REPO_STATUS, REMOTES, parseRepoStatus, parseRemotes } from "./graph/repos.js";
 
 // Reads write nothing under .git (no index refresh or lock, no fsmonitor cookie),
 // so a folder watch never wakes for the workspace's own reads.
@@ -34,13 +34,16 @@ export function shouldScan(cwd, on) {
   return Boolean(cwd) && !unsearched(cwd, on ? null : home());
 }
 
-export async function scanRepositories(cwd, on) {
+export async function scanRepositories(cwd, on, ignored = []) {
   if (!shouldScan(cwd, on)) return [];
+  const homeDir = on ? null : home();
   const [found, linksOut] = await Promise.all([
     exec("find", findArgs(cwd, SCAN_DEPTH), { on }).catch(() => ({ stdout: "" })),
     exec("find", symlinkFindArgs(cwd), { on }).catch(() => ({ stdout: "" })),
   ]);
-  const repos = parseFound(cwd, found.stdout).map((r) => ({ path: r.path, name: r.name, group: r.group }));
+  const repos = parseFound(cwd, found.stdout)
+    .filter((r) => !isRepoIgnored(r.path, ignored, homeDir))
+    .map((r) => ({ path: r.path, name: r.name, group: r.group }));
   const links = linksOut.stdout.split("\n").map((s) => s.trim()).filter(Boolean).slice(0, 50);
   if (!links.length) return repos;
   const resolved = await exec("sh", [
@@ -54,7 +57,7 @@ export async function scanRepositories(cwd, on) {
   for (const dir of dirs) {
     if (insideAnyRoot(dir, known)) continue;
     const top = await repository(dir, on);
-    if (!top || known.has(top)) continue;
+    if (!top || known.has(top) || isRepoIgnored(top, ignored, homeDir)) continue;
     known.add(top);
     const name = top.split(/[/\\]/).filter(Boolean).pop() ?? top;
     repos.push({ path: top, name, group: "" });

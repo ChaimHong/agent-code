@@ -139,3 +139,40 @@ export function syncOf(st, fetchError) {
   if (st.behind) return { kind: "behind", text: `↓${st.behind}` };
   return { kind: "ok", text: "✓" };
 }
+
+// Global ignore rules from settings.json: supports both VS Code-style flat
+// "git.ignoredRepositories" and nested { git: { ignoredRepositories: [...] } }.
+export function ignoredRepositoriesFromSettings(settingsObj) {
+  if (!settingsObj || typeof settingsObj !== "object") return [];
+  const flat = settingsObj["git.ignoredRepositories"];
+  const nested = settingsObj.git && typeof settingsObj.git === "object" ? settingsObj.git.ignoredRepositories : null;
+  const list = Array.isArray(flat) ? flat : Array.isArray(nested) ? nested : [];
+  return list.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim());
+}
+
+// Match a repository root path against global ignore rules:
+// - Absolute paths (including `~/...`) match the repository itself or anything under it.
+// - Relative paths (e.g. `HybridCLRData/hybridclr_repo` or `HybridCLRData`) match path segments
+//   anywhere under a workspace so the same rule applies across clones and worktrees.
+export function isRepoIgnored(repoPath, ignoredList, homeDir = null) {
+  if (!repoPath || !Array.isArray(ignoredList) || !ignoredList.length) return false;
+  const norm = repoPath.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+  const homeNorm = homeDir ? homeDir.replace(/\\/g, "/").replace(/\/+$/, "") : null;
+  for (const raw of ignoredList) {
+    let rule = String(raw ?? "").trim().replace(/\\/g, "/");
+    if (!rule) continue;
+    if (rule === "~" || rule.startsWith("~/")) {
+      if (!homeNorm) continue;
+      rule = rule === "~" ? homeNorm : `${homeNorm}/${rule.slice(2)}`;
+    }
+    rule = rule.replace(/\/+$/, "") || "/";
+    if (rule.startsWith("/") || /^[a-zA-Z]:\//.test(rule)) {
+      if (norm === rule || norm.startsWith(rule + "/")) return true;
+    } else {
+      const rel = rule.replace(/^\.\//, "");
+      if (!rel) continue;
+      if (norm.endsWith("/" + rel) || norm.includes("/" + rel + "/")) return true;
+    }
+  }
+  return false;
+}
