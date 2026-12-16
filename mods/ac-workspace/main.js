@@ -6,6 +6,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Editor, EditorState, TextView, Scrollbar, ScrollHandle, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, notify, run, focused, nextCommand, checking, props, shared, setShared, openOverlay, pickFolder, spaces, appHome, home } from "herdr";
 import { location, placeKey, shouldReloadTab, changedPaths, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath, diffMapBars, emacsEdit } from "./model.js";
+import { parseConflicts, conflictResolutionEdit, resolveAllConflictsText, activeConflictIndex } from "./conflicts.js";
 import { markdownEnterEdit, toggleMarkdownWrap, insertMarkdownLink, toggleTaskCheckbox, parseMarkdownOutline, buildOutlineTree, flattenOutlineTree, activeOutlineIndex, parseMarkdownLinkAt, resolveMarkdownTarget, linkifyMarkdownBareUrls } from "./markdown.js";
 import { STORE, readBuckets, loadBucket, saveBucket, tabOrder, nextPinPlace } from "./store.js";
 import * as git from "./git.js";
@@ -881,6 +882,7 @@ class Workspace extends View {
     tab.text = shown; tab.saved = shown; tab.truncated = text.length > MAX_TEXT;
     tab.preview = null; tab.error = null; tab.stale = null; tab.dirty = false;
     tab.mdLastText = shown;
+    if (parseConflicts(shown).length > 0) tab.rendered = false;
     if (tab.state) {
       tab.mdSuppressAuto = true;
       try { tab.state.set_value(shown); } finally { tab.mdSuppressAuto = false; }
@@ -1196,7 +1198,7 @@ class Workspace extends View {
     cx.notify();
   }
 
-  openFile(path, cx, on = this.place().on, pendingJump = null) {
+  openFile(path, cx, on = this.place().on, pendingJump = null, { conflict = false } = {}) {
     const key = `file:${on ?? ""}:${path}`;
     const had = this.tabs.find((t) => t.key === key);
     // This file's own folder, so a change to it shows even when it is outside the folder the
@@ -1204,11 +1206,12 @@ class Workspace extends View {
     // too: a restored tab is picked without passing through the branch below.
     if (had) {
       if (pendingJump) had.pendingJump = pendingJump;
+      if (conflict) { had.rendered = false; had.isConflict = true; }
       this.watchOpenFiles(cx);
       this.pickTab(key, cx);
       return;
     }
-    const tab = { kind: "file", key, path, on, text: null, saved: null, state: null, error: null, preview: null, rendered: isMarkdown(path), pendingJump };
+    const tab = { kind: "file", key, path, on, text: null, saved: null, state: null, error: null, preview: null, rendered: conflict ? false : isMarkdown(path), isConflict: conflict, pendingJump };
     this.tabs = [...this.tabs, tab];
     this.active = key;
     this.keep();
@@ -1217,11 +1220,11 @@ class Workspace extends View {
     cx.notify();
   }
 
-  openRepoFile(root, relPath, cx, on = this.place().on) {
+  openRepoFile(root, relPath, cx, on = this.place().on, opts = {}) {
     if (!relPath) return;
     const isAbs = relPath.startsWith("/") || /^[A-Za-z]:[/\\]/.test(relPath);
     const full = isAbs || !root ? relPath : `${root.replace(/[/\\]+$/, "")}/${relPath.replace(/^[/\\]+/, "")}`;
-    this.openFile(full, cx, on);
+    this.openFile(full, cx, on, null, opts);
   }
 
   // Everything saved: each changed file tab, or nothing.
@@ -2004,12 +2007,14 @@ class Workspace extends View {
         .when(Boolean(extra), (e) => e.child(extra));
     };
 
-    // Source control lists two groups, as VS Code does: what is in the index ("staged", a
-    // commit would take it) and what is only in the folder ("unstaged"). Each group's rows
-    // carry only that side's actions — a staged row unstages, an unstaged row stages — so
-    // the same file can sit in both groups with its own edits counted on each side.
-    const stagedEntries = [], unstagedEntries = [];
+    // Source control lists Merge Changes (unmerged conflicts) first when present, then what is
+    // in the index ("staged", a commit would take it) and what is only in the folder ("unstaged").
+    const conflictEntries = [], stagedEntries = [], unstagedEntries = [];
     for (const f of files) {
+      if (f.status === "U" || f.indexStatus === "U" || f.worktreeStatus === "U") {
+        conflictEntries.push({ ...f, side: "conflict", status: "U", ...(f.worktree ?? f.index ?? {}) });
+        continue;
+      }
       if (f.indexStatus !== null) stagedEntries.push({ ...f, side: "index", status: f.indexStatus, ...(f.index ?? {}) });
       if (f.worktreeStatus !== null) unstagedEntries.push({ ...f, side: "worktree", status: f.worktreeStatus, ...(f.worktree ?? {}) });
     }
@@ -2029,10 +2034,10 @@ class Workspace extends View {
       const show = !this.busy && this.hoverChange === key;
       return h_flex().w(70).flex_none().gap(2).items_center().justify_end()
         .when(show, (el) => el
-          .when(e2.status !== "D", (el2) => el2.child(this.iconButton(`${id}-open`, "go-to-file", "Open File", (_e, cx) => { cx.stop_propagation(); this.openRepoFile(this.root, e2.path, cx, this.repoPlace().on ?? null); })))
-          .child(this.iconButton(`${id}-discard`, "discard", e2.side === "index" ? "Discard staged change…" : "Discard change…", (_e, cx) => { cx.stop_propagation(); this.confirmDiscard(e2); }))
+          .when(e2.status !== "D", (el2) => el2.child(this.iconButton(`${id}-open`, "go-to-file", "Open File", (_e, cx) => { cx.stop_propagation(); this.openRepoFile(this.root, e2.path, cx, this.repoPlace().on ?? null, { conflict: e2.side === "conflict" }); })))
+          .when(e2.side !== "conflict", (el2) => el2.child(this.iconButton(`${id}-discard`, "discard", e2.side === "index" ? "Discard staged change…" : "Discard change…", (_e, cx) => { cx.stop_propagation(); this.confirmDiscard(e2); })))
           .when(e2.side === "index", (el2) => el2.child(this.iconButton(`${id}-unstage`, "minus", "Unstage", (_e, cx) => { cx.stop_propagation(); this.unstageEntry(e2, cx); })))
-          .when(e2.side === "worktree", (el2) => el2.child(this.iconButton(`${id}-stage`, "plus", "Stage change", (_e, cx) => { cx.stop_propagation(); this.stageEntry(e2, cx); }))));
+          .when(e2.side === "worktree" || e2.side === "conflict", (el2) => el2.child(this.iconButton(`${id}-stage`, "plus", e2.side === "conflict" ? "Mark as resolved (Stage)" : "Stage change", (_e, cx) => { cx.stop_propagation(); this.stageEntry(e2, cx); }))));
     };
     const rowHover = (key) => (on, cx) => {
       this.hoverChange = on ? key : this.hoverChange === key ? null : this.hoverChange;
@@ -2094,9 +2099,9 @@ class Workspace extends View {
         .child(div().text_size(10).text_color(t.dim).child(String(r.count)))
         .child(div().flex_1())
         .child(h_flex().w(46).flex_none().gap(2).items_center().justify_end().when(show, (el) => el
-          .child(this.iconButton(`${id}-discard`, "discard", `Discard ${under.length} in this folder…`, (_e, cx) => { cx.stop_propagation(); this.confirmDiscardEntries(under); }))
+          .when(side !== "conflict", (el2) => el2.child(this.iconButton(`${id}-discard`, "discard", `Discard ${under.length} in this folder…`, (_e, cx) => { cx.stop_propagation(); this.confirmDiscardEntries(under); })))
           .when(side === "index", (el2) => el2.child(this.iconButton(`${id}-unstage`, "minus", `Unstage ${under.length} in this folder`, (_e, cx) => { cx.stop_propagation(); this.unstageEntries(under, cx); })))
-          .when(side === "worktree", (el2) => el2.child(this.iconButton(`${id}-stage`, "plus", `Stage ${under.length} in this folder`, (_e, cx) => { cx.stop_propagation(); this.stageEntries(under, cx); })))))
+          .when(side === "worktree" || side === "conflict", (el2) => el2.child(this.iconButton(`${id}-stage`, "plus", `Stage ${under.length} in this folder`, (_e, cx) => { cx.stop_propagation(); this.stageEntries(under, cx); })))))
         .child(div().w(11).flex_none().text_right().text_size(10.5)
           .text_color(r.status ? statusColorOf(r.status) : t.dim).child(r.status ?? ""));
     };
@@ -2143,9 +2148,9 @@ class Workspace extends View {
         .child(div().flex_1())
         .child(h_flex().w(46).flex_none().gap(2).items_center().justify_end().when(show, (e) => e
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .child(this.iconButton(`${id2}-discard`, "discard", `Discard all ${all} changes…`, (_e, cx) => { cx.stop_propagation(); this.confirmDiscardEntries(entries); }))
+          .when(side !== "conflict", (el) => el.child(this.iconButton(`${id2}-discard`, "discard", `Discard all ${all} changes…`, (_e, cx) => { cx.stop_propagation(); this.confirmDiscardEntries(entries); })))
           .when(side === "index", (el) => el.child(this.iconButton(`${id2}-unstage`, "minus", `Unstage all ${all}`, (_e, cx) => { cx.stop_propagation(); this.unstageEntries(entries, cx); })))
-          .when(side === "worktree", (el) => el.child(this.iconButton(`${id2}-stage`, "plus", `Stage all ${all}`, (_e, cx) => { cx.stop_propagation(); this.stageEntries(entries, cx); })))));
+          .when(side === "worktree" || side === "conflict", (el) => el.child(this.iconButton(`${id2}-stage`, "plus", `Stage all ${all}`, (_e, cx) => { cx.stop_propagation(); this.stageEntries(entries, cx); })))));
     };
 
     const groupBody = (entries, group, side) => v_flex().flex_none().children(groupRows(entries, group, side));
@@ -2161,8 +2166,11 @@ class Workspace extends View {
         .child(this.busy === "Committing…" ? "…" : "Commit"));
     const changesBody = v_flex().flex_1().min_h(0).relative()
       .child(v_flex().id("ws-changes").absolute().inset_0().overflow_y_scroll().py(2)
-        // Staged first, then what is still only in the folder — the order a commit reads in.
+        // Merge conflicts first, then staged, then what is still only in the folder.
         .when(Boolean(files.length), (e) => e
+          .when(conflictEntries.length > 0, (el) => el
+            .child(groupHead("conflicts", "Merge Changes", conflictEntries, "conflict"))
+            .when(fold("conflicts"), (el2) => el2.child(groupBody(conflictEntries, "conflicts", "conflict"))))
           .child(groupHead("staged", "Staged Changes", stagedEntries, "index"))
           .when(fold("staged"), (el) => el.child(groupBody(stagedEntries, "staged", "index")))
           .child(groupHead("unstaged", "Changes", unstagedEntries, "worktree"))
@@ -2305,6 +2313,12 @@ class Workspace extends View {
   openWorktreeDiff(f, cx) {
     if (!this.root) return;
     this.selected = f.path;
+    // Unmerged conflicts cannot be edited in a read-only diff tab: open the file directly in
+    // the editor (in source mode for Markdown) so the conflict markers can be resolved.
+    if (f.status === "U" || f.side === "conflict") {
+      this.openRepoFile(this.root, f.path, cx, this.repoPlace().on ?? null, { conflict: true });
+      return;
+    }
     // `side` is the group the row sits under, and it picks which diff the tab shows: the
     // index's (HEAD → index) or the folder's (index → working tree).
     this.openDiff({ root: this.root, on: this.repoPlace().on, path: f.path, file: f, status: f.status, side: f.side ?? null,
@@ -2842,7 +2856,136 @@ class Workspace extends View {
       .when(!this.mdAltHeld, (el) => el.child(div().text_size(10).text_color(t.dim).child("Alt+Click: jump · Enter: auto-list · ⌘⇧V: preview")));
   }
 
-  fileBody(tab, t, size, mono) {
+  isConflictedPath(absPath) {
+    if (!absPath || !this.root || !Array.isArray(this.changes)) return null;
+    const rel = relativeTo(this.root, absPath);
+    return this.changes.find((f) => (f.status === "U" || f.indexStatus === "U" || f.worktreeStatus === "U") && f.path === rel) ?? null;
+  }
+
+  jumpToConflict(tab, conflict, cx) {
+    if (!tab?.state || !conflict) return;
+    tab.state.set_selected_range({ start: conflict.startOffset, end: conflict.endOffset });
+    tab.state.focus();
+    cx.notify();
+  }
+
+  applyConflictChoice(tab, conflict, choice, cx) {
+    if (!tab?.state || tab.readonly || !conflict) return;
+    const text = tab.state.value() ?? "";
+    const edit = conflictResolutionEdit(text, conflict, choice);
+    if (!edit) return;
+    tab.mdSuppressAuto = true;
+    try {
+      tab.state.set_selected_range({ start: edit.start, end: edit.end });
+      tab.state.replace(edit.text);
+      tab.state.set_selected_range({ start: edit.cursorStart, end: edit.cursorEnd });
+      tab.mdLastText = tab.state.value();
+      tab.dirty = tab.mdLastText !== tab.saved;
+    } finally {
+      tab.mdSuppressAuto = false;
+    }
+    tab.state.focus();
+    cx.notify();
+  }
+
+  applyAllConflicts(tab, choice, cx) {
+    if (!tab?.state || tab.readonly) return;
+    const text = tab.state.value() ?? "";
+    const res = resolveAllConflictsText(text, choice);
+    if (!res.count) return;
+    tab.mdSuppressAuto = true;
+    try {
+      tab.state.set_selected_range({ start: 0, end: text.length });
+      tab.state.replace(res.text);
+      tab.state.set_selected_range({ start: 0, end: 0 });
+      tab.mdLastText = tab.state.value();
+      tab.dirty = tab.mdLastText !== tab.saved;
+    } finally {
+      tab.mdSuppressAuto = false;
+    }
+    tab.state.focus();
+    cx.notify();
+  }
+
+  saveAndStageConflict(tab, cx) {
+    const entry = this.isConflictedPath(tab?.path);
+    if (!tab || !entry || !this.root || tab.readonly || !tab.state) return;
+    const rel = entry.path;
+    const on = this.repoPlace().on ?? null;
+    const root = this.root;
+    this.busy = `Staging ${nameOf(tab.path)}…`;
+    cx.spawn(async (cx) => {
+      try {
+        if (tab.dirty) {
+          const text = tab.state.value();
+          await writeTextFile(tab.path, text, tab.saved);
+          tab.saved = text; tab.dirty = false; tab.error = null;
+          if (tab.stale === "disk") tab.stale = null;
+        }
+        const r = await exec("git", ["add", "-A", "--", rel], { cwd: root, on });
+        if (r.code !== 0) throw new Error(r.stderr || "git add failed");
+        tab.isConflict = false;
+        this.note = null;
+        this.refreshAll(cx);
+      } catch (e) {
+        this.note = String(e?.message ?? e);
+      } finally {
+        this.busy = "";
+        cx.notify();
+      }
+    });
+    cx.notify();
+  }
+
+  conflictBar(tab, t, cx) {
+    if (!tab?.state || tab.readonly) return null;
+    const text = tab.state.value() ?? "";
+    const conflicts = parseConflicts(text);
+    const entry = this.isConflictedPath(tab.path);
+    if (!conflicts.length) {
+      if (!entry && !tab.isConflict) return null;
+      if (!entry) return null;
+      return h_flex().id("ws-conflict-resolved-bar").h(28).flex_none().px(8).gap(6).items_center()
+        .bg(t.chrome).border_b(1).border_color(t.border)
+        .child(div().text_size(10.5).font_semibold().text_color(t.ansi2).child("✓ All conflicts resolved"))
+        .child(div().flex_1())
+        .child(div().id("ws-conflict-stage").px(8).py(2).rounded(4).bg(t.solid).text_color(t.solid_foreground)
+          .text_size(10.5).cursor_pointer()
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => this.saveAndStageConflict(tab, cx))
+          .child(tab.dirty ? "Save & Stage" : "Stage Resolved"));
+    }
+    const sel = tab.state.selected_range();
+    const idx = activeConflictIndex(conflicts, sel?.start ?? 0);
+    const active = conflicts[idx];
+    const btn = (id, label, tip, fn, accent = false) => div().id(id).px(6).py(1).rounded(4).border_1()
+      .border_color(accent ? t.accent : t.border).text_size(10).cursor_pointer()
+      .text_color(accent ? t.accent : t.foreground)
+      .hover((s) => s.bg(t.hover)).tooltip(tip)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => fn(cx))
+      .child(label);
+    return h_flex().id("ws-conflict-bar").h(28).flex_none().px(8).gap(5).items_center()
+      .bg(t.chrome).border_b(1).border_color(t.border)
+      .child(div().px(5).py(1).rounded(4).bg(t.raised).text_size(10).font_semibold().text_color(t.ansi1)
+        .child(`⚠ ${conflicts.length} conflict${conflicts.length > 1 ? "s" : ""}`))
+      .child(div().text_size(10).text_color(t.dim).child(`${idx + 1}/${conflicts.length}`))
+      .when(conflicts.length > 1, (el) => el
+        .child(btn("ws-conflict-prev", "↑", "Previous conflict", (cx) => this.jumpToConflict(tab, conflicts[(idx - 1 + conflicts.length) % conflicts.length], cx)))
+        .child(btn("ws-conflict-next", "↓", "Next conflict", (cx) => this.jumpToConflict(tab, conflicts[(idx + 1) % conflicts.length], cx))))
+      .when(conflicts.length === 1, (el) => el
+        .child(btn("ws-conflict-jump", "Jump", "Jump to conflict", (cx) => this.jumpToConflict(tab, active, cx))))
+      .child(div().w(1).h(12).bg(t.border).mx(1))
+      .child(btn("ws-conflict-ours", "Current", `Accept Current (${active.oursLabel || "HEAD"})`, (cx) => this.applyConflictChoice(tab, active, "ours", cx), true))
+      .child(btn("ws-conflict-theirs", "Incoming", `Accept Incoming (${active.theirsLabel || "incoming"})`, (cx) => this.applyConflictChoice(tab, active, "theirs", cx)))
+      .child(btn("ws-conflict-both", "Both", "Accept Both Changes", (cx) => this.applyConflictChoice(tab, active, "both", cx)))
+      .child(div().flex_1())
+      .when(conflicts.length > 1, (el) => el
+        .child(btn("ws-conflict-all-ours", "All Current", "Accept Current for all conflicts", (cx) => this.applyAllConflicts(tab, "ours", cx)))
+        .child(btn("ws-conflict-all-theirs", "All Incoming", "Accept Incoming for all conflicts", (cx) => this.applyAllConflicts(tab, "theirs", cx))));
+  }
+
+  fileBody(tab, t, size, mono, cx) {
     if (tab.error) return div().p(14).text_size(12).text_color(t.ansi1).child(tab.error);
     if (tab.preview === "image") return v_flex().flex_1().min_h(0).items_center().justify_center().gap(8)
       .child(div().text_size(11.5).text_color(t.dim).child("Images open in the terminal; this is the path:"))
@@ -2889,10 +3032,17 @@ class Workspace extends View {
     for (const op of EMACS_OPS) {
       ed = ed.on_action(`ac_workspace_emacs_${op}`, (_e, cx) => this.runEmacsAction(op, cx));
     }
+    const cBar = this.conflictBar(tab, t, cx);
     if (isMarkdown(tab.path)) {
       const bar = this.mdToolbar(tab, t);
       return v_flex().flex_1().min_w(0).min_h(0)
+        .when(Boolean(cBar), (e) => e.child(cBar))
         .when(Boolean(bar), (e) => e.child(bar))
+        .child(ed);
+    }
+    if (cBar) {
+      return v_flex().flex_1().min_w(0).min_h(0)
+        .child(cBar)
         .child(ed);
     }
     return ed;
@@ -2945,7 +3095,7 @@ class Workspace extends View {
         return afterPins ? [row, div().id("ws-tabs-divider").w(1).h(18).flex_none().mx(3).bg(t.border)] : [row];
       }));
     const body = !tab ? div().flex_1().min_h(0)
-      : tab.kind === "diff" ? this.diffBody(tab, t, size, mono, cx) : this.fileBody(tab, t, size, mono);
+      : tab.kind === "diff" ? this.diffBody(tab, t, size, mono, cx) : this.fileBody(tab, t, size, mono, cx);
     // The editor column is the positioning context so the find widget can float over its
     // top-right corner. `body` stays a direct flex child (flex_1 fills the rest); wrapping
     // it would collapse the editor to a fraction of the height.

@@ -459,6 +459,25 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
   assert.strictEqual(rp.isRepoIgnored("/Users/alice/proj/sub2", ["~/proj/sub"], "/Users/alice"), false);
   assert.strictEqual(rp.isRepoIgnored("/w/client", ["HybridCLRData"]), false);
 
+  // Conflict marker parsing & resolution helpers.
+  const cCode = fs.readFileSync(path.join(__dirname, "..", "conflicts.js"), "utf8").replace(/export /g, "");
+  const cf = new Function(cCode + "\nreturn { parseConflicts, conflictResolutionEdit, resolveAllConflictsText, activeConflictIndex };")();
+  const sample = "a\n<<<<<<< HEAD\nours1\nours2\n=======\ntheirs1\n>>>>>>> branch\nb\n<<<<<<< HEAD\nonly-ours\n=======\n>>>>>>> empty-theirs\nc";
+  const parsed = cf.parseConflicts(sample);
+  assert.strictEqual(parsed.length, 2);
+  assert.strictEqual(parsed[0].oursLabel, "HEAD");
+  assert.strictEqual(parsed[0].theirsLabel, "branch");
+  assert.strictEqual(parsed[0].oursText, "ours1\nours2");
+  assert.strictEqual(parsed[0].theirsText, "theirs1");
+  const eOurs = cf.conflictResolutionEdit(sample, parsed[0], "ours");
+  assert.strictEqual(sample.slice(0, eOurs.start) + eOurs.text + sample.slice(eOurs.end),
+    "a\nours1\nours2\nb\n<<<<<<< HEAD\nonly-ours\n=======\n>>>>>>> empty-theirs\nc");
+  const eEmptyTheirs = cf.conflictResolutionEdit(sample, parsed[1], "theirs");
+  assert.strictEqual(sample.slice(0, eEmptyTheirs.start) + eEmptyTheirs.text + sample.slice(eEmptyTheirs.end),
+    "a\n<<<<<<< HEAD\nours1\nours2\n=======\ntheirs1\n>>>>>>> branch\nb\nc");
+  assert.strictEqual(cf.resolveAllConflictsText(sample, "both").text,
+    "a\nours1\nours2\ntheirs1\nb\nonly-ours\nc");
+
   // Emacs editor keybindings.
   const applyEmacs = (text, pos, op, opts) => m.emacsEdit(text, typeof pos === "number" ? { start: pos, end: pos } : pos, op, opts);
   const applyReplace = (text, res) => text.slice(0, res.replace.start) + res.replace.text + text.slice(res.replace.end);
@@ -470,10 +489,10 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
   assert.strictEqual(applyEmacs("abc\ndef", 5, "a").cursor, 4);
   assert.strictEqual(applyEmacs("abc\ndef", 4, "e").cursor, 7);
   // Vertical movement preserves goalCol across a short middle line.
-  const p1 = applyEmacs("abcdef\nxy\n123456", 15, "p");
+  const p1 = applyEmacs("abcdef\nxy\n123456", 15, "p"); // col 5 on line 3 -> line 2 clamped to end (9)
   assert.strictEqual(p1.cursor, 9);
   assert.strictEqual(p1.goalCol, 5);
-  const p2 = applyEmacs("abcdef\nxy\n123456", p1.cursor, "p", { goalCol: p1.goalCol });
+  const p2 = applyEmacs("abcdef\nxy\n123456", p1.cursor, "p", { goalCol: p1.goalCol }); // line 1 col 5
   assert.strictEqual(p2.cursor, 5);
   const n1 = applyEmacs("abcdef\nxy\n123456", 5, "n");
   assert.strictEqual(n1.cursor, 9);

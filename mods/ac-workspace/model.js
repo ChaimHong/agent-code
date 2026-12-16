@@ -85,6 +85,8 @@ export function diffRows(lines) {
     const line = raw.length > 4000 ? raw.slice(0, 4000) + "…" : raw;
     const match = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(line);
     if (match) { old = +match[1]; next = +match[2]; return { kind: "@", text: line }; }
+    const ccMatch = /^@@@ -\d+(?:,\d+)? -\d+(?:,\d+)? \+(\d+)/.exec(line);
+    if (ccMatch) { old = +ccMatch[1]; next = +ccMatch[1]; return { kind: "@", text: line }; }
     const kind = line[0];
     if (kind === "-") return { kind, number: old++, text: untab(line.slice(1)) || " " };
     if (kind === "+") return { kind, number: next++, text: untab(line.slice(1)) || " " };

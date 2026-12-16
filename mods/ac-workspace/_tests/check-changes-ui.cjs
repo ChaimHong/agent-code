@@ -163,6 +163,7 @@ function loadWorkspace() {
   vm.runInContext(
     [
       wrap("model.js", ["location", "placeKey", "normPath", "shouldReloadTab", "changeStamp", "changedPaths", "gitError", "needsEditor", "tokenize", "familyOf", "markdownRow", "isMarkdownPath", "diffMapBars"]),
+      wrap("conflicts.js", ["parseConflicts", "conflictResolutionEdit", "resolveAllConflictsText", "activeConflictIndex"]),
       wrap("store.js", ["STORE", "readBuckets", "loadBucket", "saveBucket", "tabOrder", "nextPinPlace"]),
       wrap("tree.js", ["listFolder", "joinPath", "nameOf", "dirOf", "ancestorsOf", "changedTree", "relativeTo", "changesUnder"]),
       stripModule(read("main.js")).replace("export default class WorkspaceMod", "globalThis.WorkspaceMod = class WorkspaceMod"),
@@ -304,6 +305,40 @@ async function runChangesUiChecks() {
   const behind = draw();
   assert.ok(find(behind, "ws-reload"), "a clean tab the disk moved under offers Reload");
   assert.equal(find(behind, "ws-overwrite"), null, "a clean tab has nothing to overwrite with");
+
+  // 7. Merge Changes group & conflict resolution bar.
+  ws.changes = [
+    { path: "notes/secret.md", status: "U", indexStatus: "U", worktreeStatus: "U", from: null, fresh: false, staged: false },
+    { path: "scripts/a.sh", status: "M", indexStatus: null, worktreeStatus: "M", from: null, fresh: false, staged: false },
+  ];
+  const mergeTree = draw();
+  assert.ok(strings(find(mergeTree, "ws-group-conflicts")).includes("Merge Changes  1"), "conflicted files sit in Merge Changes");
+  assert.ok(strings(find(mergeTree, "ws-group-staged")).includes("Staged Changes  0"), "conflicted files are not listed as staged");
+  assert.ok(strings(find(mergeTree, "ws-group-unstaged")).includes("Changes  1"), "non-conflicted worktree edits stay in Changes");
+
+  const conflictText = "before\n<<<<<<< Updated upstream\nours\n=======\ntheirs\n>>>>>>> Stashed changes\nafter\n";
+  ws.tabs = [{
+    kind: "file", key: "file::/repo/notes/secret.md", path: "/repo/notes/secret.md", on: null,
+    text: conflictText, saved: conflictText, dirty: false, rendered: false, isConflict: true,
+    state: {
+      _v: conflictText,
+      _sel: { start: 0, end: 0 },
+      value() { return this._v; },
+      selected_range() { return this._sel; },
+      set_selected_range(r) { this._sel = r; },
+      replace(t) { this._v = this._v.slice(0, this._sel.start) + t + this._v.slice(this._sel.end); },
+      focus() {},
+      on() {},
+    },
+  }];
+  ws.active = "file::/repo/notes/secret.md";
+  const conflictView = draw();
+  assert.ok(find(conflictView, "ws-conflict-bar"), "conflict bar renders when markers exist");
+  fire(find(conflictView, "ws-conflict-ours"), "on_click", {}, cx);
+  assert.strictEqual(ws.tabs[0].state.value(), "before\nours\nafter\n", "Accept Current replaces conflict block cleanly");
+  assert.strictEqual(ws.tabs[0].dirty, true, "resolving conflict marks tab dirty");
+  const resolvedView = draw();
+  assert.ok(find(resolvedView, "ws-conflict-resolved-bar"), "resolved bar offers Save & Stage once markers are gone");
 }
 
 module.exports = { runChangesUiChecks };
