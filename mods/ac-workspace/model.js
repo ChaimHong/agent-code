@@ -340,3 +340,155 @@ export function markdownRow(text, inFence = null) {
   push(null, rest.slice(at));
   return { spans: out.length ? out : [{ kind: null, text }], inFence };
 }
+
+function isHighSurrogate(c) { return c >= 0xd800 && c <= 0xdbff; }
+function isLowSurrogate(c) { return c >= 0xdc00 && c <= 0xdfff; }
+
+function clampSurrogate(text, pos) {
+  if (pos > 0 && pos < text.length && isLowSurrogate(text.charCodeAt(pos)) && isHighSurrogate(text.charCodeAt(pos - 1))) {
+    return pos - 1;
+  }
+  return pos;
+}
+
+function prevCharOffset(text, pos) {
+  if (pos <= 0) return 0;
+  if (pos >= 2 && text[pos - 1] === "\n" && text[pos - 2] === "\r") return pos - 2;
+  if (pos >= 2 && isLowSurrogate(text.charCodeAt(pos - 1)) && isHighSurrogate(text.charCodeAt(pos - 2))) return pos - 2;
+  return pos - 1;
+}
+
+function nextCharOffset(text, pos) {
+  if (pos >= text.length) return text.length;
+  if (pos + 1 < text.length && text[pos] === "\r" && text[pos + 1] === "\n") return pos + 2;
+  if (pos + 1 < text.length && isHighSurrogate(text.charCodeAt(pos)) && isLowSurrogate(text.charCodeAt(pos + 1))) return pos + 2;
+  return pos + 1;
+}
+
+function lineStartOffset(text, pos) {
+  if (pos <= 0) return 0;
+  const idx = text.lastIndexOf("\n", pos - 1);
+  return idx === -1 ? 0 : idx + 1;
+}
+
+function lineEndOffset(text, pos) {
+  let idx = text.indexOf("\n", pos);
+  if (idx === -1) idx = text.length;
+  if (idx > 0 && text[idx - 1] === "\r") idx--;
+  return idx;
+}
+
+/**
+ * Compute the cursor move or text replacement for an Emacs-style keybinding
+ * inside the file editor. Offsets are UTF-16 code units, matching EditorState.
+ */
+export function emacsEdit(text, sel, op, opts = {}) {
+  const lo = Math.min(sel.start, sel.end);
+  const hi = Math.max(sel.start, sel.end);
+  const hasSel = lo !== hi;
+
+  if (op === "b") return { cursor: hasSel ? lo : prevCharOffset(text, lo), goalCol: null };
+  if (op === "f") return { cursor: hasSel ? hi : nextCharOffset(text, hi), goalCol: null };
+  if (op === "a") return { cursor: lineStartOffset(text, lo), goalCol: null };
+  if (op === "e") return { cursor: lineEndOffset(text, hi), goalCol: null };
+
+  if (op === "p") {
+    const ls = lineStartOffset(text, lo);
+    const goalCol = opts.goalCol ?? (lo - ls);
+    if (ls === 0) return { cursor: 0, goalCol };
+    const prevEnd = (ls >= 2 && text[ls - 2] === "\r") ? ls - 2 : ls - 1;
+    const prevStart = lineStartOffset(text, prevEnd);
+    return { cursor: clampSurrogate(text, Math.min(prevEnd, prevStart + goalCol)), goalCol };
+  }
+
+  if (op === "n") {
+    const ls = lineStartOffset(text, hi);
+    const goalCol = opts.goalCol ?? (hi - ls);
+    const nl = text.indexOf("\n", hi);
+    if (nl === -1) return { cursor: text.length, goalCol };
+    const nextStart = nl + 1;
+    const nextEnd = lineEndOffset(text, nextStart);
+    return { cursor: clampSurrogate(text, Math.min(nextEnd, nextStart + goalCol)), goalCol };
+  }
+
+  if (opts.readonly) return null;
+
+  if (op === "h") {
+    const from = hasSel ? lo : prevCharOffset(text, lo);
+    const to = hasSel ? hi : lo;
+    if (from === to) return null;
+    return { replace: { start: from, end: to, text: "", cursor: from }, goalCol: null };
+  }
+
+  if (op === "d") {
+    const from = lo;
+    const to = hasSel ? hi : nextCharOffset(text, lo);
+    if (from === to) return null;
+    return { replace: { start: from, end: to, text: "", cursor: from }, goalCol: null };
+  }
+
+  if (op === "k") {
+    const le = lineEndOffset(text, lo);
+    const to = lo < le ? le : nextCharOffset(text, lo);
+    if (lo === to) return null;
+    return {
+      replace: { start: lo, end: to, text: "", cursor: lo },
+      goalCol: null,
+      killRing: text.slice(lo, to),
+    };
+  }
+
+  if (op === "u") {
+    const ls = lineStartOffset(text, lo);
+    if (lo === ls) return null;
+    return {
+      replace: { start: ls, end: lo, text: "", cursor: ls },
+      goalCol: null,
+      killRing: text.slice(ls, lo),
+    };
+  }
+
+  if (op === "w") {
+    if (hasSel) {
+      return {
+        replace: { start: lo, end: hi, text: "", cursor: lo },
+        goalCol: null,
+        killRing: text.slice(lo, hi),
+      };
+    }
+    if (lo === 0) return null;
+    let i = lo;
+    if (text[i - 1] === "\n") {
+      i = prevCharOffset(text, i);
+    } else {
+      while (i > 0 && /[ \t]/.test(text[i - 1])) i--;
+      while (i > 0 && !/[ \t\r\n]/.test(text[i - 1])) i--;
+    }
+    const from = clampSurrogate(text, i);
+    return {
+      replace: { start: from, end: lo, text: "", cursor: from },
+      goalCol: null,
+      killRing: text.slice(from, lo),
+    };
+  }
+
+  if (op === "y") {
+    const kr = opts.killRing ?? "";
+    if (!kr) return null;
+    return { replace: { start: lo, end: hi, text: kr, cursor: lo + kr.length }, goalCol: null };
+  }
+
+  if (op === "t") {
+    const ls = lineStartOffset(text, lo);
+    const le = lineEndOffset(text, lo);
+    if (lo <= ls || le - ls < 2) return null;
+    const p2End = lo >= le ? le : nextCharOffset(text, lo);
+    const p1End = prevCharOffset(text, p2End);
+    const p1Start = prevCharOffset(text, p1End);
+    const c1 = text.slice(p1Start, p1End);
+    const c2 = text.slice(p1End, p2End);
+    return { replace: { start: p1Start, end: p2End, text: c2 + c1, cursor: p2End }, goalCol: null };
+  }
+
+  return null;
+}

@@ -11,7 +11,7 @@ const read = (name) => fs.readFileSync(path.join(here, "..", name), "utf8");
 
 // import-free checks: the module text, with its one Herdr import dropped.
 const model = read("model.js").replace(/^import .*$/m, "").replace(/^export /gm, "");
-const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, readDiff, diffMapBars, displayColumns, untab, location, placeKey, normPath, shouldReloadTab, changeStamp, changedPaths, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath };")();
+const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, readDiff, diffMapBars, displayColumns, untab, location, placeKey, normPath, shouldReloadTab, changeStamp, changedPaths, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath, emacsEdit };")();
 
 (async () => {
   const m = load(model);
@@ -458,6 +458,40 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
   assert.strictEqual(rp.isRepoIgnored("/Users/alice/proj/sub", ["~/proj/sub"], "/Users/alice"), true);
   assert.strictEqual(rp.isRepoIgnored("/Users/alice/proj/sub2", ["~/proj/sub"], "/Users/alice"), false);
   assert.strictEqual(rp.isRepoIgnored("/w/client", ["HybridCLRData"]), false);
+
+  // Emacs editor keybindings.
+  const applyEmacs = (text, pos, op, opts) => m.emacsEdit(text, typeof pos === "number" ? { start: pos, end: pos } : pos, op, opts);
+  const applyReplace = (text, res) => text.slice(0, res.replace.start) + res.replace.text + text.slice(res.replace.end);
+  assert.strictEqual(applyEmacs("abc\ndef", 2, "b").cursor, 1);
+  assert.strictEqual(applyEmacs("a😀b", 3, "b").cursor, 1); // steps over surrogate pair
+  assert.strictEqual(applyEmacs("a😀b", 1, "f").cursor, 3);
+  assert.strictEqual(applyEmacs("abc\ndef", { start: 1, end: 3 }, "b").cursor, 1);
+  assert.strictEqual(applyEmacs("abc\ndef", { start: 1, end: 3 }, "f").cursor, 3);
+  assert.strictEqual(applyEmacs("abc\ndef", 5, "a").cursor, 4);
+  assert.strictEqual(applyEmacs("abc\ndef", 4, "e").cursor, 7);
+  // Vertical movement preserves goalCol across a short middle line.
+  const p1 = applyEmacs("abcdef\nxy\n123456", 15, "p");
+  assert.strictEqual(p1.cursor, 9);
+  assert.strictEqual(p1.goalCol, 5);
+  const p2 = applyEmacs("abcdef\nxy\n123456", p1.cursor, "p", { goalCol: p1.goalCol });
+  assert.strictEqual(p2.cursor, 5);
+  const n1 = applyEmacs("abcdef\nxy\n123456", 5, "n");
+  assert.strictEqual(n1.cursor, 9);
+  const n2 = applyEmacs("abcdef\nxy\n123456", n1.cursor, "n", { goalCol: n1.goalCol });
+  assert.strictEqual(n2.cursor, 15);
+  // Editing operations.
+  assert.strictEqual(applyReplace("a😀b", applyEmacs("a😀b", 3, "h")), "ab");
+  assert.strictEqual(applyReplace("a😀b", applyEmacs("a😀b", 1, "d")), "ab");
+  const k1 = applyEmacs("hello world\nnext", 5, "k");
+  assert.strictEqual(applyReplace("hello world\nnext", k1), "hello\nnext");
+  assert.strictEqual(k1.killRing, " world");
+  const k2 = applyEmacs("hello\nnext", 5, "k");
+  assert.strictEqual(applyReplace("hello\nnext", k2), "hellonext");
+  assert.strictEqual(applyReplace("hello world", applyEmacs("hello world", 5, "u")), " world");
+  assert.strictEqual(applyReplace("foo bar  ", applyEmacs("foo bar  ", 9, "w")), "foo ");
+  assert.strictEqual(applyReplace("xy", applyEmacs("xy", 2, "y", { killRing: " world" })), "xy world");
+  assert.strictEqual(applyReplace("ab", applyEmacs("ab", 1, "t")), "ba");
+  assert.strictEqual(applyEmacs("abc", 1, "k", { readonly: true }), null);
 
   await require("./check-changes-ui.cjs").runChangesUiChecks();
 

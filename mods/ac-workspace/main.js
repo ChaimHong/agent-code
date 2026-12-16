@@ -5,7 +5,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Editor, EditorState, TextView, Scrollbar, ScrollHandle, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, notify, run, focused, nextCommand, checking, props, shared, setShared, openOverlay, pickFolder, spaces, appHome, home } from "herdr";
-import { location, placeKey, shouldReloadTab, changedPaths, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath, diffMapBars } from "./model.js";
+import { location, placeKey, shouldReloadTab, changedPaths, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath, diffMapBars, emacsEdit } from "./model.js";
 import { markdownEnterEdit, toggleMarkdownWrap, insertMarkdownLink, toggleTaskCheckbox, parseMarkdownOutline, buildOutlineTree, flattenOutlineTree, activeOutlineIndex, parseMarkdownLinkAt, resolveMarkdownTarget, linkifyMarkdownBareUrls } from "./markdown.js";
 import { STORE, readBuckets, loadBucket, saveBucket, tabOrder, nextPinPlace } from "./store.js";
 import * as git from "./git.js";
@@ -18,6 +18,23 @@ import * as search from "./search.js";
 import { Services } from "./services.js";
 import { perform, openDialog, silentValues } from "./graph/act.js";
 import GraphRole from "./graph/role.js";
+
+const EMACS_OPS = ["b", "f", "a", "e", "p", "n", "d", "h", "k", "u", "w", "y", "t"];
+
+function bindEditorKeys(cx) {
+  // Editor's underlying Input/Editor key context binds cmd-f and swallows it
+  // before mod:ac-workspace sees it; override it under acEditor so Cmd+F opens findBar.
+  const bindings = [
+    { keystroke: "cmd-f", action: "ac_workspace_find", context: "acEditor > Input" },
+    { keystroke: "cmd-f", action: "ac_workspace_find", context: "acEditor > Editor" },
+  ];
+  for (const op of EMACS_OPS) {
+    const action = `ac_workspace_emacs_${op}`;
+    bindings.push({ keystroke: `ctrl-${op}`, action, context: "acFileEditor > Input" });
+    bindings.push({ keystroke: `ctrl-${op}`, action, context: "acFileEditor > Editor" });
+  }
+  cx.bind_keys(bindings);
+}
 
 const ICON = (name) => `mods/ac-workspace/icons/${name}.svg`;
 // The two views ac-tabs' buttons pick. Source control carries the commit box, the changed files
@@ -140,14 +157,8 @@ class Workspace extends View {
     this.searchScope = null; // a folder picked with "Find in folder" narrows the search
     this.focusSearchPending = false;
     this.findOpen = false; this.findMatches = []; this.findAt = 0;
-    // Editor's underlying Input/Editor key context binds cmd-f/ctrl-f and swallows them
-    // before mod:ac-workspace sees them; override it under acEditor so Cmd+F opens findBar.
-    cx.bind_keys([
-      { keystroke: "cmd-f", action: "ac_workspace_find", context: "acEditor > Input" },
-      { keystroke: "ctrl-f", action: "ac_workspace_find", context: "acEditor > Input" },
-      { keystroke: "cmd-f", action: "ac_workspace_find", context: "acEditor > Editor" },
-      { keystroke: "ctrl-f", action: "ac_workspace_find", context: "acEditor > Editor" },
-    ]);
+    this.emacsGoalCol = null; this.emacsLastPos = null; this.emacsKillRing = "";
+    bindEditorKeys(cx);
     this.commitInput = InputState.new({ placeholder: "Message (⌘Enter commits what is staged)" });
     this.commitInput.on("submit", (_e, cx) => this.commit(cx));
     this.commitInput.on("change", (_e, cx) => cx.notify());
@@ -829,6 +840,31 @@ class Workspace extends View {
     tab.state.on("blur", () => { this.editorFocused = false; this.focusInEditor = false; });
   }
 
+  runEmacsAction(op, _cx) {
+    const tab = this.tab();
+    if (!tab || tab.kind !== "file" || !tab.state) return;
+    const text = tab.state.value();
+    const sel = tab.state.selected_range();
+    const keepGoal = (op === "p" || op === "n") && this.emacsLastPos === sel.start;
+    const res = emacsEdit(text, sel, op, {
+      readonly: tab.readonly,
+      goalCol: keepGoal ? this.emacsGoalCol : null,
+      killRing: this.emacsKillRing,
+    });
+    if (!res) return;
+    this.emacsGoalCol = res.goalCol;
+    if (res.killRing !== undefined) this.emacsKillRing = res.killRing;
+    if (res.replace) {
+      tab.state.set_selected_range({ start: res.replace.start, end: res.replace.end });
+      tab.state.replace(res.replace.text);
+      tab.state.set_selected_range({ start: res.replace.cursor, end: res.replace.cursor });
+      this.emacsLastPos = res.replace.cursor;
+    } else if (res.cursor !== undefined) {
+      tab.state.set_selected_range({ start: res.cursor, end: res.cursor });
+      this.emacsLastPos = res.cursor;
+    }
+  }
+
   // True when the keyboard is inside this panel (a box or an editor). Informational: the cmd-.
   // toggle flips this.focusInEditor instead of trusting this.
   hasKeyboard() {
@@ -1492,14 +1528,7 @@ class Workspace extends View {
 
   closeFind(cx) {
     this.findOpen = false; this.findMatches = []; this.findAt = 0;
-    // Editor's underlying Input/Editor key context binds cmd-f/ctrl-f and swallows them
-    // before mod:ac-workspace sees them; override it under acEditor so Cmd+F opens findBar.
-    cx.bind_keys([
-      { keystroke: "cmd-f", action: "ac_workspace_find", context: "acEditor > Input" },
-      { keystroke: "ctrl-f", action: "ac_workspace_find", context: "acEditor > Input" },
-      { keystroke: "cmd-f", action: "ac_workspace_find", context: "acEditor > Editor" },
-      { keystroke: "ctrl-f", action: "ac_workspace_find", context: "acEditor > Editor" },
-    ]);
+    bindEditorKeys(cx);
     this.focusTab(this.tab(), cx);
     cx.notify();
   }
@@ -2844,7 +2873,8 @@ class Workspace extends View {
         })
         .child(tv);
     }
-    const ed = div().id("ws-md-editor-wrap").flex_1().min_w(0).min_h(0).overflow_hidden().p(4)
+    let ed = div().id("ws-md-editor-wrap").flex_1().min_w(0).min_h(0).overflow_hidden().p(4)
+      .key_context("acFileEditor")
       .when(isMarkdown(tab.path) && this.mdAltHeld, (el) => el.cursor_pointer())
       .on_size_change((box) => { this.mdEditorBox = box; })
       .on_mouse_up("left", (e, cx) => {
@@ -2856,6 +2886,9 @@ class Workspace extends View {
         }
       })
       .child(Editor.new(tab.state).font_family(mono).text_size(size).size_full());
+    for (const op of EMACS_OPS) {
+      ed = ed.on_action(`ac_workspace_emacs_${op}`, (_e, cx) => this.runEmacsAction(op, cx));
+    }
     if (isMarkdown(tab.path)) {
       const bar = this.mdToolbar(tab, t);
       return v_flex().flex_1().min_w(0).min_h(0)
