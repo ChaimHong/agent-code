@@ -3,16 +3,18 @@
 // confirm dialogs. Git's error stays in the dialog so the person can fix it.
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { props, closeOverlay, theme } from "herdr";
-import { dialogFor, initialValues, validate } from "./gitgraph.js";
+import { props, closeOverlay, theme, exec } from "herdr";
+import { dialogFor, initialValues, validate, isNonFastForwardError } from "./gitgraph.js";
 import { perform, rememberPushChoice } from "./act.js";
 import { icon } from "./menu.js";
 
 export class Dialog {
   init(cx) {
-    const { action, ctx } = props();
+    const { action, ctx, initialError } = props();
     this.spec = dialogFor(action, ctx);
     this.values = initialValues(action, ctx);
+    this.error = initialError ?? null;
+    this.confirmForce = false;
     this.focusedInput = 0;
     this.inputs = (this.spec.inputs ?? []).map((field, i) => {
       const state = InputState.new({ value: field.value ?? "" });
@@ -31,20 +33,46 @@ export class Dialog {
     } else this.handle.focus();
   }
 
-  confirm(cx) {
+  confirm(cx, extraValues = null) {
+    if (this.busy) return;
+    const { action, ctx, overlay } = props();
+    const values = extraValues ? { ...this.values, ...extraValues } : this.values;
+    const problem = validate(action, values, ctx);
+    if (problem) { this.error = problem; cx.notify(); return; }
+    // A push can be made silent from now on: remember that choice for this
+    // repository before running, so even a fast action leaves it behind.
+    rememberPushChoice(ctx, values);
+    this.busy = true; this.error = null; this.confirmForce = false;
+    cx.spawn(async (cx) => {
+      const result = await perform(action, values, ctx, { toast: false });
+      this.busy = false;
+      if (result.ok) closeOverlay(overlay);
+      else { this.error = result.message; cx.notify(); }
+    });
+    cx.notify();
+  }
+
+  pullAndPush(strategy, cx) {
     if (this.busy) return;
     const { action, ctx, overlay } = props();
     const problem = validate(action, this.values, ctx);
     if (problem) { this.error = problem; cx.notify(); return; }
-    // A push can be made silent from now on: remember that choice for this
-    // repository before running, so even a fast action leaves it behind.
-    rememberPushChoice(ctx, this.values);
-    this.busy = true; this.error = null;
+    this.busy = true; this.error = null; this.confirmForce = false;
     cx.spawn(async (cx) => {
-      const result = await perform(action, this.values, ctx, { toast: false });
+      const pullResult = await perform({ type: "pullDiverged", upstream: ctx.upstream }, { strategy }, ctx, { toast: false });
+      if (!pullResult.ok) {
+        this.busy = false;
+        this.error = pullResult.message;
+        cx.notify();
+        return;
+      }
+      const head = await exec("git", ["rev-parse", "--verify", "-q", "HEAD"], { cwd: ctx.root, on: ctx.on }).catch(() => ({ code: 1, stdout: "" }));
+      const nextHead = head.code === 0 ? head.stdout.trim() : ctx.head;
+      const pushCtx = { ...ctx, head: nextHead };
+      const pushResult = await perform(action, this.values, pushCtx, { toast: false });
       this.busy = false;
-      if (result.ok) closeOverlay(overlay);
-      else { this.error = result.message; cx.notify(); }
+      if (pushResult.ok) closeOverlay(overlay);
+      else { this.error = pushResult.message; cx.notify(); }
     });
     cx.notify();
   }
@@ -92,6 +120,23 @@ export class Dialog {
           .child(div().text_color(t.foreground).child(c.label));
       }))
       .when(Boolean(this.error), (el) => el.child(div().pt(12).text_size(12).text_color(t.ansi1).child(this.error)))
+      .when(props().action?.type === "push" && isNonFastForwardError(this.error), (el) => el.child(
+        v_flex().pt(10).gap(6)
+          .child(div().text_size(11.5).text_color(t.muted).child("Remote has newer commits. Pull first or force push:"))
+          .child(h_flex().gap(6).flex_wrap()
+            .child(button("gd-pull-rebase", "Pull (Rebase) & Push", false, (_e, cx) => this.pullAndPush("rebase", cx)))
+            .child(button("gd-pull-merge", "Pull (Merge) & Push", false, (_e, cx) => this.pullAndPush("merge", cx)))
+            .child(h_flex().id("gd-force-lease").h(32).px(12).items_center().rounded(8).border_1()
+              .border_color(t.ansi1).bg(this.confirmForce ? t.ansi1 : t.raised)
+              .text_color(this.confirmForce ? t.background : t.ansi1).text_size(12).font_medium().cursor_pointer()
+              .hover((st) => st.opacity(0.88))
+              .on_click((_e, cx) => {
+                if (this.busy) return;
+                if (!this.confirmForce) { this.confirmForce = true; cx.notify(); return; }
+                this.confirm(cx, { forceWithLease: true });
+              })
+              .child(this.confirmForce ? "Confirm Force (--force-with-lease)" : "Force Push (lease)")))
+      ))
       .child(div().flex_1())
       .child(h_flex().pt(16).gap(8).justify_end()
         .child(button("gd-cancel", "Cancel", false, () => closeOverlay(props().overlay)))

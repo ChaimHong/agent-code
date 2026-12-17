@@ -17,7 +17,7 @@ import { removeEntry } from "./file-actions.js";
 import { Graph, graphHooks, KEYS } from "./graph/graph.js";
 import * as search from "./search.js";
 import { Services } from "./services.js";
-import { perform, openDialog, silentValues } from "./graph/act.js";
+import { perform, performInteractive, openDialog, silentValues } from "./graph/act.js";
 import GraphRole from "./graph/role.js";
 
 const EMACS_OPS = ["b", "f", "a", "e", "p", "n", "d", "h", "k", "u", "w", "y", "t"];
@@ -175,12 +175,9 @@ class Workspace extends View {
     // The repository rows read their own dirty counts and ahead/behind: nothing else watches
     // them. 15 s, paused while the window is in the background, as the changed files are.
     cx.timer.every(15000, (cx) => {
-      if (!this.scannedKey || this.readingRows) return;
+      if (!this.scannedKey) return;
       if (typeof window !== "undefined" && window.is_window_active && !window.is_window_active()) return;
-      this.readingRows = true;
-      cx.spawn(async (cx) => {
-        try { await this.readRepoRows(cx); } finally { this.readingRows = false; }
-      });
+      this.triggerRepoRows(cx);
     });
     // `ac-workspace.show:<files|changes|editor>` (the tab bar's view buttons),
     // `ac-workspace.save` and `ac-workspace.close-tab` (keys.json), `ac-workspace.commit`.
@@ -391,7 +388,7 @@ class Workspace extends View {
     if (this.map !== key) {
       this.map = key;
       this.cancelSearch();
-      this.changes = []; this.root = null; this.hasHead = false; this.error = null; this.limited = false;
+      this.changes = []; this.root = null; this.hasHead = false; this.error = null; this.limited = false; this.inProgressOp = null;
       this.folders = new Map(); this.expanded = new Set(); this.selected = null;
         this.ready = false; this.nextAt = 0;
       // A picked repository follows its space, not the focused folder; leaving the
@@ -407,7 +404,7 @@ class Workspace extends View {
     this.picked = picked && typeof picked.cwd === "string" ? { cwd: picked.cwd, on: picked.on ?? null } : null;
     this.keep();
     // Files keeps its tree: only what Source control reads comes back empty.
-    this.root = null; this.changes = []; this.hasHead = false; this.error = null; this.limited = false;
+    this.root = null; this.changes = []; this.hasHead = false; this.error = null; this.limited = false; this.inProgressOp = null;
     this.selected = null; this.ready = false; this.nextAt = 0;
     this.scannedKey = null; this.repos = []; this.repoStatus = {};
     this.graph.folder = this.picked?.cwd ?? null;
@@ -479,6 +476,22 @@ class Workspace extends View {
     });
   }
 
+  triggerRepoRows(cx) {
+    if (!this.scannedKey) return;
+    if (this.readingRows) { this.rowsPending = true; return; }
+    this.readingRows = true;
+    cx.spawn(async (cx) => {
+      try {
+        do {
+          this.rowsPending = false;
+          await this.readRepoRows(cx);
+        } while (this.rowsPending);
+      } finally {
+        this.readingRows = false;
+      }
+    });
+  }
+
   // Every row's status, one `git status` each, on the machine its folder is on. Kept in one
   // place so the scan, the timer and the .git watchers all read the same way.
   async readRepoRows(cx) {
@@ -511,7 +524,7 @@ class Workspace extends View {
             await watchFolder(`${repo.path}/.git`);
             if (this.scannedKey !== key) break;
             if (!(this.repos ?? []).some((r) => r.path === repo.path)) break;
-            if (!this.readingRows) { this.readingRows = true; try { await this.readRepoRows(cx); } finally { this.readingRows = false; } }
+            if (!this.readingRows) { this.triggerRepoRows(cx); }
           }
         } catch { /* a worktree's .git is a file: the timer covers it */ }
         this.rowsWatched.delete(repo.path);
@@ -525,7 +538,7 @@ class Workspace extends View {
     const changed = shared(KEYS.changed);
     // A Git action (a discard, a commit run from the graph's pull/push, another window's
     // checkout) moved files under the open tabs: they read the disk again, not just the list.
-    if (changed !== this.seenChange) { this.seenChange = changed; this.nextAt = 0; this.reloadChangedTabs(cx); }
+    if (changed !== this.seenChange) { this.seenChange = changed; this.nextAt = 0; this.reloadChangedTabs(cx); this.triggerRepoRows(cx); }
     const p = this.place();
     if (placeKey(p) !== this.map) return this.refresh(cx, true);
     // Search needs the repository root resolved once too, so a search opened
@@ -549,7 +562,7 @@ class Workspace extends View {
     const used = this.repoPlace();
     const filesKey = placeKey(p);
     if (filesKey !== this.map) {
-      this.map = filesKey; this.root = null; this.filesRoot = null; this.changes = []; this.hasHead = false; this.error = null; this.limited = false;
+      this.map = filesKey; this.root = null; this.filesRoot = null; this.changes = []; this.hasHead = false; this.error = null; this.limited = false; this.inProgressOp = null;
       this.folders = new Map(); this.expanded = new Set(); this.selected = null;
       this.ready = false; this.nextAt = 0;
       this.repos = []; this.repoStatus = {}; this.scannedKey = null; this.repoSkipped = false;
@@ -575,7 +588,7 @@ class Workspace extends View {
         }
         const root = this.picked ? this.picked.cwd : folderRoot;
         this.root = root;
-        if (!root) { this.error = "Select a repository below, or focus a terminal in one."; this.changes = []; this.ready = true; return; }
+        if (!root) { this.error = "Select a repository below, or focus a terminal in one."; this.changes = []; this.inProgressOp = null; this.ready = true; return; }
         this.error = null;
         const read = await git.readChanges(root, on);
         if (map !== this.map || placeKey(this.repoPlace()) !== key) return;
@@ -584,7 +597,7 @@ class Workspace extends View {
         // covers this machine, so this comparison is the fallback that closes the gap. Only
         // the paths that actually moved are reloaded, not every tab.
         const moved = changedPaths(root, this.changes, read.files);
-        this.changes = read.files; this.hasHead = read.hasHead; this.limited = read.limited;
+        this.changes = read.files; this.hasHead = read.hasHead; this.limited = read.limited; this.inProgressOp = read.inProgress ?? null;
         if (moved.length) this.reloadChangedTabs(cx, moved, on ?? null);
         this.ready = true;
         if (map === this.map && this.view === "files" && folderRoot) this.loadFolder(folderRoot, map, cx);
@@ -1329,13 +1342,42 @@ class Workspace extends View {
     if (!st || !st.branch || st.error || st.detached) return;
     if (kind === "pull" ? (!st.upstream || st.gone) : !remotes.length) return;
     const on = this.repoPlace().on;
-    const ctx = { root: path, on, current: st.branch, head: st.head, branches: [st.branch], remotes };
+    const ctx = { root: path, on, current: st.branch, head: st.head, upstream: st.upstream ?? null, branches: [st.branch], remotes };
+    if (kind === "pull" && (st.ahead ?? 0) > 0 && (st.behind ?? 0) > 0) {
+      openDialog({ type: "pullDiverged", upstream: st.upstream, ahead: st.ahead, behind: st.behind }, ctx, { forceOpen: true });
+      return;
+    }
     const action = kind === "pull" ? { type: "pull", upstream: st.upstream } : { type: "push", name: st.branch };
     // The dialog calls perform on confirm; perform stamps KEYS.changed, which our poll
     // watches, so both the history and this Source control list refresh themselves.
     if (openDialog(action, ctx)) return;
     const values = silentValues(action, ctx);
-    cx.spawn(async (cx) => { await perform(action, values, ctx); });
+    cx.spawn(async (cx) => { await performInteractive(action, values, ctx); });
+  }
+
+  runInProgressOp(kind, cx) {
+    if (!this.root || !this.inProgressOp || this.busy) return;
+    const root = this.root, on = this.repoPlace().on ?? null;
+    const op = this.inProgressOp;
+    const type = op === "rebase"
+      ? (kind === "continue" ? "rebaseContinue" : "rebaseAbort")
+      : (kind === "continue" ? "mergeContinue" : "mergeAbort");
+    const st = this.repoStatus?.[root] ?? {};
+    this.busy = kind === "continue" ? "Continuing…" : "Aborting…";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const [headRes, branchRes] = await Promise.all([
+        exec("git", ["rev-parse", "--verify", "-q", "HEAD"], { cwd: root, on }).catch(() => ({ code: 1, stdout: "" })),
+        exec("git", ["symbolic-ref", "-q", "--short", "HEAD"], { cwd: root, on }).catch(() => ({ code: 1, stdout: "" })),
+      ]);
+      const head = headRes.code === 0 ? headRes.stdout.trim() : null;
+      const current = branchRes.code === 0 ? branchRes.stdout.trim() : null;
+      const ctx = { root, on, current, head, branches: st.branch ? [st.branch] : [], remotes: st.remotes ?? [] };
+      await perform({ type }, {}, ctx);
+      this.busy = null;
+      this.refresh(cx, true);
+      cx.notify();
+    });
   }
 
   // Reveal the file currently open in the editor's active tab. The Files view can then
@@ -2156,6 +2198,13 @@ class Workspace extends View {
     const groupBody = (entries, group, side) => v_flex().flex_none().children(groupRows(entries, group, side));
 
     const changesOpen = fold("changes"), historyOpen = fold("history");
+    const inProgressBanner = this.inProgressOp ? h_flex().flex_none().px(10).py(6).gap(6).items_center().border_b(1).border_color(t.border).bg(t.raised)
+      .child(div().flex_1().min_w(0).truncate().text_size(11).font_medium().text_color(conflictEntries.length > 0 ? t.ansi1 : t.accent)
+        .child(`${this.inProgressOp === "rebase" ? "Rebase" : "Merge"} in progress${conflictEntries.length ? ` (${conflictEntries.length} conflict${conflictEntries.length > 1 ? "s" : ""})` : ""}`))
+      .when(!this.busy && conflictEntries.length === 0, (e) => e.child(div().id("ws-op-continue").px(7).py(2).rounded(4).bg(t.solid).text_color(t.solid_foreground).text_size(10.5).cursor_pointer()
+        .hover((s) => s.opacity(0.88)).on_click((_e, cx) => this.runInProgressOp("continue", cx)).child("Continue")))
+      .when(!this.busy, (e) => e.child(div().id("ws-op-abort").px(7).py(2).rounded(4).border_1().border_color(t.ansi1).text_color(t.ansi1).text_size(10.5).cursor_pointer()
+        .hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.runInProgressOp("abort", cx)).child("Abort"))) : null;
     const commitBox = h_flex().flex_none().p(8).gap(6).border_b(1).border_color(t.border)
       .child(div().id("ws-commit").flex_1().min_w(0).h(30).px(8).flex().items_center().rounded(6).border_1().border_color(t.input)
         .child(Input.new(this.commitInput).h_full().text_size(11.5).text_color(t.foreground)))
@@ -2188,6 +2237,7 @@ class Workspace extends View {
     const historyH = clampHistory(this.historyHeight || room * 0.45);
     return v_flex().flex_1().min_h(0).child(head)
       .child(repoList)
+      .when(Boolean(inProgressBanner), (e) => e.child(inProgressBanner))
       .when(changesOpen, (e) => e
         .child(commitBox)
         .child(changesBody))

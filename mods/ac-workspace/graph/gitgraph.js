@@ -165,7 +165,8 @@ export function menuFor(target, ctx) {
       section(branch !== ctx.current && (local
         ? item(`Checkout ${branch}`, "branch", { type: "checkout", name: branch })
         : item("Checkout branch…", "branch", { type: "checkoutRemote", name, remote, branch }))),
-      section(item(`Merge into ${cur}…`, "merge", { type: "merge", ref: name, what: `remote branch ${name}` })),
+      section(item(`Merge into ${cur}…`, "merge", { type: "merge", ref: name, what: `remote branch ${name}` }),
+        item(`Rebase ${cur} on this branch…`, "rebase", { type: "rebase", ref: name, what: `remote branch ${name}` })),
       section(item("Delete remote branch…", "trash", { type: "deleteRemoteBranch", name, remote, branch })),
       section(item("Copy branch name", "copy", { type: "copy", text: name })),
     ];
@@ -256,7 +257,7 @@ export function dialogFor(action, ctx) {
         { value: "mixed", label: "Mixed", detail: "Keep every change, unstaged" },
         { value: "hard", label: "Hard", detail: "Discard every change", danger: true }] } };
     case "push": return { title: "Push branch", detail: `Push ${a.name}.`, choice: remoteChoice(ctx),
-      checks: [{ id: "upstream", label: "Set as upstream", value: true },
+      checks: [{ id: "upstream", label: "Set as upstream", value: !ctx.upstream },
         { id: "quiet", label: "Don't ask again for this repository", value: false }], confirm: "Push" };
     case "pushTag": return { title: "Push tag", detail: `Push the tag ${a.name}.`, choice: remoteChoice(ctx), confirm: "Push" };
     case "commit": return { title: "Commit", detail: ctx.current ? `Commit to ${ctx.current}.` : "You're on a detached HEAD: the commit belongs to no branch until you create one.",
@@ -265,6 +266,14 @@ export function dialogFor(action, ctx) {
       checks: [{ id: "all", label: "Stage every change first (untracked too)", value: !a.staged }], confirm: "Commit" };
     // Pull runs without a dialog: it is fast-forward-only and non-destructive.
     case "pull": return null;
+    case "pullDiverged": return {
+      title: "Pull diverged branch",
+      detail: a.reason || `Local branch ${cur} and ${a.upstream || "remote"} have diverged and cannot fast-forward.`,
+      choice: { id: "strategy", label: "Strategy", value: "rebase", options: [
+        { value: "rebase", label: "Rebase", detail: "Replay local commits on top of remote" },
+        { value: "merge", label: "Merge", detail: "Create a merge commit" }] },
+      confirm: "Pull",
+    };
     case "stash": return { title: "Stash uncommitted changes", inputs: [{ id: "message", label: "Message", value: "", optional: true }],
       checks: [{ id: "untracked", label: "Include untracked files", value: true }], confirm: "Stash" };
     case "resetUncommitted": return { title: "Reset uncommitted changes", detail: "Reset the working tree to HEAD.", confirm: "Reset",
@@ -317,6 +326,7 @@ export function commandsFor(a, v = {}, ctx = {}) {
   if (["push", "pushTag"].includes(a.type) && (!refName(v.remote) || !ctx.remotes?.includes(v.remote))) throw new Error("Invalid remote");
   if (a.type === "reset" && !["soft", "mixed", "hard"].includes(v.mode)) throw new Error("Invalid reset mode");
   if (a.type === "resetUncommitted" && !["mixed", "hard"].includes(v.mode)) throw new Error("Invalid reset mode");
+  if (a.type === "pullDiverged" && !["rebase", "merge"].includes(v.strategy)) throw new Error("Invalid pull strategy");
   if (a.type === "commit" && !String(v.message ?? "").trim()) throw new Error("Empty commit message");
   const name = String(v.name ?? "").trim(), message = String(v.message ?? "").trim();
   switch (a.type) {
@@ -336,12 +346,17 @@ export function commandsFor(a, v = {}, ctx = {}) {
     case "cherryPick": return [["cherry-pick", ...(a.merge ? ["-m", "1"] : []), a.hash]];
     case "revert": return [["revert", "--no-edit", ...(a.merge ? ["-m", "1"] : []), a.hash]];
     case "reset": return [["reset", `--${v.mode}`, a.hash]];
-    case "push": return [["push", ...(v.upstream ? ["--set-upstream"] : []), v.remote, a.name]];
+    case "push": return [["push", ...(v.forceWithLease ? ["--force-with-lease"] : []), ...(v.upstream ? ["--set-upstream"] : []), v.remote, a.name]];
     case "pushTag": return [["push", v.remote, `refs/tags/${a.name}`]];
     // The message is -m's own argument, so one starting with "-" stays a message.
     case "commit": return [...(v.all ? [["add", "--all"]] : []), ["commit", "-m", message]];
     // Fast-forward only, as manygit pulls: never a merge or a rebase.
     case "pull": return [["pull", "--ff-only", "--quiet"]];
+    case "pullDiverged": return [["pull", v.strategy === "rebase" ? "--rebase" : "--no-rebase", "--quiet"]];
+    case "mergeContinue": return [["-c", "core.editor=true", "merge", "--continue"]];
+    case "mergeAbort": return [["merge", "--abort"]];
+    case "rebaseContinue": return [["-c", "core.editor=true", "rebase", "--continue"]];
+    case "rebaseAbort": return [["rebase", "--abort"]];
     case "stash": return [["stash", "push", ...(v.untracked ? ["--include-untracked"] : []), ...(message ? ["-m", message] : [])]];
     case "resetUncommitted": return [["reset", `--${v.mode}`, "HEAD"]];
     case "fetch": return [["fetch", "--all"]];
@@ -366,10 +381,15 @@ export function doneText(a, v = {}) {
     case "cherryPick": return `Cherry-picked ${a.short}`;
     case "revert": return `Reverted ${a.short}`;
     case "reset": return `Reset to ${a.short} (${v.mode})`;
-    case "push": return `Pushed ${a.name} to ${v.remote}`;
+    case "push": return v.forceWithLease ? `Force pushed ${a.name} to ${v.remote}` : `Pushed ${a.name} to ${v.remote}`;
     case "pushTag": return `Pushed tag ${a.name} to ${v.remote}`;
     case "commit": return "Committed";
     case "pull": return `Pulled ${a.upstream}`;
+    case "pullDiverged": return v.strategy === "rebase" ? `Pulled ${a.upstream ?? ""} (rebased)`.trim() : `Pulled ${a.upstream ?? ""} (merged)`.trim();
+    case "mergeContinue": return "Completed merge";
+    case "mergeAbort": return "Aborted merge";
+    case "rebaseContinue": return "Continued rebase";
+    case "rebaseAbort": return "Aborted rebase";
     case "stash": return "Stashed uncommitted changes";
     case "resetUncommitted": return `Reset uncommitted changes (${v.mode})`;
     case "fetch": return "Fetched";
@@ -381,6 +401,15 @@ export function doneText(a, v = {}) {
 export function gitError(result) {
   const lines = (result.stderr || result.stdout || "").split("\n").map((l) => l.trimEnd()).filter((l) => l && !l.startsWith("hint:"));
   return lines.slice(-6).join("\n") || `git exited with ${result.code}`;
+}
+
+export function isNonFastForwardError(message) {
+  const text = String(message ?? "").toLowerCase();
+  return text.includes("non-fast-forward")
+    || text.includes("not possible to fast-forward")
+    || text.includes("fetch first")
+    || text.includes("diverging branches")
+    || text.includes("reconcile divergent branches");
 }
 
 // The files a commit changed against its first parent, joined from

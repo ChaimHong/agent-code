@@ -149,9 +149,11 @@ export async function readChanges(root, on) {
   // -M so a renamed file is two paths with one score rather than a delete plus an add.
   // The index's numbers (what a commit would take) and the worktree's are read apart: each
   // side of a file is a row of its own, with the lines that side holds.
-  const [staged, unstaged] = !tracked ? [{}, {}] : await Promise.all([
-    git(["diff", "--cached", "--numstat", "-z", "-M"]),
-    git(["diff", "--numstat", "-z", "-M"]),
+  const [staged, unstaged, mergeHead, rebaseHead] = await Promise.all([
+    tracked ? git(["diff", "--cached", "--numstat", "-z", "-M"]) : Promise.resolve({ code: 1, stdout: "" }),
+    tracked ? git(["diff", "--numstat", "-z", "-M"]) : Promise.resolve({ code: 1, stdout: "" }),
+    git(["rev-parse", "--verify", "-q", "MERGE_HEAD"]).catch(() => ({ code: 1 })),
+    git(["rev-parse", "--verify", "-q", "REBASE_HEAD"]).catch(() => ({ code: 1 })),
   ]);
   const stagedStats = staged.code === 0 ? parseNumstat(staged.stdout) : {};
   const worktreeStats = unstaged.code === 0 ? parseNumstat(unstaged.stdout) : {};
@@ -163,7 +165,8 @@ export async function readChanges(root, on) {
     const own = index ?? worktree ?? { add: 0, del: 0 };
     return { ...f, ...own, index: index ? { ...index } : null, worktree: worktree ? { ...worktree } : null };
   });
-  return { files, hasHead, limited: all.length > MAX_FILES };
+  const inProgress = rebaseHead.code === 0 ? "rebase" : mergeHead.code === 0 ? "merge" : null;
+  return { files, hasHead, limited: all.length > MAX_FILES, inProgress };
 }
 
 /** One file against one side of the index: `side` is "index" (what a commit would take,
