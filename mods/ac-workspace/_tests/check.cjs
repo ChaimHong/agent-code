@@ -338,9 +338,32 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
   // Pull needs no confirmation: its dialog is null, while Push still asks and
   // carries the per-repository "don't ask again" checkbox.
   const graphCode = read("graph/gitgraph.js").replace(/^import .*$/gm, "").replace(/^export /gm, "");
-  const gg = new Function(graphCode + "\nreturn { dialogFor, defaultRemote };\n")();
+  const gg = new Function(graphCode + "\nreturn { dialogFor, defaultRemote, menuFor, commandsFor, doneText, parseStashList, withStashes, labelsOf };\n")();
   const pushCtx = { root: "/repo", on: null, current: "main", head: "abc", remotes: ["origin", "upstream"] };
   assert.strictEqual(gg.dialogFor({ type: "pull", upstream: "origin/main" }, pushCtx), null);
+  assert.strictEqual(gg.dialogFor({ type: "stashPop" }, pushCtx), null);
+  assert.strictEqual(gg.dialogFor({ type: "stashApply", ref: "stash@{0}" }, pushCtx), null);
+  assert.ok(gg.dialogFor({ type: "stashDrop", ref: "stash@{0}" }, pushCtx)?.danger);
+  assert.deepStrictEqual(gg.commandsFor({ type: "stashPop" }, {}, pushCtx), [["stash", "pop"]]);
+  assert.deepStrictEqual(gg.commandsFor({ type: "stashPop", ref: "stash@{1}" }, {}, pushCtx), [["stash", "pop", "stash@{1}"]]);
+  assert.deepStrictEqual(gg.commandsFor({ type: "stashApply", ref: "stash@{0}" }, {}, pushCtx), [["stash", "apply", "stash@{0}"]]);
+  assert.deepStrictEqual(gg.commandsFor({ type: "stashDrop", ref: "stash@{0}" }, {}, pushCtx), [["stash", "drop", "stash@{0}"]]);
+  assert.strictEqual(gg.doneText({ type: "stashPop" }), "Popped latest stash");
+  assert.strictEqual(gg.doneText({ type: "stashPop", ref: "stash@{1}" }), "Popped stash@{1}");
+  assert.strictEqual(gg.doneText({ type: "stashApply", ref: "stash@{0}" }), "Applied stash@{0}");
+  assert.strictEqual(gg.doneText({ type: "stashDrop", ref: "stash@{0}" }), "Dropped stash@{0}");
+  const stashes = gg.parseStashList(`${"a".repeat(40)}\x1f${"b".repeat(40)} ${"c".repeat(40)}\x1fstashes\x1e${"a".repeat(40)}\x1f${"b".repeat(40)} ${"c".repeat(40)}\x1fstash@{0}\x1fOn main: wip\x1eAlice\x1f1700000000\x1e`);
+  assert.strictEqual(stashes.length, 1);
+  assert.strictEqual(stashes[0].stash, "stash@{0}");
+  assert.deepStrictEqual(stashes[0].parents, ["b".repeat(40)]);
+  assert.strictEqual(gg.labelsOf(stashes[0])[0].kind, "stash");
+  assert.strictEqual(gg.withStashes([{ hash: stashes[0].hash }, { hash: "d".repeat(40) }], stashes).length, 2);
+  const stashMenu = gg.menuFor({ kind: "stash", stash: "stash@{0}", commit: stashes[0] }, pushCtx);
+  assert.deepStrictEqual(stashMenu.filter((it) => !it.separator).map((it) => it.action.type), ["stashPop", "stashApply", "stashDrop", "copy"]);
+  assert.ok(!gg.menuFor({ kind: "repo", path: "/repo", status: { dirty: 0 }, agents: [] }, { ...pushCtx, hasStash: false }).some((it) => it.action?.type === "stashPop"));
+  assert.ok(gg.menuFor({ kind: "repo", path: "/repo", status: { dirty: 0 }, agents: [] }, { ...pushCtx, hasStash: true }).some((it) => it.action?.type === "stashPop"));
+  assert.ok(gg.menuFor({ kind: "uncommitted", staged: false }, { ...pushCtx, hasStash: true }).some((it) => it.action?.type === "stashPop"));
+  assert.ok(!gg.menuFor({ kind: "uncommitted", staged: false }, { ...pushCtx, hasStash: false }).some((it) => it.action?.type === "stashPop"));
   const pushSpec = gg.dialogFor({ type: "push", name: "main" }, pushCtx);
   assert.ok(pushSpec.checks.some((c) => c.id === "quiet"));
   assert.strictEqual(gg.defaultRemote(pushCtx), "origin");

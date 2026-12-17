@@ -69,6 +69,39 @@ export function parseStatus(text) {
   });
 }
 
+// `git stash list --format=%H%x1f%P%x1f%gd%x1f%gs%x1f%an%x1f%ct%x1e`: stash entries as commit-like rows.
+export function parseStashList(text) {
+  const stashes = [];
+  for (const raw of text.split("\x1e")) {
+    const rec = raw.replace(/^\n+/, "");
+    if (!rec) continue;
+    const [hash, parents, selector, subject, author, time] = rec.split("\x1f");
+    if (!objectId(hash) || !/^stash@\{\d+\}$/.test(selector ?? "")) continue;
+    const firstParent = (parents ?? "").split(" ").find((p) => objectId(p));
+    stashes.push({
+      hash,
+      parents: firstParent ? [firstParent] : [],
+      author: author ?? "",
+      email: "",
+      time: /^\d+$/.test(time ?? "") ? Number(time) : 0,
+      refs: [{ kind: "stash", name: selector }],
+      subject: subject || selector,
+      head: false,
+      stash: selector,
+      dashed: true,
+    });
+  }
+  return stashes;
+}
+
+// Stashes sit right above history commits so they are always visible without scrolling.
+// Deduplicate by hash because `git log --all` also includes `refs/stash` as a plain commit.
+export function withStashes(commits, stashes) {
+  if (!stashes?.length) return commits;
+  const seen = new Set(stashes.map((s) => s.hash));
+  return [...stashes, ...commits.filter((c) => !seen.has(c.hash))];
+}
+
 // The working tree's changes as the newest row, drawn dashed to HEAD.
 export function withUncommitted(commits, changes, head) {
   if (!changes) return commits;
@@ -100,6 +133,7 @@ export function labelsOf(commit, remotesShown = true) {
   }
   for (const remote of remotes) if (!paired.has(remote.name)) labels.push({ kind: "remote", parts: [{ kind: "remote", name: remote.name, text: fit(remote.name, LABEL.MAX), icon: true }] });
   for (const ref of commit.refs) if (ref.kind === "tag") labels.push({ kind: "tag", parts: [{ kind: "tag", name: ref.name, text: fit(ref.name, LABEL.MAX), icon: true }] });
+  for (const ref of commit.refs) if (ref.kind === "stash") labels.push({ kind: "stash", parts: [{ kind: "stash", name: ref.name, text: fit(ref.name, LABEL.MAX), icon: true }] });
   // What's checked out comes first.
   labels.sort((a, b) => Number(Boolean(b.head)) - Number(Boolean(a.head)));
   for (const label of labels) {
@@ -143,9 +177,20 @@ export function menuFor(target, ctx) {
   if (target.kind === "uncommitted") {
     sections = [
       section(item("Commit…", "commit", { type: "commit", staged: Boolean(target.staged) })),
-      section(item("Stash uncommitted changes…", "stash", { type: "stash" })),
+      section(item("Stash uncommitted changes…", "stash", { type: "stash" }),
+        ctx.hasStash && item("Pop latest stash", "stash", { type: "stashPop" })),
       section(item("Reset uncommitted changes…", "reset", { type: "resetUncommitted" })),
       section(item("Show in Changes panel", "mods/changes/changes.svg", { type: "showChanges" })),
+    ];
+  } else if (target.kind === "stash") {
+    const ref = target.stash;
+    sections = [
+      section(
+        item(`Pop ${ref}`, "stash", { type: "stashPop", ref }),
+        item(`Apply ${ref}`, "stash", { type: "stashApply", ref }),
+        item(`Drop ${ref}…`, "trash", { type: "stashDrop", ref }),
+      ),
+      section(item("Copy stash name", "copy", { type: "copy", text: ref })),
     ];
   } else if (target.kind === "branch") {
     const name = target.name, current = name === ctx.current;
@@ -224,7 +269,9 @@ function repoMenu(r, ctx) {
     section(...sync),
     st.dirty > 0 ? section(item("Commit…", "commit", { type: "commit", staged: st.staged > 0 }),
       item("Stash uncommitted changes…", "stash", { type: "stash" }),
-      item("Reset uncommitted changes…", "reset", { type: "resetUncommitted" })) : [],
+      ctx.hasStash && item("Pop latest stash", "stash", { type: "stashPop" }),
+      item("Reset uncommitted changes…", "reset", { type: "resetUncommitted" }))
+      : (ctx.hasStash ? section(item("Pop latest stash", "stash", { type: "stashPop" })) : []),
     section(r.web && item(`Open on ${r.web.split("/")[2]}`, "cloud", { type: "openUrl", url: r.web }),
       item("Copy path", "copy", { type: "copy", text: r.path }),
       branch && item("Copy branch name", "copy", { type: "copy", text: branch })),
@@ -276,6 +323,7 @@ export function dialogFor(action, ctx) {
     };
     case "stash": return { title: "Stash uncommitted changes", inputs: [{ id: "message", label: "Message", value: "", optional: true }],
       checks: [{ id: "untracked", label: "Include untracked files", value: true }], confirm: "Stash" };
+    case "stashDrop": return { title: "Drop stash", detail: `Drop ${a.ref}? Its stashed changes will be permanently deleted.`, confirm: "Drop", danger: true };
     case "resetUncommitted": return { title: "Reset uncommitted changes", detail: "Reset the working tree to HEAD.", confirm: "Reset",
       choice: { id: "mode", label: "Mode", value: "mixed", options: [
         { value: "mixed", label: "Mixed", detail: "Unstage everything, keep the changes" },
@@ -328,6 +376,9 @@ export function commandsFor(a, v = {}, ctx = {}) {
   if (a.type === "resetUncommitted" && !["mixed", "hard"].includes(v.mode)) throw new Error("Invalid reset mode");
   if (a.type === "pullDiverged" && !["rebase", "merge"].includes(v.strategy)) throw new Error("Invalid pull strategy");
   if (a.type === "commit" && !String(v.message ?? "").trim()) throw new Error("Empty commit message");
+  if ((a.type === "stashApply" || a.type === "stashDrop" || (a.type === "stashPop" && a.ref !== undefined)) && !/^stash@\{\d+\}$/.test(a.ref ?? "")) {
+    throw new Error("Invalid stash reference");
+  }
   const name = String(v.name ?? "").trim(), message = String(v.message ?? "").trim();
   switch (a.type) {
     // "--" ends the arguments: a branch deleted since the graph was drawn fails
@@ -358,6 +409,9 @@ export function commandsFor(a, v = {}, ctx = {}) {
     case "rebaseContinue": return [["-c", "core.editor=true", "rebase", "--continue"]];
     case "rebaseAbort": return [["rebase", "--abort"]];
     case "stash": return [["stash", "push", ...(v.untracked ? ["--include-untracked"] : []), ...(message ? ["-m", message] : [])]];
+    case "stashPop": return [["stash", "pop", ...(a.ref ? [a.ref] : [])]];
+    case "stashApply": return [["stash", "apply", a.ref]];
+    case "stashDrop": return [["stash", "drop", a.ref]];
     case "resetUncommitted": return [["reset", `--${v.mode}`, "HEAD"]];
     case "fetch": return [["fetch", "--all"]];
     default: throw new Error("Unknown Git action");
@@ -391,6 +445,9 @@ export function doneText(a, v = {}) {
     case "rebaseContinue": return "Continued rebase";
     case "rebaseAbort": return "Aborted rebase";
     case "stash": return "Stashed uncommitted changes";
+    case "stashPop": return a.ref ? `Popped ${a.ref}` : "Popped latest stash";
+    case "stashApply": return `Applied ${a.ref}`;
+    case "stashDrop": return `Dropped ${a.ref}`;
     case "resetUncommitted": return `Reset uncommitted changes (${v.mode})`;
     case "fetch": return "Fetched";
     default: return "Done";

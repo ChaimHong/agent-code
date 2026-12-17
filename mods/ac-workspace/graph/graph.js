@@ -6,7 +6,7 @@ import { v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle } fr
 import { spaces, panes, focused, layout, exec, watchFolder, readTextFile, theme, settings, props, shared, setShared, openOverlay, closeOverlay, checking, home, notify, knownAgents, updates } from "herdr";
 import { hoverInside } from "./hover.js";
 import { layoutLanes } from "./lanes.js";
-import { READ, STATUS, UNCOMMITTED, LABEL, logArgs, parseLog, parseStatus, withUncommitted, labelsOf, hitLabel,
+import { READ, STATUS, UNCOMMITTED, LABEL, logArgs, parseLog, parseStatus, parseStashList, withUncommitted, withStashes, labelsOf, hitLabel,
   menuFor, menuHeight, fileArgs, joinFiles, diffArgs, diffRows } from "./gitgraph.js";
 import { perform, openDialog, showChanges } from "./act.js";
 import { icon } from "./menu.js";
@@ -126,22 +126,26 @@ const folderState = () => ({
 // (warm) for its history and refs; its uncommitted row comes when it's shown.
 async function readFolder(cwd, on, { all, remotes, limit, status: withStatus = true }) {
   const git = (args) => exec("git", [...READ, ...args], { cwd, on });
-  const [top, log, head, current, branches, remoteNames, status] = await Promise.all([
+  const [top, log, head, current, branches, remoteNames, stash, status] = await Promise.all([
     // One commit past the page says whether there are more, as Git Graph asks.
     exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }), git(logArgs({ all, remotes, limit: limit + 1 })),
     git(["rev-parse", "--verify", "-q", "HEAD"]), git(["symbolic-ref", "-q", "--short", "HEAD"]),
-    git(["for-each-ref", "--format=%(refname)", "refs/heads"]), git(["remote"]), withStatus ? git(STATUS) : null]);
+    git(["for-each-ref", "--format=%(refname)", "refs/heads"]), git(["remote"]),
+    git(["stash", "list", "--format=%H%x1f%P%x1f%gd%x1f%gs%x1f%an%x1f%ct%x1e"]), withStatus ? git(STATUS) : null]);
   if (top.code !== 0) return { state: "norepo", cwd, on };
   // A log that fails without a HEAD is a repository with no commits yet.
   if (log.code !== 0 && head.code === 0) throw new Error(log.stderr.trim());
   const base = log.code === 0 ? parseLog(log.stdout) : [];
+  const stashes = stash.code === 0 ? parseStashList(stash.stdout) : [];
   return {
     root: top.stdout.trim(), on, cwd, base: base.slice(0, limit), limit, hasMore: base.length > limit,
     head: head.code === 0 ? head.stdout.trim() : null, current: current.code === 0 ? current.stdout.trim() : null,
     branches: branches.stdout.split("\n").filter(Boolean).map((r) => r.replace(/^refs\/heads\//, "")),
     remoteNames: remoteNames.stdout.split("\n").filter(Boolean),
+    stashes,
+    hasStash: stashes.length > 0,
     files: status?.code === 0 ? parseStatus(status.stdout) : [],
-    signature: [log.stdout, head.stdout, current.stdout, branches.stdout, remoteNames.stdout].join("\0"), scope: scopeOf({ all, remotes }),
+    signature: [log.stdout, head.stdout, current.stdout, branches.stdout, remoteNames.stdout, stash.stdout].join("\0"), scope: scopeOf({ all, remotes }),
   };
 }
 
@@ -378,15 +382,16 @@ export class Graph {
   repoMenu(r, cx) {
     const st = this.statuses.get(r.path), on = this.on, where = on ?? "";
     cx.spawn(async (cx) => {
-      const [remotes, agents] = await Promise.all([
+      const [remotes, agents, hasStash] = await Promise.all([
         exec("git", REMOTES, { cwd: r.path, on }).then((o) => parseRemotes(o.stdout)).catch(() => []),
         // Herdr's + menu keeps the same list: use it at once rather than wait for the shell.
         this.agents.get(where) ?? shared("new-menu.agents")?.[where] ?? knownAgents({ on }).catch(() => []),
+        exec("git", [...READ, "rev-parse", "--verify", "-q", "refs/stash"], { cwd: r.path, on }).then((o) => o.code === 0).catch(() => false),
       ]);
       const installed = agents.filter((a) => a.installed);
       this.agents.set(where, agents);
       const web = webUrl((remotes.find((x) => x.name === "origin") ?? remotes[0])?.url ?? "");
-      const ctx = { root: r.path, on, current: st?.detached ? null : st?.branch ?? null, head: st?.head ?? null, branches: [], remotes: remotes.map((x) => x.name) };
+      const ctx = { root: r.path, on, current: st?.detached ? null : st?.branch ?? null, head: st?.head ?? null, branches: [], remotes: remotes.map((x) => x.name), hasStash };
       const target = { kind: "repo", path: r.path, status: st, agents: installed, web };
       openOverlay({ mod: "ac-workspace", kind: "popup", at: "pointer", width: 268, height: menuHeight(menuFor(target, ctx)), props: { role: "menu", target, ctx } });
       // Ask again in the background, so a newly installed agent shows next time.
@@ -407,12 +412,12 @@ export class Graph {
   }
 
   build() {
-    const commits = withUncommitted(this.base, this.files.length, this.head);
+    const commits = withUncommitted(withStashes(this.base, this.stashes), this.files.length, this.head);
     const { rows, width } = layoutLanes(commits);
     this.commits = commits; this.rows = rows; this.lanes = width;
     this.labels = new Map(commits.map((c) => [c.hash, labelsOf(c, this.remotes)]));
     this.index = new Map(commits.map((c, i) => [c.hash, i]));
-    this.ctx = { root: this.root, on: this.on, current: this.current, head: this.head, branches: this.branches, remotes: this.remoteNames };
+    this.ctx = { root: this.root, on: this.on, current: this.current, head: this.head, branches: this.branches, remotes: this.remoteNames, hasStash: Boolean(this.hasStash) };
     this.state = commits.length ? "ready" : "empty"; this.error = null;
     if (this.selected && !this.index.has(this.selected)) { this.selected = null; this.details = null; this.diff = null; }
     if (this.expanded && !this.index.has(this.expanded)) { this.expanded = null; this.details = null; }
@@ -584,8 +589,9 @@ export class Graph {
     if (!commit || !this.ctx) return;
     if (e.bounds?.height) this.scale = e.bounds.height / this.rowH();
     const x = (e.local_position?.x ?? 0) / this.unit();
-    const hit = commit.uncommitted ? null : hitLabel(this.labels.get(key), x, this.graphWidth(), this.labelLimit());
+    const hit = commit.uncommitted || commit.stash ? null : hitLabel(this.labels.get(key), x, this.graphWidth(), this.labelLimit());
     const target = commit.uncommitted ? { kind: "uncommitted", commit: brief(commit), staged: this.files.some((f) => f.staged) }
+      : commit.stash ? { kind: "stash", stash: commit.stash, commit: brief(commit) }
       : hit && hit.part.kind !== "head" ? { kind: hit.part.kind, name: hit.part.name, commit: brief(commit) }
       : { kind: "commit", commit: brief(commit) };
     const items = menuFor(target, this.ctx);
@@ -818,22 +824,22 @@ export class Graph {
       else { const mid = (py(ya) + py(yb)) / 2; p = p.cubic_bezier_to(px(b), py(yb), px(a), mid, px(b), mid); }
       paths.set(key, { p, color });
     }
-    const color = commit.uncommitted ? t.dim : colors[row.lane % colors.length];
+    const color = commit.uncommitted ? t.dim : commit.stash ? t.accent : colors[row.lane % colors.length];
     const dot = div().absolute().left(x(row.lane) - 4).top(this.rowH() / 2 - 4).size(8).rounded(4);
     return div().relative().flex_none().w(width).h(this.rowH()).overflow_hidden()
       .children([...paths.values()].map(({ p, color }) => window.paint_path(p.build(), color).absolute().top(0).left(0).size_full()))
       // HEAD is a ring, as in Git Graph; uncommitted changes a gray one.
-      .child(commit.head || commit.uncommitted ? dot.bg(t.background).border(2).border_color(color) : dot.bg(color));
+      .child(commit.head || commit.uncommitted || commit.stash ? dot.bg(t.background).border(2).border_color(color) : dot.bg(color));
   }
 
   label(label, color, t, mono) {
     const current = label.kind === "branch" && label.head;
-    const edge = label.kind === "tag" ? t.ansi3 : label.kind === "head" ? t.accent : color;
+    const edge = label.kind === "tag" ? t.ansi3 : label.kind === "head" || label.kind === "stash" ? t.accent : color;
     return h_flex().flex_none().w(label.width).h(18).rounded(5).border_1().border_color(edge).overflow_hidden()
       .when(current, (e) => e.bg(color)).when(label.kind === "head", (e) => e.bg(t.accent))
       .children(label.parts.map((part, i) => {
-        const fg = current || part.kind === "head" ? t.background : part.kind === "tag" ? t.ansi3 : i > 0 ? t.muted : t.foreground;
-        const glyph = part.kind === "branch" ? (part.head ? "check" : "branch") : part.kind === "tag" ? "tag" : "cloud";
+        const fg = current || part.kind === "head" ? t.background : part.kind === "tag" ? t.ansi3 : part.kind === "stash" ? t.accent : i > 0 ? t.muted : t.foreground;
+        const glyph = part.kind === "branch" ? (part.head ? "check" : "branch") : part.kind === "tag" ? "tag" : part.kind === "stash" ? "stash" : "cloud";
         return h_flex().w(part.width).h_full().flex_none().px(LABEL.PAD).gap(3).items_center().overflow_hidden()
           .when(i > 0, (e) => e.border_l(1).border_color(edge).bg(current ? t.background + "33" : edge + "1f"))
           .when(Boolean(part.icon), (e) => e.child(svg(icon(glyph)).size(10).flex_none().text_color(fg)))

@@ -4,13 +4,14 @@
 // is the vendored git-graph column in graph/, whose pressed commit spreads its files out under it.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Editor, EditorState, TextView, Scrollbar, ScrollHandle, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
-import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, notify, run, focused, nextCommand, checking, props, shared, setShared, openOverlay, pickFolder, spaces, appHome, home } from "herdr";
+import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, notify, run, focused, nextCommand, checking, props, shared, setShared, openOverlay, pickFolder, spaces, appHome, home, knownAgents } from "herdr";
 import { location, placeKey, shouldReloadTab, changedPaths, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath, diffMapBars, emacsEdit } from "./model.js";
 import { parseConflicts, conflictResolutionEdit, resolveAllConflictsText, activeConflictIndex } from "./conflicts.js";
 import { markdownEnterEdit, toggleMarkdownWrap, insertMarkdownLink, toggleTaskCheckbox, parseMarkdownOutline, buildOutlineTree, flattenOutlineTree, activeOutlineIndex, parseMarkdownLinkAt, resolveMarkdownTarget, linkifyMarkdownBareUrls } from "./markdown.js";
 import { STORE, readBuckets, loadBucket, saveBucket, tabOrder, nextPinPlace } from "./store.js";
 import * as git from "./git.js";
-import { syncOf, ignoredRepositoriesFromSettings, isRepoIgnored } from "./graph/repos.js";
+import { syncOf, ignoredRepositoriesFromSettings, isRepoIgnored, REMOTES, parseRemotes, webUrl } from "./graph/repos.js";
+import { READ, menuFor, menuHeight } from "./graph/gitgraph.js";
 import { listFolder, joinPath, nameOf, dirOf, ancestorsOf, changedTree, relativeTo, changesUnder } from "./tree.js";
 import { FileName, FileMenu, TabMenu, items as fileMenuItems, menuHeight as fileMenuHeight, tabMenuItems } from "./file-overlays.js";
 import { removeEntry } from "./file-actions.js";
@@ -1355,6 +1356,31 @@ class Workspace extends View {
     cx.spawn(async (cx) => { await performInteractive(action, values, ctx); });
   }
 
+  openRepoMenu(r, st, cx) {
+    const on = this.repoPlace().on ?? null, where = on ?? "";
+    cx.spawn(async () => {
+      const [remotes, agents, hasStash] = await Promise.all([
+        exec("git", REMOTES, { cwd: r.path, on }).then((o) => parseRemotes(o.stdout)).catch(() => []),
+        shared("new-menu.agents")?.[where] ?? knownAgents({ on }).catch(() => []),
+        exec("git", [...READ, "rev-parse", "--verify", "-q", "refs/stash"], { cwd: r.path, on }).then((o) => o.code === 0).catch(() => false),
+      ]);
+      const installed = agents.filter((a) => a.installed);
+      const web = webUrl((remotes.find((x) => x.name === "origin") ?? remotes[0])?.url ?? "");
+      const ctx = {
+        root: r.path,
+        on,
+        current: st?.detached ? null : st?.branch ?? null,
+        head: st?.head ?? null,
+        upstream: st?.upstream ?? null,
+        branches: st?.branch ? [st.branch] : [],
+        remotes: remotes.map((x) => x.name),
+        hasStash,
+      };
+      const target = { kind: "repo", path: r.path, status: st, agents: installed, web };
+      openOverlay({ mod: "ac-workspace", kind: "popup", at: "pointer", width: 268, height: menuHeight(menuFor(target, ctx)), props: { role: "menu", target, ctx } });
+    });
+  }
+
   runInProgressOp(kind, cx) {
     if (!this.root || !this.inProgressOp || this.busy) return;
     const root = this.root, on = this.repoPlace().on ?? null;
@@ -1663,6 +1689,7 @@ class Workspace extends View {
       return h_flex().id(`ws-repo-${r.path}`).h(23).flex_none().pl(14).pr(8).gap(6).items_center().cursor_pointer()
         .when(here, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
         .tooltip(r.path).on_click((_e, cx) => this.pickRepo({ cwd: r.path, on: p.on ?? null }, cx))
+        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); if (st && !st.error) this.openRepoMenu(r, st, cx); })
         .child(svg(ICON("folder")).size(12).flex_none().text_color(here ? t.accent : t.muted))
         .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(here ? t.accent : t.foreground).child(label))
         .when(Boolean(st?.dirty), (e) => e.child(div().size(6).rounded(3).flex_none().bg(t.blocked)).child(div().text_size(10.5).text_color(t.blocked).child(String(st.dirty))))
