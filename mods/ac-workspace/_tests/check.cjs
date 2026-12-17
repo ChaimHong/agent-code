@@ -11,7 +11,7 @@ const read = (name) => fs.readFileSync(path.join(here, "..", name), "utf8");
 
 // import-free checks: the module text, with its one Herdr import dropped.
 const model = read("model.js").replace(/^import .*$/m, "").replace(/^export /gm, "");
-const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, readDiff, diffMapBars, displayColumns, untab, location, placeKey, normPath, shouldReloadTab, changeStamp, changedPaths, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath, emacsEdit };")();
+const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, readDiff, diffMapBars, displayColumns, untab, location, placeKey, normPath, shouldReloadTab, changeStamp, changedPaths, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath, emacsEdit, stepCommitHistory };")();
 
 (async () => {
   const m = load(model);
@@ -357,7 +357,13 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
   assert.strictEqual(stashes[0].stash, "stash@{0}");
   assert.deepStrictEqual(stashes[0].parents, ["b".repeat(40)]);
   assert.strictEqual(gg.labelsOf(stashes[0])[0].kind, "stash");
-  assert.strictEqual(gg.withStashes([{ hash: stashes[0].hash }, { hash: "d".repeat(40) }], stashes).length, 2);
+  assert.strictEqual(gg.withStashes([{ hash: stashes[0].hash, time: 1700000001 }, { hash: "d".repeat(40), time: 1699999999 }], stashes).length, 2);
+  const olderStash = { ...stashes[0], hash: "e".repeat(40), parents: ["g".repeat(40)], time: 100 };
+  const newerCommits = [{ hash: "d".repeat(40), time: 200 }, { hash: "f".repeat(40), time: 150 }];
+  assert.strictEqual(gg.withStashes(newerCommits, [olderStash], true).length, 2, "older stash waits until its timeline page is loaded");
+  const parentedStash = { ...olderStash, parents: ["f".repeat(40)], time: 999 };
+  const placed = gg.withStashes([{ hash: "d".repeat(40), time: 300 }, { hash: "f".repeat(40), time: 50 }], [parentedStash], true);
+  assert.deepStrictEqual(placed.map((c) => c.hash), ["d".repeat(40), "e".repeat(40), "f".repeat(40)]);
   const stashMenu = gg.menuFor({ kind: "stash", stash: "stash@{0}", commit: stashes[0] }, pushCtx);
   assert.deepStrictEqual(stashMenu.filter((it) => !it.separator).map((it) => it.action.type), ["stashPop", "stashApply", "stashDrop", "copy"]);
   assert.ok(!gg.menuFor({ kind: "repo", path: "/repo", status: { dirty: 0 }, agents: [] }, { ...pushCtx, hasStash: false }).some((it) => it.action?.type === "stashPop"));
@@ -534,6 +540,21 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
   assert.strictEqual(applyReplace("xy", applyEmacs("xy", 2, "y", { killRing: " world" })), "xy world");
   assert.strictEqual(applyReplace("ab", applyEmacs("ab", 1, "t")), "ba");
   assert.strictEqual(applyEmacs("abc", 1, "k", { readonly: true }), null);
+
+  // Commit history Up/Down navigation preserves unsent draft and clamps at ends.
+  const msgs = ["feat: second", "fix: first"];
+  assert.strictEqual(m.stepCommitHistory({ index: -1, draft: "" }, "up", [], "wip"), null);
+  assert.strictEqual(m.stepCommitHistory({ index: -1, draft: "" }, "down", msgs, "wip"), null);
+  const h1 = m.stepCommitHistory({ index: -1, draft: "" }, "up", msgs, "wip");
+  assert.deepStrictEqual(h1, { index: 0, draft: "wip", text: "feat: second" });
+  const h2 = m.stepCommitHistory(h1, "up", msgs, h1.text);
+  assert.deepStrictEqual(h2, { index: 1, draft: "wip", text: "fix: first" });
+  const h3 = m.stepCommitHistory(h2, "up", msgs, h2.text);
+  assert.deepStrictEqual(h3, { index: 1, draft: "wip", text: "fix: first" });
+  const h4 = m.stepCommitHistory(h3, "down", msgs, h3.text);
+  assert.deepStrictEqual(h4, { index: 0, draft: "wip", text: "feat: second" });
+  const h5 = m.stepCommitHistory(h4, "down", msgs, h4.text);
+  assert.deepStrictEqual(h5, { index: -1, draft: "", text: "wip" });
 
   await require("./check-changes-ui.cjs").runChangesUiChecks();
 

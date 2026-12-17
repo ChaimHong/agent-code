@@ -5,7 +5,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Editor, EditorState, TextView, Scrollbar, ScrollHandle, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, notify, run, focused, nextCommand, checking, props, shared, setShared, openOverlay, pickFolder, spaces, appHome, home, knownAgents } from "herdr";
-import { location, placeKey, shouldReloadTab, changedPaths, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath, diffMapBars, emacsEdit } from "./model.js";
+import { location, placeKey, shouldReloadTab, changedPaths, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath, diffMapBars, emacsEdit, stepCommitHistory } from "./model.js";
 import { parseConflicts, conflictResolutionEdit, resolveAllConflictsText, activeConflictIndex } from "./conflicts.js";
 import { markdownEnterEdit, toggleMarkdownWrap, insertMarkdownLink, toggleTaskCheckbox, parseMarkdownOutline, buildOutlineTree, flattenOutlineTree, activeOutlineIndex, parseMarkdownLinkAt, resolveMarkdownTarget, linkifyMarkdownBareUrls } from "./markdown.js";
 import { STORE, readBuckets, loadBucket, saveBucket, tabOrder, nextPinPlace } from "./store.js";
@@ -29,6 +29,8 @@ function bindEditorKeys(cx) {
   const bindings = [
     { keystroke: "cmd-f", action: "ac_workspace_find", context: "acEditor > Input" },
     { keystroke: "cmd-f", action: "ac_workspace_find", context: "acEditor > Editor" },
+    { keystroke: "up", action: "ac_workspace_commit_prev", context: "acCommit > Input" },
+    { keystroke: "down", action: "ac_workspace_commit_next", context: "acCommit > Input" },
   ];
   for (const op of EMACS_OPS) {
     const action = `ac_workspace_emacs_${op}`;
@@ -162,8 +164,15 @@ class Workspace extends View {
     this.emacsGoalCol = null; this.emacsLastPos = null; this.emacsKillRing = "";
     bindEditorKeys(cx);
     this.commitInput = InputState.new({ placeholder: "Message (⌘Enter commits what is staged)" });
+    this.commitHistory = { index: -1, draft: "", root: null, applied: null };
+    this.commitInputProgrammatic = false;
     this.commitInput.on("submit", (_e, cx) => this.commit(cx));
-    this.commitInput.on("change", (_e, cx) => cx.notify());
+    this.commitInput.on("change", (_e, cx) => {
+      if (!this.commitInputProgrammatic && !(this.commitHistory.index >= 0 && this.commitInput.value() === this.commitHistory.applied)) {
+        this.commitHistory = { index: -1, draft: "", root: this.root, applied: null };
+      }
+      cx.notify();
+    });
     // The graph column, drawn in this view's own frame: what it can't draw itself (a commit,
     // a file's diff, "Show in Changes panel") comes here.
     graphHooks.state = this;
@@ -1299,6 +1308,29 @@ class Workspace extends View {
     cx.notify();
   }
 
+  commitHistoryMessages() {
+    if (this.graph?.root && this.root && this.graph.root !== this.root) return [];
+    return (this.graph?.base ?? []).map((c) => c.subject).filter(Boolean);
+  }
+
+  stepCommitHistory(direction, cx) {
+    if (this.commitHistory.root !== this.root) {
+      this.commitHistory = { index: -1, draft: "", root: this.root, applied: null };
+    }
+    const next = stepCommitHistory(this.commitHistory, direction, this.commitHistoryMessages(), this.commitInput.value());
+    if (!next) return false;
+    this.commitHistory = { index: next.index, draft: next.draft, root: this.root, applied: next.text };
+    this.commitInputProgrammatic = true;
+    try {
+      this.commitInput.set_value(next.text);
+      this.commitInput.set_selected_range({ start: next.text.length, end: next.text.length });
+    } finally {
+      this.commitInputProgrammatic = false;
+    }
+    cx.notify();
+    return true;
+  }
+
   async commit(cx) {
     const message = this.commitInput.value().trim(), root = this.root, on = this.repoPlace().on;
     if (!message || !root || this.busy) return;
@@ -1316,7 +1348,9 @@ class Workspace extends View {
         }
         const r = await exec("git", ["commit", "-m", message], { cwd: root, on });
         if (r.code !== 0) throw new Error(gitError(r));
-        this.commitInput.set_value("");
+        this.commitInputProgrammatic = true;
+        try { this.commitInput.set_value(""); } finally { this.commitInputProgrammatic = false; }
+        this.commitHistory = { index: -1, draft: "", root: this.root, applied: null };
         notify({ title: "Committed", body: message, level: "success", timeout: 2500 });
         // A commit leaves the folder as it was; the tabs have nothing to re-read.
         // The history column reads again (its change stamp), and this view's own files after it.
@@ -2233,7 +2267,10 @@ class Workspace extends View {
       .when(!this.busy, (e) => e.child(div().id("ws-op-abort").px(7).py(2).rounded(4).border_1().border_color(t.ansi1).text_color(t.ansi1).text_size(10.5).cursor_pointer()
         .hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.runInProgressOp("abort", cx)).child("Abort"))) : null;
     const commitBox = h_flex().flex_none().p(8).gap(6).border_b(1).border_color(t.border)
-      .child(div().id("ws-commit").flex_1().min_w(0).h(30).px(8).flex().items_center().rounded(6).border_1().border_color(t.input)
+      .child(div().id("ws-commit").key_context("acCommit")
+        .on_action("ac_workspace_commit_prev", (_e, cx) => { this.stepCommitHistory("up", cx); })
+        .on_action("ac_workspace_commit_next", (_e, cx) => { this.stepCommitHistory("down", cx); })
+        .flex_1().min_w(0).h(30).px(8).flex().items_center().rounded(6).border_1().border_color(t.input)
         .child(Input.new(this.commitInput).h_full().text_size(11.5).text_color(t.foreground)))
       .child(div().id("ws-commit-go").h(30).px(10).flex().items_center().rounded(6)
         .bg(this.commitInput.value().trim() && !this.busy ? t.solid : t.raised)

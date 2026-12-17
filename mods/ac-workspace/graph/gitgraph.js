@@ -88,18 +88,33 @@ export function parseStashList(text) {
       subject: subject || selector,
       head: false,
       stash: selector,
-      dashed: true,
     });
   }
   return stashes;
 }
 
-// Stashes sit right above history commits so they are always visible without scrolling.
-// Deduplicate by hash because `git log --all` also includes `refs/stash` as a plain commit.
-export function withStashes(commits, stashes) {
+// Place each stash at its own timeline position (and always above its parent commit),
+// deduplicating `refs/stash` entries that `git log --all` also emits.
+// When `hasMore` is true, stashes older than the loaded page stay hidden until scrolled down.
+export function withStashes(commits, stashes, hasMore = false) {
   if (!stashes?.length) return commits;
   const seen = new Set(stashes.map((s) => s.hash));
-  return [...stashes, ...commits.filter((c) => !seen.has(c.hash))];
+  const out = commits.filter((c) => !seen.has(c.hash));
+  const oldestTime = out.length ? out[out.length - 1].time : 0;
+  const ordered = [...stashes].sort((a, b) => b.time - a.time);
+  for (const s of ordered) {
+    const parent = s.parents[0];
+    const pIdx = parent ? out.findIndex((c) => c.hash === parent) : -1;
+    if (pIdx >= 0) {
+      out.splice(pIdx, 0, s);
+      continue;
+    }
+    if (hasMore && out.length && s.time < oldestTime) continue;
+    let at = out.findIndex((c) => c.time <= s.time);
+    if (at < 0) at = out.length;
+    out.splice(at, 0, s);
+  }
+  return out;
 }
 
 // The working tree's changes as the newest row, drawn dashed to HEAD.

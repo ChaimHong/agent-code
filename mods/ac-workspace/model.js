@@ -494,3 +494,31 @@ export function emacsEdit(text, sel, op, opts = {}) {
 
   return null;
 }
+
+/** Step through previous commit subjects (`messages`, newest first) with `"up"` and `"down"`,
+ *  saving the user's unsent `draft` when leaving index `-1` and restoring it on `"down"`
+ *  past index `0`. Returns `{ index, draft, text }` or `null` when nothing changes. */
+export function stepCommitHistory(state, direction, messages, currentValue) {
+  const list = (messages ?? []).filter(Boolean);
+  let index = state?.index ?? -1;
+  let draft = state?.draft ?? "";
+  if (direction === "up") {
+    if (!list.length) return null;
+    if (index < 0) {
+      draft = currentValue ?? "";
+      index = 0;
+    } else if (index < list.length - 1) {
+      index += 1;
+    }
+    return { index, draft, text: list[index] };
+  }
+  if (direction === "down") {
+    if (index < 0) return null;
+    if (index > 0 && list.length > 0) {
+      index = Math.min(index - 1, list.length - 1);
+      return { index, draft, text: list[index] };
+    }
+    return { index: -1, draft: "", text: draft };
+  }
+  return null;
+}

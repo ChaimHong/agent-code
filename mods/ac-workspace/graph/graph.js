@@ -412,7 +412,7 @@ export class Graph {
   }
 
   build() {
-    const commits = withUncommitted(withStashes(this.base, this.stashes), this.files.length, this.head);
+    const commits = withUncommitted(withStashes(this.base, this.stashes, this.hasMore), this.files.length, this.head);
     const { rows, width } = layoutLanes(commits);
     this.commits = commits; this.rows = rows; this.lanes = width;
     this.labels = new Map(commits.map((c) => [c.hash, labelsOf(c, this.remotes)]));
