@@ -89,11 +89,12 @@ class Workspace extends View {
     this.view = saved.view; this.sidebar = saved.sidebar; this.split = saved.split; this.folds = saved.folds;
     // Changes as a tree of folders (the default) or as VS Code's flat list of paths.
     this.changeTree = saved.changeTree !== false;
+    this.softWrap = saved.softWrap !== false;
     this.collapsedDirs = new Set(saved.collapsedDirs);
     this.diffSplit = saved.diffSplit; this.historyHeight = saved.historyHeight || null;
     this.outlineHeight = saved.outlineHeight || null;
     this.outlineCollapsed = new Set();
-    this.tabs = saved.tabs; this.active = saved.active; this.picked = saved.picked ?? null;
+    this.tabs = saved.tabs; this.active = saved.active; this.picked = saved.picked ?? null; this.addedRepos = saved.addedRepos ?? [];
     // Source control's repository list: scanned folders and each repository's git status.
     this.repos = []; this.repoStatus = {}; this.scanning = false;
     // The rows' own auto-refresh: one timer and one <repo>/.git watch per scan.
@@ -304,7 +305,7 @@ class Workspace extends View {
   adopt(id) { return loadBucket(this.buckets, id); }
 
   keep() {
-    saveBucket(this.buckets, this.space, { view: this.view, sidebar: this.sidebar, split: this.split, diffSplit: this.diffSplit, folds: this.folds, historyHeight: this.historyHeight, outlineHeight: this.outlineHeight, tabs: this.tabs, active: this.active, picked: this.picked, changeTree: this.changeTree, collapsedDirs: [...(this.collapsedDirs ?? [])] });
+    saveBucket(this.buckets, this.space, { view: this.view, sidebar: this.sidebar, split: this.split, diffSplit: this.diffSplit, folds: this.folds, historyHeight: this.historyHeight, outlineHeight: this.outlineHeight, tabs: this.tabs, active: this.active, picked: this.picked, addedRepos: this.addedRepos, changeTree: this.changeTree, softWrap: this.softWrap, collapsedDirs: [...(this.collapsedDirs ?? [])] });
     try { localStorage.setItem(STORE, JSON.stringify(this.buckets)); } catch {}
   }
 
@@ -316,11 +317,11 @@ class Workspace extends View {
     this.space = spaceId();
     const saved = this.adopt(this.space);
     this.view = saved.view; this.sidebar = saved.sidebar; this.split = saved.split; this.folds = saved.folds;
-    this.changeTree = saved.changeTree !== false; this.collapsedDirs = new Set(saved.collapsedDirs);
+    this.changeTree = saved.changeTree !== false; this.softWrap = saved.softWrap !== false; this.collapsedDirs = new Set(saved.collapsedDirs);
     this.diffSplit = saved.diffSplit; this.historyHeight = saved.historyHeight || null;
     this.outlineHeight = saved.outlineHeight || null;
     this.outlineCollapsed = new Set();
-    this.tabs = saved.tabs; this.active = saved.active; this.picked = saved.picked ?? null;
+    this.tabs = saved.tabs; this.active = saved.active; this.picked = saved.picked ?? null; this.addedRepos = saved.addedRepos ?? [];
     this.repos = []; this.repoStatus = {}; this.scannedKey = null; this.repoSkipped = false;
     // History reads from the picked repository, which belongs to this space. Carry it over,
     // or the graph keeps its old folder and `graph.pane()` sees no key change to refresh on.
@@ -467,10 +468,17 @@ class Workspace extends View {
         const found = this.repoSkipped ? [] : await git.scanRepositories(root ?? p.cwd, p.on, uniqueIgnored);
         const rootVisible = root && !isRepoIgnored(root, uniqueIgnored, homeDir);
         const repos = rootVisible ? [{ path: root, name: nameOf(root) ?? root, group: "" }, ...found.filter((r) => r.path !== root)] : [...found];
+        // Manually added repositories for this space stay in the list across folder changes
+        // and restarts until explicitly removed.
+        for (const entry of this.addedRepos ?? []) {
+          if (!repos.some((r) => r.path === entry.cwd)) {
+            repos.push({ path: entry.cwd, name: nameOf(entry.cwd) ?? entry.cwd, group: "", added: true, on: entry.on ?? null });
+          }
+        }
         // A pinned repository outside this folder still belongs in the list: it is what the
         // Changes and History beside it are reading.
         if (this.picked && !repos.some((r) => r.path === this.picked.cwd)) {
-          repos.unshift({ path: this.picked.cwd, name: nameOf(this.picked.cwd) ?? this.picked.cwd, group: "", pinned: true });
+          repos.unshift({ path: this.picked.cwd, name: nameOf(this.picked.cwd) ?? this.picked.cwd, group: "", pinned: true, on: this.picked.on ?? null });
         }
         if (this.scanning !== key) return;
         this.repos = repos; this.scannedKey = key; this.repoError = null;
@@ -507,10 +515,16 @@ class Workspace extends View {
   async readRepoRows(cx) {
     const p = this.place(), repos = this.repos ?? [], key = placeKey(p);
     const statuses = {};
-    for (const bucket of [{ on: p.on, repos: repos.filter((r) => !r.pinned) },
-                          { on: this.picked?.on ?? null, repos: repos.filter((r) => r.pinned) }]) {
-      if (!bucket.repos.length) continue;
-      Object.assign(statuses, await git.readRepositoryRows(bucket.repos.map((r) => r.path), bucket.on));
+    const buckets = new Map();
+    for (const r of repos) {
+      const on = (r.on !== undefined ? r.on : (r.pinned ? this.picked?.on : p.on)) ?? null;
+      const k = on ?? "";
+      if (!buckets.has(k)) buckets.set(k, { on, paths: [] });
+      buckets.get(k).paths.push(r.path);
+    }
+    for (const bucket of buckets.values()) {
+      if (!bucket.paths.length) continue;
+      Object.assign(statuses, await git.readRepositoryRows(bucket.paths, bucket.on));
     }
     if (placeKey(this.place()) !== key) return;
     this.repoStatus = statuses;
@@ -523,8 +537,10 @@ class Workspace extends View {
   // Local repositories only: another machine's .git cannot be watched from here. Started
   // beside each scan (this copy's init task), so the loop outlives the scan that found them.
   watchRepoDirs(cx) {
+    const p = this.place();
     for (const repo of this.repos ?? []) {
-      if (repo.pinned && this.picked?.on) continue;
+      const machine = repo.on !== undefined ? repo.on : (repo.pinned ? this.picked?.on ?? null : p.on);
+      if (machine) continue;
       if (this.rowsWatched.has(repo.path)) continue;
       this.rowsWatched.add(repo.path);
       const key = this.scannedKey;
@@ -827,7 +843,7 @@ class Workspace extends View {
       language: languageOf(tab.path) ?? "txt",
       value: tab.text,
       readonly: tab.readonly,
-      soft_wrap: false,
+      soft_wrap: this.softWrap !== false,
       syntax: {
         keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1,
         constant: t.ansi6, heading: t.ansi5, strong: t.ansi4, emphasis: t.ansi3, code: t.ansi2, quote: t.dim,
@@ -862,6 +878,16 @@ class Workspace extends View {
     });
     tab.state.on("focus", () => { this.editorFocused = true; this.focusInEditor = true; });
     tab.state.on("blur", () => { this.editorFocused = false; this.focusInEditor = false; });
+  }
+
+  // Toggle soft wrap for all open editors in this space and persist the preference.
+  toggleSoftWrap(cx) {
+    this.softWrap = !this.softWrap;
+    for (const tab of this.tabs) {
+      if (tab.state?.set_soft_wrap) tab.state.set_soft_wrap(this.softWrap);
+    }
+    this.keep();
+    cx.notify();
   }
 
   runEmacsAction(op, _cx) {
@@ -1376,7 +1402,8 @@ class Workspace extends View {
     const remotes = st?.remotes ?? [];
     if (!st || !st.branch || st.error || st.detached) return;
     if (kind === "pull" ? (!st.upstream || st.gone) : !remotes.length) return;
-    const on = this.repoPlace().on;
+    const repoOn = (this.repos ?? []).find((r) => r.path === path)?.on;
+    const on = repoOn !== undefined ? repoOn : this.repoPlace().on;
     const ctx = { root: path, on, current: st.branch, head: st.head, upstream: st.upstream ?? null, branches: [st.branch], remotes };
     if (kind === "pull" && (st.ahead ?? 0) > 0 && (st.behind ?? 0) > 0) {
       openDialog({ type: "pullDiverged", upstream: st.upstream, ahead: st.ahead, behind: st.behind }, ctx, { forceOpen: true });
@@ -1391,7 +1418,7 @@ class Workspace extends View {
   }
 
   openRepoMenu(r, st, cx) {
-    const on = this.repoPlace().on ?? null, where = on ?? "";
+    const on = (r.on !== undefined ? r.on : this.repoPlace().on) ?? null, where = on ?? "";
     cx.spawn(async () => {
       const [remotes, agents, hasStash] = await Promise.all([
         exec("git", REMOTES, { cwd: r.path, on }).then((o) => parseRemotes(o.stdout)).catch(() => []),
@@ -1722,7 +1749,7 @@ class Workspace extends View {
       const detail = !st ? "…" : st.error ? "!" : st.detached ? "detached" : (st.branch ?? "no commits");
       return h_flex().id(`ws-repo-${r.path}`).h(23).flex_none().pl(14).pr(8).gap(6).items_center().cursor_pointer()
         .when(here, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
-        .tooltip(r.path).on_click((_e, cx) => this.pickRepo({ cwd: r.path, on: p.on ?? null }, cx))
+        .tooltip(r.path).on_click((_e, cx) => this.pickRepo({ cwd: r.path, on: (r.on !== undefined ? r.on : p.on) ?? null }, cx))
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); if (st && !st.error) this.openRepoMenu(r, st, cx); })
         .child(svg(ICON("folder")).size(12).flex_none().text_color(here ? t.accent : t.muted))
         .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(here ? t.accent : t.foreground).child(label))
@@ -1733,6 +1760,7 @@ class Workspace extends View {
         .when(Boolean(open), (e) => e.children([
           this.rowSyncButton(r.path, "pull", st, t),
           this.rowSyncButton(r.path, "push", st, t),
+          r.added ? this.rowRemoveButton(r.path, r.on ?? null, t) : null,
         ].filter(Boolean)));
     };
     const follow = h_flex().id("ws-repo-follow").h(23).flex_none().pl(14).pr(8).gap(6).items_center().cursor_pointer()
@@ -1752,7 +1780,8 @@ class Workspace extends View {
       .when(open && Boolean(picked), (e) => e.child(follow));
   }
 
-  // A folder picked from the system's picker joins the list, pinned as the repository in use.
+  // A folder picked from the system's picker joins the list (and is remembered per space),
+  // pinned as the repository in use.
   pickRepositoryFolder(cx) {
     cx.spawn(async (cx) => {
       const folder = await pickFolder({ prompt: "Open a Git repository" }).catch(() => null);
@@ -1760,11 +1789,35 @@ class Workspace extends View {
       const on = this.place().on ?? null;
       const root = await git.repository(folder, on);
       if (!root) { this.note = `${nameOf(folder) ?? folder} isn't a Git repository.`; cx.notify(); return; }
-      if (!this.repos.some((r) => r.path === root)) this.repos = [...this.repos, { path: root, name: nameOf(root) ?? root, group: "" }];
+      if (!this.addedRepos.some((r) => r.cwd === root && (r.on ?? null) === on)) {
+        this.addedRepos = [...this.addedRepos, { cwd: root, on }];
+      }
+      if (!this.repos.some((r) => r.path === root)) this.repos = [...this.repos, { path: root, name: nameOf(root) ?? root, group: "", added: true, on }];
       const statuses = await git.readRepositoryRows([root], on);
       this.repoStatus = { ...this.repoStatus, ...statuses };
       this.pickRepo({ cwd: root, on }, cx);
     });
+  }
+
+  removeAddedRepo(path, on, cx) {
+    this.addedRepos = (this.addedRepos ?? []).filter((r) => !(r.cwd === path && (r.on ?? null) === (on ?? null)));
+    if (this.picked?.cwd === path && (this.picked?.on ?? null) === (on ?? null)) {
+      this.pickRepo(null, cx);
+      return;
+    }
+    this.keep();
+    this.scannedKey = null;
+    this.scanRepos(cx, true);
+    cx.notify();
+  }
+
+  rowRemoveButton(path, on, t) {
+    return div().id(`ws-repo-remove-${path}`).h(20).flex_none().flex().items_center().justify_center().px(3).rounded(5)
+      .text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
+      .tooltip("Remove from list").accessibility_label("Remove from list")
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => this.removeAddedRepo(path, on, cx))
+      .child(svg(ICON("minus")).size(12));
   }
 
   // A repository row's own Pull / Push. `path` names the repository, so a press never depends
@@ -2531,12 +2584,15 @@ class Workspace extends View {
     return text.trim() ? text : null;
   }
 
-  diffSplitEnabled() {
-    return Boolean(this.split && (this.editorWidth ?? 600) >= DIFF_SPLIT_MIN_WIDTH);
+  diffSplitEnabled(tab = this.tab()) {
+    if ((this.editorWidth ?? 600) < DIFF_SPLIT_MIN_WIDTH) return false;
+    // Brand-new files ("A") have nothing on the left, so default them to unified unless toggled.
+    const want = tab?.status === "A" ? (tab.split ?? false) : this.split;
+    return Boolean(want);
   }
 
   diffLineAt(tab, rowIdx, side) {
-    if (this.diffSplitEnabled()) {
+    if (this.diffSplitEnabled(tab)) {
       const r = tab.pairs?.[rowIdx];
       return !r || r.kind === "@" ? null : (side === "left" ? r.left : r.right) ?? null;
     }
@@ -2592,7 +2648,7 @@ class Workspace extends View {
     const local = e.local_position ?? (e.bounds
       ? { x: e.position.x - e.bounds.x, y: e.position.y - e.bounds.y } : null);
     if (!local) return null;
-    const split = this.diffSplitEnabled();
+    const split = this.diffSplitEnabled(tab);
     const list = split ? tab.pairs : tab.rows;
     if (!list?.length) return null;
     const lx = (e.bounds?.width > 0 && panel > 0) ? (local.x / e.bounds.width) * panel : (local.x / zoomOf());
@@ -2606,11 +2662,11 @@ class Workspace extends View {
       if (e.bounds?.height > 0 && viewH > 0) ly = (local.y / e.bounds.height) * (viewH * scale);
     } catch {}
     const rowIdx = Math.max(0, Math.min(list.length - 1, Math.floor((ly + scrollY) / DIFF_ROW)));
-    const side = forcedSide ?? (this.diffSplitEnabled() ? (lx >= splitX ? "right" : "left") : "unified");
+    const side = forcedSide ?? (this.diffSplitEnabled(tab) ? (lx >= splitX ? "right" : "left") : "unified");
     const line = this.diffLineAt(tab, rowIdx, side);
     const text = line?.text ?? "";
     const cellX = side === "right" ? lx - splitX : lx;
-    const codeOffsetX = this.diffSplitEnabled() ? (4 + gw + 8) : (gw + 8);
+    const codeOffsetX = this.diffSplitEnabled(tab) ? (4 + gw + 8) : (gw + 8);
     const shift = side === "right" ? hxR : hxL;
     const col = this.colAtX(text, cellX, codeOffsetX, shift, charW, size);
     return { rowIdx, side, text, col };
@@ -2638,7 +2694,7 @@ class Workspace extends View {
   selectAllDiff(cx) {
     const tab = this.tab();
     if (!tab || tab.kind !== "diff") return false;
-    const split = this.diffSplitEnabled();
+    const split = this.diffSplitEnabled(tab);
     const list = split ? tab.pairs : tab.rows;
     if (!list?.length) return false;
     const side = split ? (tab.sel?.side === "left" ? "left" : "right") : "unified";
@@ -2775,7 +2831,7 @@ class Workspace extends View {
       }
       tab.mdScanned = true;
     }
-    const split = this.diffSplitEnabled();
+    const split = this.diffSplitEnabled(tab);
     const list = split ? tab.pairs : rows;
     // A whole-file diff buries the first edit deep in the file. The same pattern the tab strip
     // uses: call scroll_to_item from render and again from the list's size signal with a notify,
@@ -2893,6 +2949,8 @@ class Workspace extends View {
   diffHeader(tab, t, cx) {
     const parts = tab.path.split("/"), name = parts.pop(), dir = parts.join("/");
     const color = tab.kind === "file" ? t.foreground : tab.status === "A" ? t.ansi2 : tab.status === "D" || tab.status === "U" ? t.ansi1 : t.blocked;
+    const split = this.diffSplitEnabled(tab);
+    const wantSplit = tab.status === "A" ? Boolean(tab.split) : this.split;
     return h_flex().h(30).flex_none().min_w(0).overflow_hidden().px(10).gap(6).items_center().border_b(1).border_color(t.border).bg(t.background)
       .on_mouse_down("left", () => { if (!this.findOpen) this.handle.focus(); })
       .when(tab.kind === "diff", (e) => e
@@ -2901,11 +2959,16 @@ class Workspace extends View {
           .child(div().text_color(t.dim).child(dir ? dir + "/" : "")).child(div().text_color(t.foreground).child(name)))
         .child(div().text_size(10.5).text_color(t.dim).child(tab.source ?? ""))
         .when(tab.status !== "D" && Boolean(tab.root), (el) => el.child(this.iconButton("ws-diff-open", "go-to-file", "Open File", (_e, cx) => { cx.stop_propagation(); this.openRepoFile(tab.root, tab.path, cx, tab.on ?? null); })))
-        .child(div().id("ws-split").px(6).py(1).rounded(4).border_1().border_color(this.diffSplitEnabled() ? t.accent : t.border).cursor_pointer()
-          .text_size(10).text_color(this.diffSplitEnabled() ? t.accent : t.muted)
-          .tooltip(this.diffSplitEnabled() ? "Showing both sides · click for one" : this.split ? `Split view needs ${DIFF_SPLIT_MIN_WIDTH}px` : "Showing one side · click for both")
-          .on_click((_e, cx) => { this.split = !this.split; this.keep(); cx.notify(); })
-          .child(this.diffSplitEnabled() ? "◫ Split" : "▤ Unified")))
+        .child(div().id("ws-split").px(6).py(1).rounded(4).border_1().border_color(split ? t.accent : t.border).cursor_pointer()
+          .text_size(10).text_color(split ? t.accent : t.muted)
+          .tooltip(split ? "Showing both sides · click for one" : wantSplit ? `Split view needs ${DIFF_SPLIT_MIN_WIDTH}px` : "Showing one side · click for both")
+          .on_click((_e, cx) => {
+            if (tab.status === "A") tab.split = !(tab.split ?? false);
+            else this.split = !this.split;
+            this.keep();
+            cx.notify();
+          })
+          .child(split ? "◫ Split" : "▤ Unified")))
       .when(tab.kind === "file", (e) => e
         .child(svg(ICON("file")).size(12).flex_none().text_color(t.dim))
         .child(div().flex_1().min_w(0).truncate().text_size(11.5).child(div().text_color(t.dim).child(dir ? dir + "/" : "")).child(div().text_color(t.foreground).child(name)))
@@ -2937,6 +3000,14 @@ class Workspace extends View {
           .tooltip(renderedMd(tab) ? "Showing the rendered page · double-click the page for the Markdown source" : "Showing the Markdown source · click for the rendered page")
           .on_click((_e, cx) => { tab.rendered = !renderedMd(tab); cx.notify(); })
           .child(renderedMd(tab) ? "Preview" : "Source")))
+        .when(!tab.preview && !tab.error && !renderedMd(tab), (e) => e.child(div().id("ws-wrap").px(7).py(1).rounded(4).border_1()
+          .border_color(this.softWrap ? t.accent : t.border).text_size(10).cursor_pointer()
+          .text_color(this.softWrap ? t.accent : t.muted)
+          .hover((s) => s.bg(t.hover).text_color(this.softWrap ? t.accent : t.foreground))
+          .tooltip(this.softWrap ? "Word wrap: on · click for horizontal scroll" : "Word wrap: off · click to wrap long lines")
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => { cx.stop_propagation(); this.toggleSoftWrap(cx); })
+          .child("Wrap")))
         .child(div().id("ws-save").px(7).py(1).rounded(4).border_1().border_color(tab.dirty ? t.accent : t.border).text_size(10)
           .text_color(tab.dirty ? t.accent : t.dim).cursor_pointer().tooltip(tab.dirty ? "Save (⌘S)" : "Saved · Reload reads the disk again (⌘⇧R)")
           .on_click((_e, cx) => tab.dirty ? this.write(tab, cx) : this.reloadTab(tab, cx))

@@ -2,7 +2,7 @@
 // editor tabs, picked view and panel layout instead of mixing every space into one list.
 // Pure: reading and writing localStorage stays in main.js, so this is checkable on its own.
 //
-// A bucket is { view, sidebar, split, diffSplit, historyHeight, folds, changeTree, collapsedDirs, tabs, active, picked }.
+// A bucket is { view, sidebar, split, diffSplit, historyHeight, folds, changeTree, collapsedDirs, tabs, active, picked, addedRepos }.
 // `tabs` carries only what can be saved; the editor state, text and diff rows are dropped and
 // read again when the tab is shown. Old single-bucket data is kept under "*" until a space
 // claims it on first load, so an upgrade brings the currently open editor into that space.
@@ -28,8 +28,22 @@ export function nextPinPlace(tabs) {
   return places.length ? Math.max(...places) + 1 : 0;
 }
 
+function cleanRepos(list) {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set(), out = [];
+  for (const r of list) {
+    if (!r || typeof r.cwd !== "string") continue;
+    const on = typeof r.on === "string" ? r.on : null;
+    const k = `${on ?? ""}\0${r.cwd}`;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push({ cwd: r.cwd, on });
+  }
+  return out;
+}
+
 export function blank() {
-  return { view: "files", sidebar: SIDEBAR, split: true, diffSplit: DIFF_DEFAULT, historyHeight: null, outlineHeight: null, folds: {}, changeTree: true, collapsedDirs: [], tabs: [], active: null, picked: null };
+  return { view: "files", sidebar: SIDEBAR, split: true, diffSplit: DIFF_DEFAULT, historyHeight: null, outlineHeight: null, folds: {}, changeTree: true, softWrap: true, collapsedDirs: [], tabs: [], active: null, picked: null, addedRepos: [] };
 }
 
 function clean(v) {
@@ -45,11 +59,13 @@ function clean(v) {
     folds: v.folds && typeof v.folds === "object" && !Array.isArray(v.folds) ? v.folds : {},
     // Changes as a tree of folders, and the folders folded in it (paths, as absolute ones).
     changeTree: v.changeTree !== false,
+    softWrap: v.softWrap !== false,
     collapsedDirs: Array.isArray(v.collapsedDirs) ? v.collapsedDirs.filter((p) => typeof p === "string") : [],
     tabs: Array.isArray(v.tabs) ? v.tabs.filter((t) => t && typeof t.path === "string").map((t) => ({ ...t, state: null, text: null, saved: null, rows: null, pairs: null, stale: null, reading: false, dirty: false, overwriting: false, mdSelText: null, mdLastText: null, mdSuppressAuto: false, pendingJump: null, mdScanned: false, tokens: null, sel: null })) : [],
     active: typeof v.active === "string" ? v.active : null,
     picked: v.picked && typeof v.picked.cwd === "string"
       ? { cwd: v.picked.cwd, on: typeof v.picked.on === "string" ? v.picked.on : null } : null,
+    addedRepos: cleanRepos(v.addedRepos),
   };
 }
 
@@ -84,8 +100,9 @@ export function saveBucket(buckets, id, state) {
   buckets.spaces[id] = {
     view: state.view, sidebar: state.sidebar, split: state.split, diffSplit: state.diffSplit,
     historyHeight: state.historyHeight, outlineHeight: state.outlineHeight, folds: state.folds, changeTree: state.changeTree !== false,
+    softWrap: state.softWrap !== false,
     collapsedDirs: Array.isArray(state.collapsedDirs) ? state.collapsedDirs : [],
-    tabs, active: state.active, picked: state.picked ?? null,
+    tabs, active: state.active, picked: state.picked ?? null, addedRepos: cleanRepos(state.addedRepos),
   };
   return buckets;
 }

@@ -339,6 +339,45 @@ async function runChangesUiChecks() {
   assert.strictEqual(ws.tabs[0].dirty, true, "resolving conflict marks tab dirty");
   const resolvedView = draw();
   assert.ok(find(resolvedView, "ws-conflict-resolved-bar"), "resolved bar offers Save & Stage once markers are gone");
+
+  // 8. Brand-new ("A") diff tabs default to unified even when global split is on.
+  const diffTab = (status) => ({
+    kind: "diff",
+    key: `diff::${status}.js:work:head`,
+    path: `${status}.js`,
+    root: "/repo",
+    on: null,
+    status,
+    source: "uncommitted",
+    rows: [{ kind: "+", number: 1, text: "const x = 1;" }],
+    pairs: [{ kind: "pair", left: null, right: { kind: "+", number: 1, text: "const x = 1;" } }],
+    gutter: 2,
+  });
+  ws.split = true;
+  ws.editorWidth = 800;
+  const tabM = diffTab("M");
+  const tabA = diffTab("A");
+  ws.tabs = [tabM, tabA];
+
+  ws.active = tabM.key;
+  const viewM = draw();
+  assert.ok(strings(find(viewM, "ws-split")).includes("◫ Split"), "modified file defaults to split when split is enabled");
+
+  ws.active = tabA.key;
+  const viewA = draw();
+  assert.ok(strings(find(viewA, "ws-split")).includes("▤ Unified"), "brand-new file (A) defaults to unified");
+  assert.equal(find(viewA, "ws-split-diff"), null, "brand-new file (A) does not render split divider by default");
+
+  fire(find(viewA, "ws-split"), "on_click", {}, cx);
+  const viewASplit = draw();
+  assert.ok(strings(find(viewASplit, "ws-split")).includes("◫ Split"), "clicking split button on A file switches that tab to split");
+  assert.strictEqual(ws.split, true, "toggling A file does not clobber global split preference");
+
+  // Toggling back to unified on A file also leaves global split untouched.
+  fire(find(viewASplit, "ws-split"), "on_click", {}, cx);
+  const viewAUnified = draw();
+  assert.ok(strings(find(viewAUnified, "ws-split")).includes("▤ Unified"), "clicking split button again returns A file to unified");
+  assert.strictEqual(ws.split, true, "global split preference stays enabled");
 }
 
 module.exports = { runChangesUiChecks };

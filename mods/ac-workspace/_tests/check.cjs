@@ -258,6 +258,20 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
   const badPick = JSON.stringify({ v: 2, spaces: { spaceD: { picked: { cwd: 7 } } } });
   assert.strictEqual(s.loadBucket(s.readBuckets(badPick), "spaceD").picked, null);
 
+  // Manually added repositories are kept per space, deduplicated, and malformed entries drop.
+  picker.addedRepos = [
+    { cwd: "/repo/a", on: null },
+    { cwd: "/repo/b", on: "vps" },
+    { cwd: "/repo/a", on: null },
+    { cwd: 42 },
+  ];
+  s.saveBucket(migrated, "spaceC", picker);
+  assert.deepStrictEqual(s.loadBucket(migrated, "spaceC").addedRepos, [
+    { cwd: "/repo/a", on: null },
+    { cwd: "/repo/b", on: "vps" },
+  ]);
+  assert.deepStrictEqual(s.loadBucket(migrated, "spaceB").addedRepos, []);
+
   // Source control reads `status --porcelain=v2 -z`, which is the only form that names a
   // rename's old path (v1 -z just leaves a bare second field). Each record kind is checked.
   // git.js has three import lines: the first becomes the stubs, the rest go away.
