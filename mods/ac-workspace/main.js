@@ -66,7 +66,29 @@ const LANGUAGES = {
   rb: "ruby", php: "php", sql: "sql", lua: "lua", graphql: "graphql", gql: "graphql",
   md: "markdown", markdown: "markdown", mdx: "markdown", svelte: "html", vue: "html", html: "html",
 };
+const editorFontFamily = () => (settings().font_ligatures === false ? "Menlo" : (settings().font_family ?? "JetBrains Mono"));
 const languageOf = (path) => LANGUAGES[String(path ?? "").split(".").pop()?.toLowerCase() ?? ""] ?? null;
+// Detect light vs. dark theme background so syntax tokens use VS Code Light+ or Dark+ hex colors.
+const isLightTheme = (t) => {
+  const hex = String(t?.background ?? "").replace(/^#/, "");
+  if (hex.length < 6) return false;
+  const r = parseInt(hex.slice(0, 2), 16), g = parseInt(hex.slice(2, 4), 16), b = parseInt(hex.slice(4, 6), 16);
+  return Number.isFinite(r + g + b) && (r * 299 + g * 587 + b * 114) / 1000 > 128;
+};
+// VS Code Dark+ / Light+ syntax palette mapped onto gpui-kit EditorState's supported semantic keys.
+const vscodeSyntaxPalette = (t) => (isLightTheme(t) ? {
+  keyword: "#af00db", string: "#a31515", comment: "#008000", function: "#795e26",
+  type: "#267f99", number: "#098658", constant: "#0070c1", boolean: "#0000ff",
+  variable: "#001080", operator: "#000000", punctuation: "#3b3b3b", "string.escape": "#ee0000",
+  heading: "#800000", strong: "#0000ff", emphasis: "#000000", code: "#800000",
+  quote: "#008000", list: "#0451a5", link: "#006ab1",
+} : {
+  keyword: "#c586c0", string: "#ce9178", comment: "#6a9955", function: "#dcdcaa",
+  type: "#4ec9b0", number: "#b5cea8", constant: "#4fc1ff", boolean: "#569cd6",
+  variable: "#9cdcfe", operator: "#d4d4d4", punctuation: "#cccccc", "string.escape": "#d7ba7d",
+  heading: "#569cd6", strong: "#569cd6", emphasis: "#d4d4d4", code: "#ce9178",
+  quote: "#6a9955", list: "#6796e6", link: "#3794ff",
+});
 // A Markdown tab opens as a rendered page, with the source a press away. A tab saved before
 // this existed has no `rendered` yet, so it reads the extension until it is toggled.
 const extOf = (path) => String(path ?? "").split(".").pop()?.toLowerCase() ?? "";
@@ -840,15 +862,12 @@ class Workspace extends View {
     const t = theme();
     tab.readonly = Boolean(tab.on);
     tab.state = EditorState.new({
+      font_family: editorFontFamily(),
       language: languageOf(tab.path) ?? "txt",
       value: tab.text,
       readonly: tab.readonly,
       soft_wrap: this.softWrap !== false,
-      syntax: {
-        keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1,
-        constant: t.ansi6, heading: t.ansi5, strong: t.ansi4, emphasis: t.ansi3, code: t.ansi2, quote: t.dim,
-        list: t.ansi6, link: t.ansi4,
-      },
+      syntax: vscodeSyntaxPalette(t),
     });
     tab.mdLastText = tab.text;
     tab.mdSuppressAuto = false;
@@ -2555,19 +2574,11 @@ class Workspace extends View {
 
   // ---- the editor
 
-  // Token colors for a diff row, resolved once per theme: the editor's own mapping would put a
-  // green string on a green added row and a red number on a red removed one, so strings use ansi6
-  // and numbers ansi3 here. An unknown kind (a name, a space) keeps the row's foreground and
-  // inherits the theme, which is also what a file with no language family gets.
+  // Token colors for a diff row, resolved once per theme using the same VS Code-inspired palette
+  // as the file editor so diffs and files share a consistent visual language.
   syntaxColors(t) {
     if (this.syntaxCache?.theme === t) return this.syntaxCache.colors;
-    const colors = {
-      keyword: t.ansi5, string: t.ansi6, comment: t.dim, function: t.ansi4, type: t.ansi3,
-      number: t.ansi3, operator: t.muted, punctuation: t.dim,
-      // Markdown's own kinds: a fenced block reads as code, and the inline marks keep the
-      // reader's eye on what the line is about rather than on its punctuation.
-      code: t.ansi4, emphasis: t.ansi3, link: t.ansi6, strong: t.ansi5,
-    };
+    const colors = vscodeSyntaxPalette(t);
     this.syntaxCache = { theme: t, colors };
     return colors;
   }
@@ -3264,7 +3275,7 @@ class Workspace extends View {
           cx.timer.after(10, (cx) => this.followLinkAtCursor(cx, { silent: true }));
         }
       })
-      .child(Editor.new(tab.state).font_family(mono).text_size(size).size_full());
+      .child(Editor.new(tab.state).font_family(editorFontFamily()).text_size(size).size_full());
     for (const op of EMACS_OPS) {
       ed = ed.on_action(`ac_workspace_emacs_${op}`, (_e, cx) => this.runEmacsAction(op, cx));
     }
