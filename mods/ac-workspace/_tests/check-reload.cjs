@@ -88,7 +88,12 @@ const env = {
   spaces: () => [{ id: "s1", active: true, folder: "/repo" }],
   appHome: () => "/tmp/herdr-test",
   localStorage: { _s: new Map(), getItem(k) { return this._s.get(k) ?? null; }, setItem(k, v) { this._s.set(k, v); }, removeItem(k) { this._s.delete(k); } },
-  git: { shouldScan: () => false, repository: async () => "/repo", scanRepositories: async () => [], readRepositoryRows: async () => ({}) },
+  git: {
+    shouldScan: () => false, repository: async () => "/repo", scanRepositories: async () => [], readRepositoryRows: async () => ({}),
+    worktreeDiff: async (_root, _on, file, _hasHead, side) => env._diffFn(file, side),
+    shapeDiff: (lines) => ({ rows: lines.map((text, i) => ({ kind: text[0] === "+" ? "+" : " ", number: i + 1, text })), pairs: [], widest: 80, longest: 80, leftWidest: 40, rightWidest: 40, gutter: 4 }),
+  },
+  _diffFn: () => ({ lines: ["@@ -1,1 +1,1 @@", "+init"], truncated: false }),
   syncOf: () => null, FileName: class {}, FileMenu: class {}, TabMenu: class {},
   items: () => [], menuHeight: () => 0, tabMenuItems: () => [], removeEntry: async () => {},
   Graph: class { init() {} pane() { return el("graph"); } refresh() {} dismissHover() {} },
@@ -103,7 +108,7 @@ const wrap = (file, names) => `(() => {\n${stripModule(read(file))}\nObject.assi
 const context = vm.createContext({ ...env, console, setTimeout, clearTimeout, globalThis: null });
 context.globalThis = context;
 vm.runInContext([
-  wrap("model.js", ["location", "placeKey", "normPath", "shouldReloadTab", "changeStamp", "changedPaths", "gitError", "needsEditor", "tokenize", "familyOf", "markdownRow", "isMarkdownPath"]),
+  wrap("model.js", ["location", "placeKey", "normPath", "shouldReloadTab", "shouldReloadDiffTab", "changeStamp", "changedPaths", "gitError", "needsEditor", "tokenize", "familyOf", "markdownRow", "isMarkdownPath"]),
   wrap("conflicts.js", ["parseConflicts", "conflictResolutionEdit", "resolveAllConflictsText", "activeConflictIndex"]),
   wrap("store.js", ["STORE", "readBuckets", "loadBucket", "saveBucket", "tabOrder", "nextPinPlace"]),
   wrap("tree.js", ["listFolder", "joinPath", "nameOf", "dirOf", "ancestorsOf", "changedTree", "relativeTo", "changesUnder"]),
@@ -204,5 +209,38 @@ const openTab = (p, text) => {
   assert.ok(env.lastOverlay, "reloading a dirty tab opens the confirm dialog");
   assert.ok(env.lastOverlay.props.command.name.startsWith("ac-workspace.reload-confirmed:"), "and it asks for the confirmed reload");
 
-  console.log("ok: reload on disk change (clean follows, dirty marked, save refused, overwrite, gone, remote, confirm)");
+  // 9. An open uncommitted diff tab reloads when its file or stage state changes, updating
+  // `tab.file` from `ws.changes` and preserving horizontal scroll; commit diffs stay put.
+  ws.root = "/repo";
+  ws.hasHead = true;
+  ws.ready = true;
+  ws.changes = [{ path: "g.txt", status: "A", indexStatus: null, worktreeStatus: "A", fresh: true }];
+  env._diffFn = (file, side) => ({ lines: [`@@ -0,0 +1,1 @@`, `+${side}:${file.fresh ? "fresh" : "tracked"}:${file.worktreeStatus}`], truncated: false });
+  ws.openDiff({ root: "/repo", on: null, path: "g.txt", side: "worktree", file: ws.changes[0], status: "A" }, cx);
+  await new Promise((r) => setTimeout(r, 20));
+  const dtab = ws.tabs.find((t) => t.key === "diff::g.txt:work:worktree");
+  assert.ok(dtab, "diff tab opened");
+  assert.strictEqual(dtab.rows[1].text, "+worktree:fresh:A");
+  dtab.hx = { progress: 0.5, left: 40, right: 40 };
+
+  ws.changes = [{ path: "g.txt", status: "A", indexStatus: "A", worktreeStatus: "M", fresh: false }];
+  ws.reloadChangedTabs(cx, ["/repo/g.txt"], null);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(dtab.rows[1].text, "+worktree:tracked:M", "diff tab reloads with updated file metadata");
+  assert.deepStrictEqual(dtab.hx, { progress: 0.5, left: 40, right: 40 }, "reload preserves horizontal scroll");
+
+  // Re-clicking an already-open diff tab also refreshes it.
+  env._diffFn = () => ({ lines: ["@@ -0,0 +1,1 @@", "+reclicked"], truncated: false });
+  ws.openDiff({ root: "/repo", on: null, path: "g.txt", side: "worktree", file: ws.changes[0], status: "M" }, cx);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(dtab.rows[1].text, "+reclicked", "re-opening an existing diff tab refreshes its rows");
+
+  // Commit diff tabs never reload.
+  const ctab = { kind: "diff", key: "diff::g.txt:abc:head", path: "g.txt", root: "/repo", on: null, commit: { hash: "abc" }, rows: [{ kind: "", text: "pinned" }], pairs: [] };
+  ws.tabs = [...ws.tabs, ctab];
+  ws.reloadChangedTabs(cx, ["/repo/g.txt"], null);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(ctab.rows[0].text, "pinned", "commit diff tabs do not reload");
+
+  console.log("ok: reload on disk change (clean follows, dirty marked, save refused, overwrite, gone, remote, confirm, diff)");
 })().catch((e) => { console.error(e); process.exit(1); });

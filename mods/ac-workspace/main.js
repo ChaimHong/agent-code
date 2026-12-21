@@ -5,7 +5,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Editor, EditorState, TextView, Scrollbar, ScrollHandle, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, notify, run, focused, nextCommand, checking, props, shared, setShared, openOverlay, pickFolder, spaces, appHome, home, knownAgents } from "herdr";
-import { location, placeKey, shouldReloadTab, changedPaths, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath, diffMapBars, emacsEdit, stepCommitHistory } from "./model.js";
+import { location, placeKey, shouldReloadTab, shouldReloadDiffTab, changedPaths, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath, diffMapBars, emacsEdit, stepCommitHistory } from "./model.js";
 import { parseConflicts, conflictResolutionEdit, resolveAllConflictsText, activeConflictIndex } from "./conflicts.js";
 import { markdownEnterEdit, toggleMarkdownWrap, insertMarkdownLink, toggleTaskCheckbox, parseMarkdownOutline, buildOutlineTree, flattenOutlineTree, activeOutlineIndex, parseMarkdownLinkAt, resolveMarkdownTarget, linkifyMarkdownBareUrls } from "./markdown.js";
 import { STORE, readBuckets, loadBucket, saveBucket, tabOrder, nextPinPlace } from "./store.js";
@@ -1106,7 +1106,9 @@ class Workspace extends View {
         if (touched) cx.notify();
       });
     }
-    return hits.length > 0;
+    const diffHits = this.tabs.filter((t) => shouldReloadDiffTab(t, paths, on) && t.rows !== null);
+    for (const tab of diffHits) this.refreshDiffTab(tab, cx, { preserveScroll: true });
+    return hits.length > 0 || diffHits.length > 0;
   }
 
   // Discard and the other Git actions name repository-relative paths; reloading works on
@@ -1158,7 +1160,12 @@ class Workspace extends View {
   // The tab's Reload (the chip by Save, ⌘⇧R, or the palette): take the disk's text even over
   // unsaved edits, so a dirty tab asks first.
   reloadTab(tab, cx) {
-    if (!tab || tab.kind !== "file" || !tab.path) return;
+    if (!tab || !tab.path) return;
+    if (tab.kind === "diff") {
+      if (!tab.commit) this.refreshDiffTab(tab, cx, { preserveScroll: true });
+      return;
+    }
+    if (tab.kind !== "file") return;
     if (tab.dirty) {
       openOverlay({ mod: "confirm", kind: "dialog", width: 430, height: 200, props: {
         title: `Reload ${nameOf(tab.path)}?`,
@@ -1193,18 +1200,38 @@ class Workspace extends View {
     cx.notify();
   }
 
-  loadDiff(tab, cx) {
+  refreshDiffTab(tab, cx, { preserveScroll = true, file = null } = {}) {
+    if (!tab || tab.kind !== "diff" || tab.commit) return;
+    const sameRepo = this.root === tab.root && (this.repoPlace().on ?? null) === (tab.on ?? null);
+    if (file) {
+      tab.file = file;
+      tab.status = file.status ?? tab.status;
+    } else if (sameRepo) {
+      const current = (this.changes ?? []).find((f) => f.path === tab.path);
+      if (current) {
+        tab.file = current;
+        tab.status = current.status;
+      } else if (this.ready) {
+        tab.file = { path: tab.path, status: tab.status, fresh: false, indexStatus: null, worktreeStatus: null, binary: tab.file?.binary };
+      }
+    }
+    if (sameRepo) tab.hasHead = this.hasHead;
+    this.loadDiff(tab, cx, { preserveScroll });
+  }
+
+  loadDiff(tab, cx, { preserveScroll = false } = {}) {
     const key = tab.key;
+    const gen = (tab.diffGen = (tab.diffGen ?? 0) + 1);
     // A freshly opened diff starts at the left edge, including when a saved tab is reopened
     // after launch: a persisted sideways offset would show empty gutter space on short lines.
-    tab.hx = { progress: 0, left: 0, right: 0 };
+    if (!preserveScroll) tab.hx = { progress: 0, left: 0, right: 0 };
     cx.spawn(async (cx) => {
       try {
         let read;
         if (tab.kind !== "diff") return;
         if (tab.commit) read = await git.commitDiff(tab.root, tab.on, tab.commit, tab.path);
         else read = await git.worktreeDiff(tab.root, tab.on, tab.file, tab.hasHead, tab.side ?? null);
-        if (!this.tabs.includes(tab)) return;
+        if (!this.tabs.includes(tab) || tab.diffGen !== gen) return;
         const shape = git.shapeDiff(read.lines);
         tab.rows = shape.rows; tab.pairs = shape.pairs; tab.width = shape.widest; tab.longest = shape.longest;
         tab.leftWidest = shape.leftWidest; tab.rightWidest = shape.rightWidest;
@@ -1219,12 +1246,12 @@ class Workspace extends View {
         if (!tab.rows.length) { tab.rows = [{ kind: "", text: "No text changes in this file." }]; tab.pairs = tab.rows.map((r) => ({ kind: "pair", left: r, right: r })); }
         if (this.error) this.error = null;
       } catch (e) {
-        if (this.tabs.includes(tab)) {
+        if (this.tabs.includes(tab) && tab.diffGen === gen) {
           tab.rows = [{ kind: "", text: `Can't show this diff: ${e?.message ?? e}` }];
           tab.pairs = tab.rows.map((r) => ({ kind: "pair", left: r, right: r }));
         }
       }
-      cx.notify();
+      if (tab.diffGen === gen) cx.notify();
     });
   }
 
@@ -1235,7 +1262,17 @@ class Workspace extends View {
     const side = spec.side ?? null;
     const key = `diff:${spec.on ?? ""}:${spec.path}:${spec.commit?.hash ?? "work"}:${side ?? "head"}`;
     const had = this.tabs.find((t) => t.key === key);
-    if (had) { this.pickTab(key, cx); return; }
+    if (had) {
+      if (!had.commit) {
+        if (had.rows !== null) this.refreshDiffTab(had, cx, { preserveScroll: true, file: spec.file ?? null });
+        else {
+          if (spec.file) { had.file = spec.file; had.status = spec.status ?? had.status; }
+          had.hasHead = this.hasHead;
+        }
+      }
+      this.pickTab(key, cx);
+      return;
+    }
     const tab = { kind: "diff", key, path: spec.path, root: spec.root, on: spec.on, commit: spec.commit, side,
       uncommitted: spec.uncommitted, hasHead: this.hasHead, status: spec.status, subject: spec.subject, short: spec.short,
       source: spec.commit ? `commit ${spec.short}` : side === "index" ? "staged" : "uncommitted", file: spec.file ?? { path: spec.path, status: spec.status, untracked: spec.untracked, binary: spec.binary },
@@ -1297,6 +1334,7 @@ class Workspace extends View {
         if (tab.stale === "disk") tab.stale = null;
         // The next save asks for this text: another writer's change is caught, not overwritten.
         this.note = null;
+        this.reloadChangedTabs(cx, [tab.path], tab.on ?? null);
       } catch (e) {
         tab.stale = "disk";
         tab.error = `Not saved: ${String(e?.message ?? e)}`;
@@ -1323,6 +1361,7 @@ class Workspace extends View {
         await writeTextFile(tab.path, text, disk);
         tab.saved = text; tab.dirty = false; tab.error = null; tab.stale = null;
         this.note = null;
+        this.reloadChangedTabs(cx, [tab.path], tab.on ?? null);
       } catch (e) {
         tab.error = `Not saved: ${String(e?.message ?? e)}`;
       } finally {

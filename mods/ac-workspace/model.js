@@ -32,6 +32,23 @@ export function shouldReloadTab(tab, paths = null, on = undefined) {
   });
 }
 
+/** Does a changed path touch this open uncommitted diff tab? `paths === null` means every
+ *  uncommitted diff tab. Commit diffs are immutable history and never reload. */
+export function shouldReloadDiffTab(tab, paths = null, on = undefined) {
+  if (!tab || tab.kind !== "diff" || tab.commit || !tab.path || !tab.root) return false;
+  if (on !== undefined && (tab.on ?? null) !== (on ?? null)) return false;
+  if (paths === null) return true;
+  const root = normPath(tab.root).replace(/\/+$/, "");
+  const full = `${root}/${normPath(tab.path)}`;
+  const from = tab.file?.from ? `${root}/${normPath(tab.file.from)}` : null;
+  return paths.some((raw) => {
+    const x = normPath(raw);
+    if (!x) return false;
+    return full === x || full.startsWith(x + "/") || x.startsWith(full + "/")
+      || (from !== null && (from === x || from.startsWith(x + "/") || x.startsWith(from + "/")));
+  });
+}
+
 /** One changed file's identity as a `git status` read reports it: its path, both status
  *  letters and which halves exist. A commit, a stage or a discard changes this; a plain
  *  re-read of the same state does not, so a poll that finds it unchanged reloads nothing. */

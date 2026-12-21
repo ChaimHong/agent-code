@@ -11,7 +11,7 @@ const read = (name) => fs.readFileSync(path.join(here, "..", name), "utf8");
 
 // import-free checks: the module text, with its one Herdr import dropped.
 const model = read("model.js").replace(/^import .*$/m, "").replace(/^export /gm, "");
-const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, readDiff, diffMapBars, displayColumns, untab, location, placeKey, normPath, shouldReloadTab, changeStamp, changedPaths, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath, emacsEdit, stepCommitHistory };")();
+const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, readDiff, diffMapBars, displayColumns, untab, location, placeKey, normPath, shouldReloadTab, shouldReloadDiffTab, changeStamp, changedPaths, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath, emacsEdit, stepCommitHistory };")();
 
 (async () => {
   const m = load(model);
@@ -86,6 +86,15 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
   assert.strictEqual(m.shouldReloadTab(tab, ["/repo/a/b.js"], "vps"), false);
   assert.strictEqual(m.shouldReloadTab({ ...tab, kind: "diff", state: {} }, null), false);
   assert.strictEqual(m.shouldReloadTab(tab, null), true);
+
+  const diffTab = { kind: "diff", root: "/repo", path: "a/b.js", on: null, commit: null, file: { path: "a/b.js", from: "a/old.js" } };
+  assert.strictEqual(m.shouldReloadDiffTab(diffTab, ["/repo/a/b.js"], null), true);
+  assert.strictEqual(m.shouldReloadDiffTab(diffTab, ["/repo/a"], null), true);
+  assert.strictEqual(m.shouldReloadDiffTab(diffTab, ["/repo/a/old.js"], null), true);
+  assert.strictEqual(m.shouldReloadDiffTab(diffTab, ["/repo/a/c.js"], null), false);
+  assert.strictEqual(m.shouldReloadDiffTab(diffTab, ["/repo/a/b.js"], "vps"), false);
+  assert.strictEqual(m.shouldReloadDiffTab({ ...diffTab, commit: { hash: "abc" } }, null), false);
+  assert.strictEqual(m.shouldReloadDiffTab(diffTab, null), true);
 
   // Two status reads of the same repository: only what actually moved reloads, and the
   // paths come back absolute (the form the tabs and watchFolder use).
