@@ -2352,6 +2352,18 @@ class Workspace extends View {
       - (openRepoList ? 30 + Math.min(160, (this.repos?.length ?? 0) * 23 + 4) + (this.picked ? 23 : 0) : 0));
     const clampHistory = (h) => Math.round(Math.max(120, Math.min(Math.max(120, room - 24), h)));
     const historyH = clampHistory(this.historyHeight || room * 0.45);
+    const historyTree = this.graph?.fileTree !== false;
+    const historyToggleBtn = (tree, icon, label) => div().id(`ws-history-${tree ? "tree" : "flat"}`).size(18).flex_none()
+      .flex().items_center().justify_center().rounded(4).cursor_pointer()
+      .when(historyTree === tree, (e) => e.bg(t.selected))
+      .text_color(historyTree === tree ? t.foreground : t.dim)
+      .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(label).accessibility_label(label)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => this.graph?.setFileTree?.(tree, cx))
+      .child(svg(ICON(icon)).size(12));
+    const historyToggle = historyOpen ? h_flex().flex_none().gap(4).items_center()
+      .child(historyToggleBtn(true, "list-tree", "Show commit files as a tree"))
+      .child(historyToggleBtn(false, "list-flat", "Show commit files in one list")) : null;
     return v_flex().flex_1().min_h(0).child(head)
       .child(repoList)
       .when(Boolean(inProgressBanner), (e) => e.child(inProgressBanner))
@@ -2364,7 +2376,7 @@ class Workspace extends View {
         const h = clampHistory((this.drag?.base ?? historyH) - dy / zoomOf());
         if (h !== this.historyHeight) { this.historyHeight = h; cx.notify(); }
       }, t, { base: historyH })))
-      .child(bar("history", "History", null))
+      .child(bar("history", "History", historyToggle))
       // The graph draws its own heading rows and a scrolling list; the box fixes the height the
       // drag chose (or takes all that is left when Changes is folded).
       .when(historyOpen, (e) => e.child(changesOpen

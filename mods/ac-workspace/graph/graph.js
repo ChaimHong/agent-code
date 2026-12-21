@@ -12,6 +12,7 @@ import { perform, openDialog, showChanges } from "./act.js";
 import { icon } from "./menu.js";
 import { available, check, openUpdate, newer } from "./update.js";
 import { depthOf, unsearched, findArgs, parseFound, REPO_STATUS, LATEST_TAG, FETCH, REMOTES, fetchable, parseRepoStatus, parseRemotes, webUrl, syncOf } from "./repos.js";
+import { changedTree } from "../tree.js";
 
 // This copy is drawn inside the workspace's sidebar (ac-workspace/main.js), not as a panel of
 // its own. The hooks, all optional: `state` draws it without its own frame and with no details
@@ -21,7 +22,8 @@ export const graphHooks = { state: null, details: false, onDiff: null, onOpenFil
 // The settings a workspace and this vendored graph share, under the names the mod it came
 // from kept them (they were already in shared.json, so a person's choices survive).
 export const KEYS = { changed: "git-graph.changed", columns: "git-graph.columns", details: "git-graph.details",
-  fetched: "git-graph.fetched", depth: "git-graph.depth", tags: "git-graph.tags", update: "git-graph.update" };
+  fetched: "git-graph.fetched", depth: "git-graph.depth", tags: "git-graph.tags", update: "git-graph.update",
+  fileTree: "git-graph.file-tree" };
 
 // The frame the shown tab's panes are drawn in, so the panel beside them takes the
 // same corner radius; Herdr's own pane mod walks the same one (mods/pane/main.js).
@@ -182,6 +184,8 @@ export class Graph {
     this.watchToken = 0; this.seenChange = shared(KEYS.changed);
     // The commit whose changed files are open under it (one at a time, as a tree folds).
     this.expanded = null;
+    this.fileTree = shared(KEYS.fileTree) !== false;
+    this.collapsedDirs = new Set();
     // The row's hover card: one popup, kept a moment after the pointer leaves so it can be read
     // (and so moving into the card keeps it open).
     this.hoverCache = new Map(); this.hoverHash = null; this.hoverOverlay = null; this.leaveAt = 0;
@@ -563,6 +567,14 @@ export class Graph {
       }
       return;
     }
+    if (key.startsWith("dir:")) {
+      const rest = key.slice(4), cut = rest.indexOf(":");
+      const dirPath = rest.slice(cut + 1);
+      if (this.collapsedDirs.has(dirPath)) this.collapsedDirs.delete(dirPath);
+      else this.collapsedDirs.add(dirPath);
+      cx.notify();
+      return;
+    }
     if (key.startsWith("note:")) return;
     const commit = this.commits[this.index.get(key)];
     if (!commit) return;
@@ -723,8 +735,8 @@ export class Graph {
     const x = localX / unit;
     const w = this.width ?? (e.bounds.width / unit);
     this.lastHoverX = x;
-    const nextKey = hit?.kind === "file" ? this.rowKey(hit) : null;
-    const nextOpen = Boolean(nextKey) && w > 0 && x >= w - 34 && x <= w - 6;
+    const nextKey = hit?.kind === "file" || hit?.kind === "dir" ? this.rowKey(hit) : null;
+    const nextOpen = hit?.kind === "file" && w > 0 && x >= w - 34 && x <= w - 6;
     if (nextKey !== this.hoverFileKey || nextOpen !== this.hoverFileOpen) {
       this.hoverFileKey = nextKey;
       this.hoverFileOpen = nextOpen;
@@ -747,8 +759,17 @@ export class Graph {
     this.dismissHover();
     if (this.expanded === commit.hash) { this.expanded = null; this.details = null; this.diff = null; this.selected = null; cx.notify(); return; }
     this.expanded = commit.hash; this.selected = commit.hash; this.details = null; this.diff = null;
+    this.collapsedDirs.clear();
     this.loadDetails(commit, cx);
     this.handle.focus();
+    cx.notify();
+  }
+
+  setFileTree(on, cx) {
+    const next = Boolean(on);
+    if (this.fileTree === next) return;
+    this.fileTree = next;
+    setShared(KEYS.fileTree, next);
     cx.notify();
   }
 
@@ -864,9 +885,51 @@ export class Graph {
         .child(div().w(this.cols.hash).flex_none().font_family(mono).text_size(11).text_color(t.dim).child(commit.uncommitted ? "*" : commit.hash.slice(0, 8))));
   }
 
+  // Vertical lane lines carried down from commit `i` across its expanded file/dir/note rows.
+  continuationCell(i, h, colors, t, width) {
+    const row = this.rows[i];
+    if (!row) return div().flex_none().w(width).h(h);
+    const x = (lane) => PAD + lane * LANE + LANE / 2;
+    const z = this.pathScale(), px = (lane) => x(lane) * z;
+    const paths = new Map(), seen = new Set();
+    for (const [, , toLane, toY, colorLane, dashed] of row.segments) {
+      if (toY !== 1) continue;
+      const laneKey = `${toLane}:${colorLane}:${dashed}`;
+      if (seen.has(laneKey)) continue;
+      seen.add(laneKey);
+      const color = dashed ? t.dim : colors[colorLane % colors.length];
+      const key = `${color}${dashed ? "-" : ""}`;
+      let p = paths.get(key)?.p ?? (dashed ? PathBuilder.stroke(1.5 * z).dash_array([3 * z, 3 * z]) : PathBuilder.stroke(1.5 * z));
+      p = p.move_to(px(toLane), 0).line_to(px(toLane), h);
+      paths.set(key, { p, color });
+    }
+    return div().relative().flex_none().w(width).h(h).overflow_hidden()
+      .children([...paths.values()].map(({ p, color }) => window.paint_path(p.build(), color).absolute().top(0).left(0).size_full()));
+  }
+
+  // A folder row under an open commit when tree view is active.
+  dirRow(row, t, colors, width) {
+    const commit = this.commits[row.i];
+    const key = this.rowKey(row);
+    const hovered = this.hoverFileKey === key;
+    const h = this.unitH(FILE_H);
+    return h_flex().id(`gd-${commit.hash.slice(0, 8)}-${row.path}`).h(h).flex_none()
+      .pr(10).gap(5).items_center()
+      .text_size(11.5).overflow_hidden().when(hovered, (e) => e.bg(t.hover))
+      .child(this.continuationCell(row.i, h, colors, t, width))
+      .when((row.depth ?? 0) > 0, (e) => e.child(div().w(row.depth * 14 - 5).flex_none()))
+      .child(svg(icon(`mods/ac-workspace/icons/chevron-${row.open ? "down" : "right"}.svg`)).size(10).flex_none().text_color(t.dim))
+      .child(svg(icon(`mods/ac-workspace/icons/${row.open ? "folder-open" : "folder"}.svg`)).size(12).flex_none().text_color(t.muted))
+      .child(div().min_w(0).truncate().text_color(t.foreground).child(row.name))
+      .child(div().text_size(10).text_color(t.dim).child(String(row.count)))
+      .child(div().flex_1())
+      .when(row.add > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi2).child(`+${row.add}`)))
+      .when(row.del > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi1).child(`-${row.del}`)));
+  }
+
   // A file of the open commit, one row under it: status, path, its counts. A press opens the
   // diff in the workspace's editor, which is what the list cannot draw itself.
-  fileRow(row, t, mono) {
+  fileRow(row, t, mono, colors, width) {
     const file = row.file, commit = this.commits[row.i];
     const parts = file.path.split("/"), name = parts.pop();
     const color = file.status === "A" ? t.ansi2 : file.status === "D" || file.status === "U" ? t.ansi1
@@ -874,8 +937,26 @@ export class Graph {
     const key = this.rowKey(row);
     const hovered = this.hoverFileKey === key;
     const showOpen = file.status !== "D" && hovered;
-    return h_flex().id(`gf-${commit.hash.slice(0, 8)}-${file.path}`).h(this.unitH(FILE_H)).flex_none().pl(30).pr(10).gap(6).items_center()
+    const h = this.unitH(FILE_H);
+    if (row.depth !== undefined) {
+      return h_flex().id(`gf-${commit.hash.slice(0, 8)}-${file.path}`).h(h).flex_none()
+        .pr(10).gap(5).items_center()
+        .text_size(11.5).overflow_hidden().when(hovered, (e) => e.bg(t.hover))
+        .child(this.continuationCell(row.i, h, colors, t, width))
+        .when(row.depth > 0, (e) => e.child(div().w(row.depth * 14 - 5).flex_none()))
+        .child(div().w(10).flex_none())
+        .child(svg(icon("mods/ac-workspace/icons/file.svg")).size(12).flex_none().text_color(t.dim))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(row.name ?? name))
+        .when(file.add > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi2).child(`+${file.add}`)))
+        .when(file.del > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi1).child(`-${file.del}`)))
+        .when(showOpen, (e) => e.child(div().size(20).flex_none().flex().items_center().justify_center().rounded(4)
+          .when(this.hoverFileOpen, (s) => s.bg(t.hover)).text_color(this.hoverFileOpen ? t.foreground : t.muted)
+          .child(svg(icon("go-to-file")).size(12))))
+        .when(!showOpen, (e) => e.child(div().w(11).flex_none().text_right().text_size(10.5).text_color(color).child(file.status ?? "M")));
+    }
+    return h_flex().id(`gf-${commit.hash.slice(0, 8)}-${file.path}`).h(h).flex_none().pr(10).gap(6).items_center()
       .text_size(11.5).overflow_hidden().when(hovered, (e) => e.bg(t.hover))
+      .child(this.continuationCell(row.i, h, colors, t, width))
       .child(div().w(10).flex_none().text_size(10.5).text_color(color).child(file.status ?? "M"))
       .child(h_flex().flex_1().min_w(0).child(div().font_family(mono).text_color(t.dim).truncate().child(parts.length ? parts.join("/") + "/" : ""))
         .child(div().min_w(0).truncate().text_color(t.foreground).child(name)))
@@ -1050,8 +1131,15 @@ export class Graph {
       out.push({ kind: "commit", i });
       if (this.expanded !== commit.hash || !this.details) continue;
       const files = this.details.files ?? [];
-      for (const file of files) out.push({ kind: "file", i, file });
       if (!files.length) out.push({ kind: "note", i, text: "This commit changed no files." });
+      else if (this.fileTree) {
+        for (const node of changedTree("", files, this.collapsedDirs)) {
+          if (node.dir) out.push({ kind: "dir", i, ...node });
+          else out.push({ kind: "file", i, file: node.change, name: node.name, depth: node.depth });
+        }
+      } else {
+        for (const file of files) out.push({ kind: "file", i, file });
+      }
       if ((this.details.more ?? 0) > 0) out.push({ kind: "note", i, text: `and ${this.details.more} more` });
     }
     if (this.hasMore) out.push({ kind: "more" });
@@ -1062,6 +1150,7 @@ export class Graph {
   rowKey(row) {
     if (row.kind === "commit") return this.commits[row.i].hash;
     if (row.kind === "more") return "more";
+    if (row.kind === "dir") return `dir:${this.commits[row.i].hash}:${row.path}`;
     if (row.kind === "note") return `note:${this.commits[row.i].hash}:${row.text}`;
     return `file:${this.commits[row.i].hash}:${row.file.path}`;
   }
@@ -1071,7 +1160,7 @@ export class Graph {
     const colors = laneColors(t), width = this.graphWidth(), rows = this.listRows();
     const count = rows.length;
     if (!count) return div().p(10).text_size(11).text_color(t.dim).child("No commits yet.");
-    const heights = rows.map((row) => row.kind === "commit" ? this.listRow() : this.unitH(row.kind === "file" ? FILE_H : NOTE_H));
+    const heights = rows.map((row) => row.kind === "commit" ? this.listRow() : this.unitH(row.kind === "file" || row.kind === "dir" ? FILE_H : NOTE_H));
     this.lastRows = rows; this.lastHeights = heights;
     return div().id(`${this.listId}-wrap`).flex_1().min_h(0).relative()
       .on_hover((on, cx) => { if (!on) this.leaveHover(cx); })
@@ -1092,8 +1181,14 @@ export class Graph {
             if (row.kind === "commit") return this.row(row.i, t, colors, mono, width);
             if (row.kind === "more") return div().id("graph-more").h(this.rowH()).flex_none().px(14).flex().items_center().text_color(t.accent).hover((s) => s.bg(t.hover))
               .child(this.loading ? "Loading more commits…" : `Load ${PAGE} more commits`);
-            if (row.kind === "note") return div().h(this.unitH(NOTE_H)).flex_none().pl(28).pr(10).flex().items_center().text_size(11).text_color(t.dim).child(row.text);
-            return this.fileRow(row, t, mono);
+            if (row.kind === "note") {
+              const h = this.unitH(NOTE_H);
+              return h_flex().h(h).flex_none().pr(10).gap(LABEL.GAP).items_center().text_size(11).text_color(t.dim)
+                .child(this.continuationCell(row.i, h, colors, t, width))
+                .child(div().flex_1().min_w(0).truncate().child(row.text));
+            }
+            if (row.kind === "dir") return this.dirRow(row, t, colors, width);
+            return this.fileRow(row, t, mono, colors, width);
           });
         })
         .track_scroll(this.listScroll)
@@ -1111,6 +1206,8 @@ export class Graph {
     if (cx) {
       const changed = shared(KEYS.changed);
       if (changed !== this.seenChange) { this.seenChange = changed; if (this.root || this.state === "workspace") this.refresh(cx); }
+      const savedTree = shared(KEYS.fileTree) !== false;
+      if (savedTree !== this.fileTree) this.fileTree = savedTree;
     }
     const ready = this.state === "ready";
     return v_flex().size_full().min_h(0).overflow_hidden()
@@ -1224,6 +1321,8 @@ export class Graph {
     if (!this.drag && seen !== this.seenCols) { this.seenCols = seen; this.cols = withDefaults(savedCols); }
     const savedDetail = Number(shared(KEYS.details)) || 0;
     if (!this.drag && savedDetail !== this.seenDetail) { this.seenDetail = savedDetail; this.detail = savedDetail; }
+    const savedTree = shared(KEYS.fileTree) !== false;
+    if (savedTree !== this.fileTree) this.fileTree = savedTree;
     const fetched = shared(KEYS.fetched);
     if (fetched?.at !== this.seenFetched) { this.seenFetched = fetched?.at; if (fetched?.root) this.fetchErrors.delete(fetched.root); }
     // After an action (here, or from a Manygit row's menu) the graph or the list reads again.
