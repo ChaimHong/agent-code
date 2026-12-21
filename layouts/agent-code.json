@@ -89,6 +89,16 @@
             {
               "id": "main",
               "type": "block",
+              "floating": [
+                {
+                  "id": "prompt-nav",
+                  "content": {
+                    "mod": "ac-prompt-nav"
+                  },
+                  "edge": "right",
+                  "align": "center"
+                }
+              ],
               "content": {
                 "tab": "active",
                 "pane": {
