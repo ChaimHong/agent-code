@@ -50,7 +50,7 @@ function syntaxColors(ws, t) {
 // never crosses rows and the spans joined are exactly the original text. Drawing the spans as
 // children of one h_flex (not a v_flex, not a list of rows) keeps a token beside the next one:
 // stacking them is what made every token land on its own line over the gutter.
-function codeSpans(ws, line, family, t, selRange = null, matchRanges = null) {
+export function codeSpans(ws, line, family, t, selRange = null, matchRanges = null) {
   const spans = line.tokens ??= tokenize(line.text, family);
   const colors = syntaxColors(ws, t);
   const hasMatches = Boolean(matchRanges?.length);
@@ -417,7 +417,10 @@ export function diffBody(ws, tab, t, size, _mono, _cx) {
   };
   const hxL = tab.hx.left, hxR = tab.hx.right, progress = tab.hx.progress, selCharW = size * 0.6;
   const selQuery = selectedDiffQuery(ws, tab);
-  const matchLine = selQuery ? search.compileMatcher(selQuery, { case: true }) : null;
+  const findQuery = ws.findOpen ? ws.findInput.value() : "";
+  const matchLine = findQuery
+    ? search.compileMatcher(findQuery, { ...ws.findOpts })
+    : selQuery ? search.compileMatcher(selQuery, { case: true }) : null;
   return div().flex_1().min_w(0).min_h(0).overflow_hidden().relative().font_family(editorFontFamily()).text_size(size).cursor_text().on_scroll_wheel(wheel)
     .on_size_change((box, cx) => {
       const h = box.height / zoomOf();

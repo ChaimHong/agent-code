@@ -3,9 +3,9 @@
 // editor that keeps every file and every diff it was given, each in its own tab. The history
 // is the vendored git-graph column in graph/, whose pressed commit spreads its files out under it.
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, Editor, EditorState, TextView, Scrollbar, ScrollHandle, VirtualListScrollHandle } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, Editor, EditorState, TextView, Scrollbar, ScrollHandle, VirtualListScrollHandle, v_virtual_list } from "gpui-base";
 import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, notify, run, focused, nextCommand, checking, props, shared, setShared, openOverlay, spaces, appHome, home } from "herdr";
-import { location, placeKey, shouldReloadTab, shouldReloadDiffTab, changedPaths, gitError, needsEditor, emacsEdit } from "./model.js";
+import { location, placeKey, shouldReloadTab, shouldReloadDiffTab, changedPaths, gitError, needsEditor, emacsEdit, familyOf } from "./model.js";
 import { markdownEnterEdit, parseMarkdownOutline, parseMarkdownLinkAt, resolveMarkdownTarget, linkifyMarkdownBareUrls } from "./markdown.js";
 import { isGoPath, offsetToLineCol, lineColToOffset, warmupGopls, goDefinition, goHover } from "./gopls.js";
 import { STORE, readBuckets, loadBucket, saveBucket, tabOrder, nextPinPlace } from "./store.js";
@@ -16,7 +16,7 @@ import { FileName, FileMenu, TabMenu, tabMenuItems } from "./file-overlays.js";
 import { removeEntry } from "./file-actions.js";
 import { Graph, graphHooks, KEYS } from "./graph/graph.js";
 import * as search from "./search.js";
-import { diffSplitEnabled, copyDiffSelection, selectAllDiff, diffBody, vscodeSyntaxPalette, DIFF_SPLIT_MIN_WIDTH } from "./diff-view.js";
+import { diffSplitEnabled, copyDiffSelection, selectAllDiff, diffBody, vscodeSyntaxPalette, DIFF_SPLIT_MIN_WIDTH, codeSpans, DIFF_ROW } from "./diff-view.js";
 import { changesView, stageEntries, unstageEntries, discardEntries } from "./changes-view.js";
 import { fileTree } from "./file-tree-view.js";
 import { searchView, findBar } from "./search-view.js";
@@ -123,8 +123,12 @@ class Workspace extends View {
     // One list drives both lines of an aligned diff, so it keeps one scroll handle: jumping to
     // the first changed row moves the pair into view without the two sides drifting apart.
     this.diffScroll = VirtualListScrollHandle.new();
+    this.findScroll = VirtualListScrollHandle.new();
     this.treeScroll = ScrollHandle.new();
     this.pendingScroll = null;
+    this.findLinesCache = null;
+    this.findPendingScroll = null;
+    this.findHShift = 0;
     // "Already jumped to the first change" is runtime only — a saved tab.jumped would keep
     // every reopened diff stuck at the top on the next launch.
     this.jumpedTabs = new Set();
@@ -1798,6 +1802,14 @@ class Workspace extends View {
   openFind(cx) {
     const tab = this.tab();
     if (!tab) return;
+    const clip = cx?.read_from_clipboard?.();
+    if (typeof clip === "string") {
+      const firstLine = clip.split(/\r?\n/)[0];
+      if (firstLine && firstLine.trim() && firstLine.length <= 200) {
+        this.findInput.set_value(firstLine);
+        this.findInput.set_selected_range({ start: 0, end: firstLine.length });
+      }
+    }
     this.findOpen = true;
     this.runFind(cx);
     // Give up the editor's keyboard so the box can take it (an open Editor holds focus).
@@ -1807,10 +1819,43 @@ class Workspace extends View {
   }
 
   closeFind(cx) {
+    const tab = this.tab(), m = this.findMatches[this.findAt];
+    if (tab?.kind === "file" && tab.state && m) {
+      tab.state.set_selected_range({ start: m.start, end: m.end });
+    }
     this.findOpen = false; this.findMatches = []; this.findAt = 0;
+    this.findPendingScroll = null; this.findHShift = 0;
     bindEditorKeys(cx);
     this.focusTab(this.tab(), cx);
     cx.notify();
+  }
+
+  findLines(tab, text) {
+    if (this.findLinesCache && this.findLinesCache.key === tab.key && this.findLinesCache.text === text) {
+      return this.findLinesCache;
+    }
+    const raw = String(text ?? "").split("\n");
+    const lines = new Array(raw.length);
+    const lineStarts = new Array(raw.length);
+    let at = 0;
+    for (let i = 0; i < raw.length; i++) {
+      const t = raw[i];
+      lineStarts[i] = at;
+      lines[i] = { text: t, start: at, end: at + t.length, tokens: null };
+      at += t.length + 1;
+    }
+    this.findLinesCache = { key: tab.key, text, lines, lineStarts };
+    return this.findLinesCache;
+  }
+
+  findLineIndex(lineStarts, offset) {
+    let lo = 0, hi = lineStarts.length - 1, ans = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (lineStarts[mid] <= offset) { ans = mid; lo = mid + 1; }
+      else hi = mid - 1;
+    }
+    return ans;
   }
 
   findText() {
@@ -1841,6 +1886,18 @@ class Workspace extends View {
     if (tab.kind === "file" && tab.state) {
       tab.state.set_selected_range({ start: m.start, end: m.end });
       if (focusEditor) tab.state.focus();
+      const text = tab.state.value() ?? "";
+      const { lines, lineStarts } = this.findLines(tab, text);
+      const lineIdx = this.findLineIndex(lineStarts, m.start);
+      this.findPendingScroll = lineIdx;
+      this.findScroll.scroll_to_item(lineIdx, "center");
+      const col = m.start - lines[lineIdx].start;
+      const charW = (Number(settings().font_size) || 12) * 0.6;
+      const viewW = Math.max(200, (this.editorWidth ?? 600) - 80);
+      const matchX = col * charW;
+      if (matchX < this.findHShift || matchX > this.findHShift + viewW - 80) {
+        this.findHShift = Math.max(0, Math.round(matchX - viewW * 0.3));
+      }
     } else if (tab.kind === "diff") {
       const where = search.offsetLine(this.findText() ?? "", m.start).line - 1;
       if (where >= 0) this.diffScroll.scroll_to_item(where, "center");
@@ -1940,6 +1997,77 @@ class Workspace extends View {
           .child(tab.readonly ? (tab.reading ? "Reading…" : "Reload") : tab.dirty ? "Save" : "Saved")));
   }
 
+  fileFindBody(tab, t, size) {
+    const text = String(tab.state.value() ?? "");
+    const { lines, lineStarts } = this.findLines(tab, text);
+    const family = familyOf(tab.path);
+    const gutter = Math.max(2, String(lines.length).length);
+    const gw = Math.ceil(gutter * size * 0.62) + 8;
+    const active = this.findMatches[this.findAt] ?? null;
+    const activeLineIdx = active ? this.findLineIndex(lineStarts, active.start) : -1;
+    const byLine = new Map();
+    for (let i = 0; i < this.findMatches.length; i++) {
+      const m = this.findMatches[i];
+      const li = this.findLineIndex(lineStarts, m.start);
+      const lineStart = lineStarts[li];
+      let arr = byLine.get(li);
+      if (!arr) { arr = []; byLine.set(li, arr); }
+      arr.push({ start: m.start - lineStart, end: m.end - lineStart, active: i === this.findAt });
+    }
+    const shift = this.findHShift ?? 0;
+    const clipW = Math.max(200, Math.round(this.editorWidth ?? 600));
+    const armScroll = (_box, cx) => {
+      if (this.findPendingScroll === null) return;
+      const idx = this.findPendingScroll;
+      this.findPendingScroll = null;
+      this.findScroll.scroll_to_item(idx, "center");
+      cx.notify();
+    };
+    return div().flex_1().min_w(0).min_h(0).relative().overflow_hidden()
+      .bg(t.background).font_family(editorFontFamily()).text_size(size).text_color(t.foreground).cursor_text()
+      .on_size_change((box, cx) => this.measureEditor(box, cx))
+      .on_mouse_down("left", (e, cx) => {
+        if (!e.local_position) return;
+        cx.stop_propagation();
+        const offY = Math.abs(this.findScroll.offset()?.y ?? 0);
+        const rowIdx = Math.max(0, Math.min(lines.length - 1, Math.floor((e.local_position.y / zoomOf() + offY) / DIFF_ROW)));
+        const line = lines[rowIdx];
+        const hits = byLine.get(rowIdx);
+        const actHit = hits?.find((h) => h.active);
+        const targetOffset = actHit ? line.start + actHit.start : (hits?.[0] ? line.start + hits[0].start : line.start);
+        const targetEnd = actHit ? line.start + actHit.end : (hits?.[0] ? line.start + hits[0].end : line.start);
+        this.findOpen = false; this.findMatches = []; this.findAt = 0;
+        this.findPendingScroll = null; this.findHShift = 0;
+        bindEditorKeys(cx);
+        tab.state.set_selected_range({ start: targetOffset, end: targetEnd });
+        this.focusTab(tab, cx);
+        cx.notify();
+      })
+      .on_scroll_wheel((e, cx) => {
+        const dx = e.delta?.x ?? 0, dy = e.delta?.y ?? 0;
+        const horizontal = Math.abs(dx) > Math.abs(dy);
+        if (!horizontal && !e.modifiers?.shift) return;
+        cx.stop_propagation();
+        const d = (horizontal ? dx : dy) / zoomOf();
+        const next = Math.max(0, Math.round((this.findHShift ?? 0) - d));
+        if (next !== this.findHShift) { this.findHShift = next; cx.notify(); }
+      })
+      .child(v_virtual_list(`ws-file-find-${tab.key}`, lines.length, DIFF_ROW, (i) => String(i),
+        (range) => lines.slice(range.start, range.end).map((line, offset) => {
+          const i = range.start + offset;
+          const hits = byLine.get(i);
+          const actHit = hits?.find((h) => h.active);
+          const selRange = actHit ? { from: actHit.start, to: actHit.end } : null;
+          const matchRanges = hits ? hits.filter((h) => !h.active) : null;
+          return h_flex().w(clipW).h(DIFF_ROW).flex_none().gap(8).overflow_hidden()
+            .when(i === activeLineIdx, (e) => e.bg(t.accent + "14"))
+            .child(div().w(gw).flex_none().text_right().text_color(i === activeLineIdx ? t.foreground : t.dim).child(String(i + 1)))
+            .child(div().flex_none().ml(-shift).child(codeSpans(this, line, family, t, selRange, matchRanges)));
+        }))
+        .size_full().track_scroll(this.findScroll).on_size_change(armScroll))
+      .child(Scrollbar.vertical(`ws-file-find-${tab.key}`).viewport_from_layout().absolute().inset_0());
+  }
+
   fileBody(tab, t, size, mono, cx) {
     if (tab.error) return div().p(14).text_size(12).text_color(t.ansi1).child(tab.error);
     if (tab.preview === "image") return v_flex().flex_1().min_h(0).items_center().justify_center().gap(8)
@@ -1962,6 +2090,15 @@ class Workspace extends View {
           tv = tv.highlight_range(m.start, m.end, hlBg);
         }
       }
+      if (this.findOpen && this.findInput.value()) {
+        const all = search.findAll(mdText, this.findInput.value(), { ...this.findOpts });
+        const active = this.findMatches[this.findAt];
+        for (let i = 0; i < all.length; i++) {
+          const m = all[i];
+          const isCur = active && i === this.findAt;
+          tv = tv.highlight_range(m.start, m.end, isCur ? t.accent + "55" : t.accent + "28");
+        }
+      }
       return div().id("ws-md").flex_1().min_w(0).min_h(0).overflow_y_scrollbar().px(18).py(14)
         // A double-click on the page is the press a reader reaches for: show the source, which
         // is the editor, so the page can be changed where it is read.
@@ -1971,26 +2108,30 @@ class Workspace extends View {
         })
         .child(tv);
     }
-    let ed = div().id("ws-md-editor-wrap").flex_1().min_w(0).min_h(0).relative().overflow_hidden().p(4)
-      .key_context("acFileEditor")
-      .when(isMarkdown(tab.path) && this.mdAltHeld, (el) => el.cursor_pointer())
-      .on_size_change((box) => { this.mdEditorBox = box; })
-      .on_action("ac_workspace_escape", (_e, cx) => this.dismissGoHover(cx))
-      .on_mouse_up("left", (e, cx) => {
-        const jumpMod = (e.modifiers?.alt && !e.modifiers?.platform && !e.modifiers?.control)
-          || (e.modifiers?.platform && !e.modifiers?.alt && !e.modifiers?.control && !e.modifiers?.shift);
-        if (!jumpMod && e.local_position) {
-          this.goClickPos = { x: e.local_position.x, y: e.local_position.y };
-        }
-        if ((isMarkdown(tab.path) || (!tab.on && isGoPath(tab.path))) && jumpMod) {
-          this.mdAltHandledAt = Date.now();
-          cx.timer.after(10, (cx) => this.followLinkAtCursor(cx, { silent: true }));
-        }
-      })
-      .child(Editor.new(tab.state).font_family(editorFontFamily()).text_size(size).size_full())
-      .when(Boolean(this.goHoverCard) && tab.path === this.goHoverCard?.path, (el) => el.child(goHoverCardView(this, t, cx)));
-    for (const op of EMACS_OPS) {
-      ed = ed.on_action(`ac_workspace_emacs_${op}`, (_e, cx) => this.runEmacsAction(op, cx));
+    let ed = (this.findOpen && this.findMatches.length > 0)
+      ? this.fileFindBody(tab, t, size)
+      : div().id("ws-md-editor-wrap").flex_1().min_w(0).min_h(0).relative().overflow_hidden().p(4)
+        .key_context("acFileEditor")
+        .when(isMarkdown(tab.path) && this.mdAltHeld, (el) => el.cursor_pointer())
+        .on_size_change((box) => { this.mdEditorBox = box; })
+        .on_action("ac_workspace_escape", (_e, cx) => this.dismissGoHover(cx))
+        .on_mouse_up("left", (e, cx) => {
+          const jumpMod = (e.modifiers?.alt && !e.modifiers?.platform && !e.modifiers?.control)
+            || (e.modifiers?.platform && !e.modifiers?.alt && !e.modifiers?.control && !e.modifiers?.shift);
+          if (!jumpMod && e.local_position) {
+            this.goClickPos = { x: e.local_position.x, y: e.local_position.y };
+          }
+          if ((isMarkdown(tab.path) || (!tab.on && isGoPath(tab.path))) && jumpMod) {
+            this.mdAltHandledAt = Date.now();
+            cx.timer.after(10, (cx) => this.followLinkAtCursor(cx, { silent: true }));
+          }
+        })
+        .child(Editor.new(tab.state).font_family(editorFontFamily()).text_size(size).size_full())
+        .when(Boolean(this.goHoverCard) && tab.path === this.goHoverCard?.path, (el) => el.child(goHoverCardView(this, t, cx)));
+    if (!(this.findOpen && this.findMatches.length > 0)) {
+      for (const op of EMACS_OPS) {
+        ed = ed.on_action(`ac_workspace_emacs_${op}`, (_e, cx) => this.runEmacsAction(op, cx));
+      }
     }
     const cBar = conflictBar(this, tab, t, cx);
     if (isMarkdown(tab.path)) {
