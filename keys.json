@@ -12,7 +12,7 @@
     "cmd-]": "agent.next",
     "cmd-[": "agent.prev",
     "cmd-shift-x": "ac-workspace.tab-pin",
-    "ctrl-shift-x": "ac-workspace.tab-pin",
+    "ctrl-shift-x": "ac-workspace.go-back",
     "cmd-shift-v": "ac-workspace.md-toggle",
     "ctrl-shift-v": "ac-workspace.md-toggle",
     "alt-c": "ac-workspace.md-task",

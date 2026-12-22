@@ -8,6 +8,7 @@ import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, notify
 import { location, placeKey, shouldReloadTab, shouldReloadDiffTab, changedPaths, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath, diffMapBars, emacsEdit, stepCommitHistory } from "./model.js";
 import { parseConflicts, conflictResolutionEdit, resolveAllConflictsText, activeConflictIndex } from "./conflicts.js";
 import { markdownEnterEdit, toggleMarkdownWrap, insertMarkdownLink, toggleTaskCheckbox, parseMarkdownOutline, buildOutlineTree, flattenOutlineTree, activeOutlineIndex, parseMarkdownLinkAt, resolveMarkdownTarget, linkifyMarkdownBareUrls } from "./markdown.js";
+import { isGoPath, offsetToLineCol, lineColToOffset, warmupGopls, goDefinition } from "./gopls.js";
 import { STORE, readBuckets, loadBucket, saveBucket, tabOrder, nextPinPlace } from "./store.js";
 import * as git from "./git.js";
 import { syncOf, ignoredRepositoriesFromSettings, isRepoIgnored, REMOTES, parseRemotes, webUrl } from "./graph/repos.js";
@@ -185,6 +186,9 @@ class Workspace extends View {
     this.focusSearchPending = false;
     this.findOpen = false; this.findMatches = []; this.findAt = 0;
     this.emacsGoalCol = null; this.emacsLastPos = null; this.emacsKillRing = "";
+    this.goNavHistory = [];
+    this.goToolchains = new Map();
+    this.goBusy = false;
     bindEditorKeys(cx);
     this.commitInput = InputState.new({ placeholder: "Message (⌘Enter commits what is staged)" });
     this.commitHistory = { index: -1, draft: "", root: null, applied: null };
@@ -288,6 +292,8 @@ class Workspace extends View {
         else if (what === "md-link") this.runMarkdownFormat((txt, r) => insertMarkdownLink(txt, r), cx);
         else if (what === "md-task") this.runMarkdownFormat((txt, r) => toggleTaskCheckbox(txt, r), cx);
         else if (what === "md-follow-link") this.followLinkAtCursor(cx);
+        else if (what === "go-def") this.goToDefinitionAtCursor(cx);
+        else if (what === "go-back") this.goBackInHistory(cx);
         else if (what === "md-outline") {
           this.view = "files";
           this.folds = { ...(this.folds ?? {}), outline: this.folds?.outline === false };
@@ -379,6 +385,10 @@ class Workspace extends View {
       // type. The Input only exists after this render, so ask searchView() to focus it.
       this.focusSearchPending = true;
     } else this.poll(cx);
+    if (view === "files") {
+      const tab = this.tab();
+      if (tab?.kind === "file" && tab.path) this.reveal(tab.path, cx);
+    }
     this.nextAt = 0;
     cx.notify();
   }
@@ -842,6 +852,7 @@ class Workspace extends View {
         tab.preview = null;
         if (this.active === key) {
           this.makeEditor(tab);
+          if (!tab.on && isGoPath(tab.path)) this.warmupGoTab(tab, cx);
           if (tab.pendingJump) this.applyPendingJump(tab, cx);
           // Give the keyboard to the workspace/editor only when opened/picked directly,
           // not when restoring tabs on space switch or startup.
@@ -998,23 +1009,64 @@ class Workspace extends View {
     cx.notify();
   }
 
-  jumpToOffset(tab, start, end = start, cx = null) {
+  jumpToOffset(tab, start, end = start, cx = null, { center = false } = {}) {
     if (!tab || tab.kind !== "file") return;
     if (isMarkdown(tab.path) && renderedMd(tab)) tab.rendered = false;
     this.makeEditor(tab);
     const apply = () => {
       if (!tab.state) return;
-      const len = (tab.state.value() ?? "").length;
+      const text = tab.state.value() ?? "";
+      const len = text.length;
       const s = Math.max(0, Math.min(start, len));
       const e = Math.max(s, Math.min(end, len));
-      tab.state.set_selected_range({ start: s, end: e });
+      if (!center || !cx) {
+        tab.state.set_selected_range({ start: s, end: e });
+        this.handle.focus();
+        tab.state.focus();
+        return;
+      }
+      const boxH = this.mdEditorBox?.height ? this.mdEditorBox.height / zoomOf() : 600;
+      const fontSize = Number(settings()?.font_size) || 14;
+      const visibleRows = Math.max(8, Math.floor(boxH / (fontSize * 1.48)));
+      const aboveRows = Math.max(2, Math.floor(visibleRows * 0.30));
+      const belowRows = Math.max(4, Math.floor(visibleRows * 0.65));
+      const lines = text.split("\n");
+      let targetLine = 1;
+      let acc = 0;
+      for (let i = 0; i < lines.length; i++) {
+        const nextAcc = acc + lines[i].length + 1;
+        if (s < nextAcc || i === lines.length - 1) { targetLine = i + 1; break; }
+        acc = nextAcc;
+      }
+      const lineOffset = (line1) => {
+        let off = 0;
+        for (let i = 1; i < line1 && i <= lines.length; i++) off += lines[i - 1].length + 1;
+        return Math.min(off, len);
+      };
+      const topAnchor = lineOffset(Math.max(1, targetLine - aboveRows));
+      const botAnchor = lineOffset(Math.min(lines.length, targetLine + belowRows));
       this.handle.focus();
       tab.state.focus();
+      tab.state.set_selected_range({ start: topAnchor, end: topAnchor });
+      cx.timer.after(16, () => {
+        if (!tab.state) return;
+        tab.state.set_selected_range({ start: botAnchor, end: botAnchor });
+        cx.timer.after(16, () => {
+          if (!tab.state) return;
+          tab.state.set_selected_range({ start: s, end: e });
+          tab.state.focus();
+        });
+      });
     };
-    apply();
-    if (cx) {
+    if (center && cx) {
       cx.timer.after(30, () => apply());
       cx.notify();
+    } else {
+      apply();
+      if (cx) {
+        cx.timer.after(30, () => apply());
+        cx.notify();
+      }
     }
   }
 
@@ -1023,12 +1075,21 @@ class Workspace extends View {
     if (!jump) return;
     tab.pendingJump = null;
     const text = tab.state ? (tab.state.value() ?? "") : (tab.text ?? "");
+    if (jump.offset !== undefined) {
+      this.jumpToOffset(tab, jump.offset, jump.offset, cx, { center: true });
+      return;
+    }
     if (jump.line) {
+      if (jump.col) {
+        const { start, end } = lineColToOffset(text, jump.line, jump.col, jump.endLine ?? jump.line, jump.endCol ?? jump.col);
+        this.jumpToOffset(tab, start, end, cx, { center: true });
+        return;
+      }
       const lines = text.split("\n");
       let offset = 0;
       for (let i = 1; i < jump.line && i <= lines.length; i++) offset += lines[i - 1].length + 1;
       const lineLen = (lines[jump.line - 1] ?? "").length;
-      this.jumpToOffset(tab, offset, offset + lineLen, cx);
+      this.jumpToOffset(tab, offset, offset + lineLen, cx, { center: true });
       return;
     }
     if (jump.slug) {
@@ -1078,6 +1139,10 @@ class Workspace extends View {
   followLinkAtCursor(cx, { silent = false } = {}) {
     const tab = this.tab();
     if (!tab || tab.kind !== "file" || !tab.state) return;
+    if (isGoPath(tab.path)) {
+      this.goToDefinitionAtCursor(cx, { silent });
+      return;
+    }
     const text = tab.state.value() ?? "";
     const sel = tab.state.selected_range();
     if (!sel) return;
@@ -1087,6 +1152,84 @@ class Workspace extends View {
       return;
     }
     this.followMarkdownLink(tab, hit.target, cx, hit.kind);
+  }
+
+  warmupGoTab(tab, cx) {
+    if (!tab || tab.on || !isGoPath(tab.path) || this.goToolchains.has(tab.path)) return;
+    const root = this.filesRoot || this.root || dirOf(tab.path);
+    this.goToolchains.set(tab.path, { status: "warming" });
+    cx.spawn(async (cx) => {
+      const res = await warmupGopls(tab.path, root, tab.dirty && tab.state ? tab.state.value() : null, cx);
+      if (res?.ok && res.toolchain) {
+        this.goToolchains.set(tab.path, { status: "ready", ...res.toolchain });
+      } else {
+        this.goToolchains.set(tab.path, { status: "error", error: res?.error || "gopls unavailable" });
+      }
+      cx.notify();
+    });
+  }
+
+  goToDefinitionAtCursor(cx, { silent = false } = {}) {
+    const tab = this.tab();
+    if (!tab || tab.kind !== "file" || !tab.state || tab.on || !isGoPath(tab.path)) return;
+    const text = tab.state.value() ?? "";
+    const sel = tab.state.selected_range();
+    if (!sel) return;
+    const { line, character } = offsetToLineCol(text, sel.start);
+    const root = this.filesRoot || this.root || dirOf(tab.path);
+    this.goBusy = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await goDefinition(tab.path, root, line, character, tab.dirty ? text : null, cx);
+        if (res?.toolchain) {
+          this.goToolchains.set(tab.path, { status: "ready", ...res.toolchain });
+        }
+        if (!res?.ok) {
+          if (!silent) notify({ title: "Go to Definition failed", body: res?.error || "gopls error", level: "warn" });
+          return;
+        }
+        const loc = res.locations?.[0];
+        if (!loc?.file) {
+          if (!silent) notify({ title: "No definition found", body: `${nameOf(tab.path)}:${line + 1}:${character + 1}`, level: "info" });
+          return;
+        }
+        this.goNavHistory = [...this.goNavHistory.slice(-29), { path: tab.path, on: tab.on ?? null, offset: sel.start }];
+        const sameFile = loc.file === tab.path;
+        if (sameFile) {
+          const { start, end } = lineColToOffset(text, loc.line, loc.col, loc.endLine, loc.endCol);
+          this.jumpToOffset(tab, start, end, cx, { center: true });
+          return;
+        }
+        const jump = { line: loc.line, col: loc.col, endLine: loc.endLine, endCol: loc.endCol };
+        const key = `file:${tab.on ?? ""}:${loc.file}`;
+        const existing = this.tabs.find((t) => t.key === key);
+        if (existing) {
+          existing.pendingJump = jump;
+          this.pickTab(key, cx);
+        } else {
+          this.openFile(loc.file, cx, tab.on ?? null, jump);
+        }
+      } finally {
+        this.goBusy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  goBackInHistory(cx) {
+    const prev = this.goNavHistory.pop();
+    if (!prev) return;
+    this.goNavHistory = [...this.goNavHistory];
+    const key = `file:${prev.on ?? ""}:${prev.path}`;
+    const existing = this.tabs.find((t) => t.key === key);
+    if (existing && existing.state) {
+      this.pickTab(key, cx);
+      this.jumpToOffset(existing, prev.offset, prev.offset, cx, { center: true });
+      return;
+    }
+    this.openFile(prev.path, cx, prev.on ?? null, { offset: prev.offset });
+    cx.notify();
   }
 
   // Another writer changed files on disk — a Git discard or checkout, a pull, another editor —
@@ -3103,6 +3246,33 @@ class Workspace extends View {
       .when(!this.mdAltHeld, (el) => el.child(div().text_size(10).text_color(t.dim).child("Alt+Click: jump · Enter: auto-list · ⌘⇧V: preview")));
   }
 
+  goToolbar(tab, t) {
+    if (tab.on || !isGoPath(tab.path)) return null;
+    const info = this.goToolchains.get(tab.path);
+    const hasBack = this.goNavHistory.length > 0;
+    const item = (id, label, tip, disabled, fn) => div().id(id).px(6).py(1).rounded(4).text_size(10.5)
+      .text_color(disabled ? t.dim : t.muted)
+      .when(!disabled, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => fn(cx)))
+      .tooltip(tip)
+      .child(label);
+    const verLabel = info?.status === "warming"
+      ? "gopls warming…"
+      : info?.status === "error"
+        ? "gopls unavailable"
+        : info?.goVersion
+          ? `${info.goVersion} · gopls (${info.goplsSource === "fallback" ? "shared" : info.goplsSource})`
+          : "gopls idle";
+    return h_flex().id("ws-go-bar").h(26).flex_none().px(8).gap(4).items_center()
+      .bg(t.chrome).border_b(1).border_color(t.border)
+      .child(item("ws-go-back", "← Back", "Back to previous location (⌃⇧X)", !hasBack, (cx) => this.goBackInHistory(cx)))
+      .child(div().w(1).h(12).bg(t.border).mx(2))
+      .child(item("ws-go-def", this.goBusy ? "Jumping…" : "Go to Def", "Go to Definition at cursor (F12 / ⌘Click)", this.goBusy, (cx) => this.goToDefinitionAtCursor(cx)))
+      .child(div().flex_1())
+      .child(div().text_size(10).text_color(info?.status === "error" ? t.ansi1 : t.dim).max_w(320).truncate().child(verLabel));
+  }
+
   isConflictedPath(absPath) {
     if (!absPath || !this.root || !Array.isArray(this.changes)) return null;
     const rel = relativeTo(this.root, absPath);
@@ -3270,7 +3440,7 @@ class Workspace extends View {
       .on_mouse_up("left", (e, cx) => {
         const jumpMod = (e.modifiers?.alt && !e.modifiers?.platform && !e.modifiers?.control)
           || (e.modifiers?.platform && !e.modifiers?.alt && !e.modifiers?.control && !e.modifiers?.shift);
-        if (isMarkdown(tab.path) && jumpMod) {
+        if ((isMarkdown(tab.path) || (!tab.on && isGoPath(tab.path))) && jumpMod) {
           this.mdAltHandledAt = Date.now();
           cx.timer.after(10, (cx) => this.followLinkAtCursor(cx, { silent: true }));
         }
@@ -3287,9 +3457,11 @@ class Workspace extends View {
         .when(Boolean(bar), (e) => e.child(bar))
         .child(ed);
     }
-    if (cBar) {
+    const goBar = this.goToolbar(tab, t);
+    if (cBar || goBar) {
       return v_flex().flex_1().min_w(0).min_h(0)
-        .child(cBar)
+        .when(Boolean(cBar), (e) => e.child(cBar))
+        .when(Boolean(goBar), (e) => e.child(goBar))
         .child(ed);
     }
     return ed;
