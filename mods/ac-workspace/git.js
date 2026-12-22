@@ -139,6 +139,24 @@ function parseNumstat(stdout, stats = {}) {
   return stats;
 }
 
+const REBASE_CHECK_SH = [
+  'm=$(git --no-optional-locks rev-parse --git-path rebase-merge 2>/dev/null)',
+  'a=$(git --no-optional-locks rev-parse --git-path rebase-apply 2>/dev/null)',
+  'if [ -d "$m" ] || [ -d "$a" ]; then printf active; else',
+  '  r=$(git --no-optional-locks rev-parse --git-path REBASE_HEAD 2>/dev/null)',
+  '  [ -f "$r" ] && rm -f "$r"',
+  '  printf stale',
+  'fi',
+].join("\n");
+
+// Git can leave a stale REBASE_HEAD behind after `git pull -r` or `rebase --continue`
+// finishes (without rebase-merge/rebase-apply). Verify an active rebase dir exists;
+// otherwise clean up the stale pseudo-ref so Source Control doesn't falsely show "Rebase in progress".
+async function verifyActiveRebase(root, on) {
+  const res = await exec("sh", ["-c", REBASE_CHECK_SH], { cwd: root, on }).catch(() => null);
+  return res?.code === 0 && res.stdout.trim() === "active";
+}
+
 export async function readChanges(root, on) {
   const git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
   const status = await git(STATUS);
@@ -165,7 +183,8 @@ export async function readChanges(root, on) {
     const own = index ?? worktree ?? { add: 0, del: 0 };
     return { ...f, ...own, index: index ? { ...index } : null, worktree: worktree ? { ...worktree } : null };
   });
-  const inProgress = rebaseHead.code === 0 ? "rebase" : mergeHead.code === 0 ? "merge" : null;
+  const rebaseActive = rebaseHead.code === 0 && await verifyActiveRebase(root, on);
+  const inProgress = rebaseActive ? "rebase" : mergeHead.code === 0 ? "merge" : null;
   return { files, hasHead, limited: all.length > MAX_FILES, inProgress };
 }
 
