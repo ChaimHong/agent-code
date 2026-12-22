@@ -15,7 +15,7 @@ const PORT = Number(process.env.HERDR_GOPLS_BRIDGE_PORT || 47391);
 const HOME = os.homedir();
 const GVM_ROOT = process.env.GVM_ROOT || path.join(HOME, ".gvm");
 const MAX_SERVERS = 6;
-const BRIDGE_VERSION = 1;
+const BRIDGE_VERSION = 2;
 
 function parseSemver(raw) {
   const s = String(raw || "").trim().replace(/^go/, "");
@@ -388,6 +388,27 @@ class GoplsClient {
     });
   }
 
+  async hover(filePath, line, character, textOverride = null) {
+    await this.ensureReady();
+    const uri = this.syncDocument(filePath, textOverride);
+    const res = await this.request("textDocument/hover", {
+      textDocument: { uri },
+      position: { line, character },
+    });
+    if (!res || !res.contents) return { markdown: "", range: null };
+    const norm = (c) => {
+      if (!c) return "";
+      if (typeof c === "string") return c;
+      if (Array.isArray(c)) return c.map(norm).filter(Boolean).join("\n\n---\n\n");
+      if (typeof c.value === "string") {
+        return c.language ? `\`\`\`${c.language}\n${c.value}\n\`\`\`` : c.value;
+      }
+      return "";
+    };
+    const markdown = norm(res.contents).trim();
+    return { markdown, range: res.range ?? null };
+  }
+
   shutdown() {
     this.closed = true;
     try { this.proc?.kill("SIGTERM"); } catch { /* ignore */ }
@@ -486,6 +507,21 @@ const httpServer = http.createServer(async (req, res) => {
         typeof body.text === "string" ? body.text : null,
       );
       return sendJson(res, 200, { ok: true, locations, toolchain: client.toolchain });
+    }
+
+    if (req.method === "POST" && url.pathname === "/hover") {
+      const body = await readJson(req);
+      if (!body.file || typeof body.line !== "number" || typeof body.character !== "number") {
+        return sendJson(res, 400, { ok: false, error: "file, line, character required" });
+      }
+      const client = getServer(body.file, body.root);
+      const hoverRes = await client.hover(
+        body.file,
+        body.line,
+        body.character,
+        typeof body.text === "string" ? body.text : null,
+      );
+      return sendJson(res, 200, { ok: true, ...hoverRes, toolchain: client.toolchain });
     }
 
     if (req.method === "POST" && url.pathname === "/shutdown") {

@@ -1,7 +1,7 @@
 import { exec, appHome, checking } from "herdr";
 
 const BRIDGE_URL = "http://127.0.0.1:47391";
-const BRIDGE_VERSION = 1;
+const BRIDGE_VERSION = 2;
 
 export const isGoPath = (path) => /\.go$/i.test(String(path ?? ""));
 
@@ -72,6 +72,11 @@ export async function ensureGoplsBridge(cx = null) {
 
   startingPromise = (async () => {
     try {
+      if (h && h.version !== BRIDGE_VERSION) {
+        await httpJson("POST", "/shutdown", {}, 2).catch(() => {});
+        if (cx?.sleep) await cx.sleep(120);
+        else await exec("sleep", ["0.12"]);
+      }
       const script = `${appHome()}/mods/ac-workspace/gopls-bridge.mjs`;
       const cmd = `NODE_BIN="$(command -v node || echo /opt/homebrew/bin/node)"; nohup "$NODE_BIN" "${script}" >/tmp/herdr-gopls-bridge.log 2>&1 </dev/null &`;
       await exec("sh", ["-c", cmd], { timeout: 5000 });
@@ -108,6 +113,17 @@ export async function goDefinition(file, root, line, character, text = null, cx 
   try {
     const safeText = typeof text === "string" && text.length <= 65536 ? text : null;
     return await httpJson("POST", "/definition", { file, root, line, character, text: safeText }, 25);
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) };
+  }
+}
+
+export async function goHover(file, root, line, character, text = null, cx = null) {
+  const up = await ensureGoplsBridge(cx);
+  if (!up) return { ok: false, error: "gopls bridge unavailable" };
+  try {
+    const safeText = typeof text === "string" && text.length <= 65536 ? text : null;
+    return await httpJson("POST", "/hover", { file, root, line, character, text: safeText }, 20);
   } catch (e) {
     return { ok: false, error: String(e?.message || e) };
   }

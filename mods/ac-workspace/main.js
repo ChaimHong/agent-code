@@ -8,7 +8,7 @@ import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, notify
 import { location, placeKey, shouldReloadTab, shouldReloadDiffTab, changedPaths, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath, diffMapBars, emacsEdit, stepCommitHistory } from "./model.js";
 import { parseConflicts, conflictResolutionEdit, resolveAllConflictsText, activeConflictIndex } from "./conflicts.js";
 import { markdownEnterEdit, toggleMarkdownWrap, insertMarkdownLink, toggleTaskCheckbox, parseMarkdownOutline, buildOutlineTree, flattenOutlineTree, activeOutlineIndex, parseMarkdownLinkAt, resolveMarkdownTarget, linkifyMarkdownBareUrls } from "./markdown.js";
-import { isGoPath, offsetToLineCol, lineColToOffset, warmupGopls, goDefinition } from "./gopls.js";
+import { isGoPath, offsetToLineCol, lineColToOffset, warmupGopls, goDefinition, goHover } from "./gopls.js";
 import { STORE, readBuckets, loadBucket, saveBucket, tabOrder, nextPinPlace } from "./store.js";
 import * as git from "./git.js";
 import { syncOf, ignoredRepositoriesFromSettings, isRepoIgnored, REMOTES, parseRemotes, webUrl } from "./graph/repos.js";
@@ -30,6 +30,8 @@ function bindEditorKeys(cx) {
   const bindings = [
     { keystroke: "cmd-f", action: "ac_workspace_find", context: "acEditor > Input" },
     { keystroke: "cmd-f", action: "ac_workspace_find", context: "acEditor > Editor" },
+    { keystroke: "escape", action: "ac_workspace_escape", context: "acFileEditor > Input" },
+    { keystroke: "escape", action: "ac_workspace_escape", context: "acFileEditor > Editor" },
     { keystroke: "up", action: "ac_workspace_commit_prev", context: "acCommit > Input" },
     { keystroke: "down", action: "ac_workspace_commit_next", context: "acCommit > Input" },
     { keystroke: "ctrl-p", action: "ac_workspace_commit_prev", context: "acCommit > Input" },
@@ -194,6 +196,13 @@ class Workspace extends View {
     this.goNavHistory = [];
     this.goToolchains = new Map();
     this.goBusy = false;
+    this.goHoverCard = null;
+    this.goHoverBusy = false;
+    this.goCursorTrack = null;
+    this.goClickPos = null;
+    this.goHoverHovered = false;
+    this.goHoverLeaveAt = 0;
+    cx.timer.every(100, (cx) => this.pollGoHover(cx));
     bindEditorKeys(cx);
     this.commitInput = InputState.new({ placeholder: "Message (⌘Enter commits what is staged)" });
     this.commitHistory = { index: -1, draft: "", root: null, applied: null };
@@ -722,6 +731,7 @@ class Workspace extends View {
 
   pickTab(key, cx) {
     if (this.active === key) return;
+    this.goHoverCard = null;
     this.closeState(this.tab());
     this.active = key;
     this.keep();
@@ -1183,6 +1193,7 @@ class Workspace extends View {
   goToDefinitionAtCursor(cx, { silent = false } = {}) {
     const tab = this.tab();
     if (!tab || tab.kind !== "file" || !tab.state || tab.on || !isGoPath(tab.path)) return;
+    this.goHoverCard = null;
     const text = tab.state.value() ?? "";
     const sel = tab.state.selected_range();
     if (!sel) return;
@@ -1241,6 +1252,85 @@ class Workspace extends View {
     }
     this.openFile(prev.path, cx, prev.on ?? null, { offset: prev.offset });
     cx.notify();
+  }
+
+  dismissGoHover(cx) {
+    if (!this.goHoverCard) return;
+    this.goHoverCard = null;
+    this.goHoverHovered = false;
+    this.goHoverLeaveAt = 0;
+    cx?.notify();
+  }
+
+  pollGoHover(cx) {
+    const tab = this.tab();
+    if (!tab || tab.kind !== "file" || tab.on || !tab.state || !isGoPath(tab.path) || this.findOpen) {
+      if (this.goHoverCard) this.dismissGoHover(cx);
+      this.goCursorTrack = null;
+      return;
+    }
+    if (this.goHoverCard && !this.goHoverHovered) {
+      const now = Date.now();
+      if ((this.goHoverLeaveAt && now - this.goHoverLeaveAt >= 280)
+        || (this.goHoverCard.shownAt && now - this.goHoverCard.shownAt >= 5000)) {
+        this.dismissGoHover(cx);
+        return;
+      }
+    }
+    const sel = tab.state.selected_range();
+    if (!sel || sel.start !== sel.end) {
+      this.goCursorTrack = null;
+      if (this.goHoverCard) this.dismissGoHover(cx);
+      return;
+    }
+    const key = `${tab.path}:${sel.start}`;
+    if (!this.goCursorTrack || this.goCursorTrack.key !== key) {
+      this.goCursorTrack = { key, offset: sel.start, at: Date.now(), triggered: false };
+      if (this.goHoverCard) this.dismissGoHover(cx);
+      return;
+    }
+    if (this.goCursorTrack.triggered || this.goHoverBusy) return;
+    if (Date.now() - this.goCursorTrack.at >= 400) {
+      this.goCursorTrack.triggered = true;
+      if (sel.start > 0) this.goHoverAtCursor(cx, { silent: true });
+    }
+  }
+
+  goHoverAtCursor(cx, { silent = true } = {}) {
+    const tab = this.tab();
+    if (!tab || tab.kind !== "file" || !tab.state || tab.on || !isGoPath(tab.path)) return;
+    const text = tab.state.value() ?? "";
+    const sel = tab.state.selected_range();
+    if (!sel) return;
+    const { line, character } = offsetToLineCol(text, sel.start);
+    const root = this.filesRoot || this.root || dirOf(tab.path);
+    const anchorPos = this.goClickPos ? { ...this.goClickPos } : null;
+    this.goHoverBusy = true;
+    cx.spawn(async (cx) => {
+      try {
+        const res = await goHover(tab.path, root, line, character, tab.dirty ? text : null, cx);
+        if (res?.toolchain) this.goToolchains.set(tab.path, { status: "ready", ...res.toolchain });
+        const curTab = this.tab();
+        const curSel = curTab?.state?.selected_range();
+        if (!curTab || curTab.path !== tab.path || !curSel || curSel.start !== sel.start) return;
+        if (!res?.ok) {
+          this.goHoverCard = null;
+          if (!silent) notify({ title: "Hover failed", body: res?.error || "gopls error", level: "warn" });
+          return;
+        }
+        if (!res.markdown) {
+          this.goHoverCard = null;
+          if (!silent) notify({ title: "No hover info", body: `${nameOf(tab.path)}:${line + 1}:${character + 1}`, level: "info" });
+          return;
+        }
+        this.goHoverHovered = false;
+        this.goHoverLeaveAt = 0;
+        this.goHoverCard = { path: tab.path, line: line + 1, col: character + 1, markdown: res.markdown, anchorPos, shownAt: Date.now() };
+      } finally {
+        this.goHoverBusy = false;
+        cx.notify();
+      }
+    });
   }
 
   // Another writer changed files on disk — a Git discard or checkout, a pull, another editor —
@@ -3450,19 +3540,24 @@ class Workspace extends View {
         })
         .child(tv);
     }
-    let ed = div().id("ws-md-editor-wrap").flex_1().min_w(0).min_h(0).overflow_hidden().p(4)
+    let ed = div().id("ws-md-editor-wrap").flex_1().min_w(0).min_h(0).relative().overflow_hidden().p(4)
       .key_context("acFileEditor")
       .when(isMarkdown(tab.path) && this.mdAltHeld, (el) => el.cursor_pointer())
       .on_size_change((box) => { this.mdEditorBox = box; })
+      .on_action("ac_workspace_escape", (_e, cx) => this.dismissGoHover(cx))
       .on_mouse_up("left", (e, cx) => {
         const jumpMod = (e.modifiers?.alt && !e.modifiers?.platform && !e.modifiers?.control)
           || (e.modifiers?.platform && !e.modifiers?.alt && !e.modifiers?.control && !e.modifiers?.shift);
+        if (!jumpMod && e.local_position) {
+          this.goClickPos = { x: e.local_position.x, y: e.local_position.y };
+        }
         if ((isMarkdown(tab.path) || (!tab.on && isGoPath(tab.path))) && jumpMod) {
           this.mdAltHandledAt = Date.now();
           cx.timer.after(10, (cx) => this.followLinkAtCursor(cx, { silent: true }));
         }
       })
-      .child(Editor.new(tab.state).font_family(editorFontFamily()).text_size(size).size_full());
+      .child(Editor.new(tab.state).font_family(editorFontFamily()).text_size(size).size_full())
+      .when(Boolean(this.goHoverCard) && tab.path === this.goHoverCard?.path, (el) => el.child(this.goHoverCardView(t, cx)));
     for (const op of EMACS_OPS) {
       ed = ed.on_action(`ac_workspace_emacs_${op}`, (_e, cx) => this.runEmacsAction(op, cx));
     }
@@ -3542,6 +3637,68 @@ class Workspace extends View {
       .when(Boolean(tab), (e) => e.child(this.diffHeader(tab, t, cx)))
       .child(body)
       .when(this.findOpen && Boolean(tab), (e) => e.child(this.findBar(t, cx, 69)));
+  }
+
+  goHoverCardView(t, cx) {
+    const card = this.goHoverCard;
+    if (!card) return null;
+    const z = zoomOf();
+    const box = this.mdEditorBox;
+    const edW = box?.width ? box.width / z : 900;
+    const edH = box?.height ? box.height / z : 600;
+    const maxW = Math.min(440, Math.max(240, edW - 24));
+    const cardMaxH = 190;
+    // Estimate compact width from longest line so short hovers stay tight like VS Code.
+    const rawLines = String(card.markdown || "").replace(/```[a-z]*\n?/g, "").split("\n");
+    const longest = rawLines.reduce((m, s) => Math.max(m, s.length), 16);
+    const estW = Math.max(220, Math.min(maxW, Math.round(longest * 7.6 + 28)));
+    let left = Math.max(12, edW - estW - 16);
+    let top = 12;
+    if (card.anchorPos && Number.isFinite(card.anchorPos.x) && Number.isFinite(card.anchorPos.y)) {
+      const rx = card.anchorPos.x / z;
+      const ry = card.anchorPos.y / z;
+      left = Math.max(8, Math.min(rx - 16, edW - estW - 8));
+      top = (ry + 14 + cardMaxH <= edH - 8) ? (ry + 14) : Math.max(8, ry - 90);
+    }
+
+    const parts = String(card.markdown || "").split(/\n+---\n+/).map((s) => s.trim()).filter(Boolean);
+    const children = [];
+    parts.forEach((part, idx) => {
+      if (idx > 0) children.push(div().h(1).w_full().bg(t.border).my(4));
+      const codeMatch = part.match(/^```[a-zA-Z0-9_-]*\n([\s\S]*?)\n```$/);
+      if (codeMatch) {
+        children.push(div().font_family(editorFontFamily()).text_size(11.5).text_color(t.foreground).child(codeMatch[1]));
+        return;
+      }
+      const linkMatch = part.match(/^\[([^\]]+)\]\((https?:\/\/[^)]+)\)$/);
+      if (linkMatch) {
+        const label = linkMatch[1].replace(/`/g, "");
+        const url = linkMatch[2];
+        children.push(div().id(`ws-go-hover-link-${idx}`).text_size(11).text_color(t.accent).cursor_pointer()
+          .hover((s) => s.underline())
+          .on_click((_e, cx) => {
+            if (cx?.open_url) cx.open_url(url);
+            else exec("open", [url]).catch(() => {});
+          })
+          .child(label));
+        return;
+      }
+      children.push(TextView.markdown(`ws-go-hover-md-${idx}`, part).selectable(true).scrollable(false).text_size(11.5)
+        .on_link_click((url, cx) => {
+          if (cx?.open_url) cx.open_url(url);
+          else exec("open", [url]).catch(() => {});
+        }));
+    });
+
+    return v_flex().id("ws-go-hover-card")
+      .absolute().top(Math.round(top)).left(Math.round(left)).min_w(200).max_w(Math.round(maxW)).max_h(cardMaxH)
+      .rounded(6).bg(t.chrome).border_1().border_color(t.border).shadow_md()
+      .on_hover((hovered) => {
+        this.goHoverHovered = hovered;
+        this.goHoverLeaveAt = hovered ? 0 : Date.now();
+      })
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .child(v_flex().flex_1().min_h(0).overflow_y_scrollbar().px(10).py(6).children(children));
   }
 
   // ---- the whole thing
