@@ -3098,7 +3098,7 @@ class Workspace extends View {
     const hxL = tab.hx.left, hxR = tab.hx.right, progress = tab.hx.progress, selCharW = size * 0.6;
     const selQuery = this.selectedDiffQuery(tab);
     const matchLine = selQuery ? search.compileMatcher(selQuery, { case: true }) : null;
-    return div().flex_1().min_w(0).min_h(0).overflow_hidden().relative().font_family(mono).text_size(size).cursor_text().on_scroll_wheel(wheel)
+    return div().flex_1().min_w(0).min_h(0).overflow_hidden().relative().font_family(editorFontFamily()).text_size(size).cursor_text().on_scroll_wheel(wheel)
       .on_size_change((box, cx) => {
         const h = box.height / zoomOf();
         if (Math.abs((this.diffViewportHeight ?? 0) - h) > 1) {
