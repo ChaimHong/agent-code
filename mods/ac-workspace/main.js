@@ -32,11 +32,16 @@ function bindEditorKeys(cx) {
     { keystroke: "cmd-f", action: "ac_workspace_find", context: "acEditor > Editor" },
     { keystroke: "up", action: "ac_workspace_commit_prev", context: "acCommit > Input" },
     { keystroke: "down", action: "ac_workspace_commit_next", context: "acCommit > Input" },
+    { keystroke: "ctrl-p", action: "ac_workspace_commit_prev", context: "acCommit > Input" },
+    { keystroke: "ctrl-n", action: "ac_workspace_commit_next", context: "acCommit > Input" },
   ];
   for (const op of EMACS_OPS) {
     const action = `ac_workspace_emacs_${op}`;
     bindings.push({ keystroke: `ctrl-${op}`, action, context: "acFileEditor > Input" });
     bindings.push({ keystroke: `ctrl-${op}`, action, context: "acFileEditor > Editor" });
+    if (op !== "p" && op !== "n") {
+      bindings.push({ keystroke: `ctrl-${op}`, action: `ac_workspace_commit_emacs_${op}`, context: "acCommit > Input" });
+    }
   }
   cx.bind_keys(bindings);
 }
@@ -920,14 +925,20 @@ class Workspace extends View {
     cx.notify();
   }
 
-  runEmacsAction(op, _cx) {
+  runEmacsAction(op, cx) {
     const tab = this.tab();
     if (!tab || tab.kind !== "file" || !tab.state) return;
-    const text = tab.state.value();
-    const sel = tab.state.selected_range();
+    this.runEmacsOnState(tab.state, op, cx, { readonly: tab.readonly });
+  }
+
+  /** Apply an Emacs-style edit/motion to any InputState or EditorState. */
+  runEmacsOnState(state, op, _cx, opts = {}) {
+    if (!state) return;
+    const text = state.value();
+    const sel = state.selected_range();
     const keepGoal = (op === "p" || op === "n") && this.emacsLastPos === sel.start;
     const res = emacsEdit(text, sel, op, {
-      readonly: tab.readonly,
+      readonly: Boolean(opts.readonly),
       goalCol: keepGoal ? this.emacsGoalCol : null,
       killRing: this.emacsKillRing,
     });
@@ -935,12 +946,12 @@ class Workspace extends View {
     this.emacsGoalCol = res.goalCol;
     if (res.killRing !== undefined) this.emacsKillRing = res.killRing;
     if (res.replace) {
-      tab.state.set_selected_range({ start: res.replace.start, end: res.replace.end });
-      tab.state.replace(res.replace.text);
-      tab.state.set_selected_range({ start: res.replace.cursor, end: res.replace.cursor });
+      state.set_selected_range({ start: res.replace.start, end: res.replace.end });
+      state.replace(res.replace.text);
+      state.set_selected_range({ start: res.replace.cursor, end: res.replace.cursor });
       this.emacsLastPos = res.replace.cursor;
     } else if (res.cursor !== undefined) {
-      tab.state.set_selected_range({ start: res.cursor, end: res.cursor });
+      state.set_selected_range({ start: res.cursor, end: res.cursor });
       this.emacsLastPos = res.cursor;
     }
   }
@@ -2520,12 +2531,18 @@ class Workspace extends View {
         .hover((s) => s.opacity(0.88)).on_click((_e, cx) => this.runInProgressOp("continue", cx)).child("Continue")))
       .when(!this.busy, (e) => e.child(div().id("ws-op-abort").px(7).py(2).rounded(4).border_1().border_color(t.ansi1).text_color(t.ansi1).text_size(10.5).cursor_pointer()
         .hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.runInProgressOp("abort", cx)).child("Abort"))) : null;
+    let commitField = div().id("ws-commit").key_context("acCommit")
+      .on_action("ac_workspace_commit_prev", (_e, cx) => { this.stepCommitHistory("up", cx); })
+      .on_action("ac_workspace_commit_next", (_e, cx) => { this.stepCommitHistory("down", cx); })
+      .flex_1().min_w(0).h(30).px(8).flex().items_center().rounded(6).border_1().border_color(t.input)
+      .child(Input.new(this.commitInput).h_full().text_size(11.5).text_color(t.foreground));
+    for (const op of EMACS_OPS) {
+      if (op !== "p" && op !== "n") {
+        commitField = commitField.on_action(`ac_workspace_commit_emacs_${op}`, (_e, cx) => this.runEmacsOnState(this.commitInput, op, cx));
+      }
+    }
     const commitBox = h_flex().flex_none().p(8).gap(6).border_b(1).border_color(t.border)
-      .child(div().id("ws-commit").key_context("acCommit")
-        .on_action("ac_workspace_commit_prev", (_e, cx) => { this.stepCommitHistory("up", cx); })
-        .on_action("ac_workspace_commit_next", (_e, cx) => { this.stepCommitHistory("down", cx); })
-        .flex_1().min_w(0).h(30).px(8).flex().items_center().rounded(6).border_1().border_color(t.input)
-        .child(Input.new(this.commitInput).h_full().text_size(11.5).text_color(t.foreground)))
+      .child(commitField)
       .child(div().id("ws-commit-go").h(30).px(10).flex().items_center().rounded(6)
         .bg(this.commitInput.value().trim() && !this.busy ? t.solid : t.raised)
         .text_color(this.commitInput.value().trim() && !this.busy ? t.solid_foreground : t.dim)
