@@ -174,7 +174,7 @@ class Workspace extends View {
     this.searchOpts = search.blankOptions(); this.findOpts = search.blankOptions();
     this.searchScope = null; // a folder picked with "Find in folder" narrows the search
     this.focusSearchPending = false;
-    this.findOpen = false; this.findMatches = []; this.findAt = 0;
+    this.findOpen = false; this.findMatches = []; this.findAt = 0; this.findAnchorOffset = 0;
     this.emacsGoalCol = null; this.emacsLastPos = null; this.emacsKillRing = "";
     this.goNavHistory = [];
     this.goToolchains = new Map();
@@ -1802,6 +1802,8 @@ class Workspace extends View {
   openFind(cx) {
     const tab = this.tab();
     if (!tab) return;
+    const curSel = tab.kind === "file" && tab.state ? tab.state.selected_range() : null;
+    this.findAnchorOffset = curSel ? curSel.start : 0;
     const clip = cx?.read_from_clipboard?.();
     if (typeof clip === "string") {
       const firstLine = clip.split(/\r?\n/)[0];
@@ -1811,7 +1813,7 @@ class Workspace extends View {
       }
     }
     this.findOpen = true;
-    this.runFind(cx);
+    this.runFind(cx, false, { preserveCursor: true });
     // Give up the editor's keyboard so the box can take it (an open Editor holds focus).
     if (tab.state) tab.state.blur();
     cx.notify();
@@ -1823,7 +1825,7 @@ class Workspace extends View {
     if (tab?.kind === "file" && tab.state && m) {
       tab.state.set_selected_range({ start: m.start, end: m.end });
     }
-    this.findOpen = false; this.findMatches = []; this.findAt = 0;
+    this.findOpen = false; this.findMatches = []; this.findAt = 0; this.findAnchorOffset = 0;
     this.findPendingScroll = null; this.findHShift = 0;
     bindEditorKeys(cx);
     this.focusTab(this.tab(), cx);
@@ -1866,10 +1868,23 @@ class Workspace extends View {
     return null;
   }
 
-  runFind(cx, focusEditor = false) {
+  runFind(cx, focusEditor = false, { preserveCursor = false } = {}) {
     const query = this.findInput.value();
     const text = this.findText();
     this.findMatches = query && text ? search.findAll(text, query, { ...this.findOpts }) : [];
+    if (preserveCursor) {
+      const anchor = this.findAnchorOffset ?? 0;
+      this.findAt = this.findMatches.findIndex((m) => anchor >= m.start && anchor <= m.end);
+      const tab = this.tab();
+      if (tab?.kind === "file" && tab.state) {
+        const { lineStarts } = this.findLines(tab, text ?? "");
+        const anchorLine = this.findLineIndex(lineStarts, anchor);
+        this.findPendingScroll = anchorLine;
+        this.findScroll.scroll_to_item(anchorLine, "center");
+      }
+      cx.notify();
+      return;
+    }
     // Keep the match nearest the caret when a toggle changes the set: start at the first.
     this.findAt = this.findMatches.length ? 0 : -1;
     // While typing, keep the keyboard in the find box: focusing the editor here
@@ -1907,7 +1922,21 @@ class Workspace extends View {
 
   findNext(cx, back = false) {
     if (!this.findMatches.length) return;
-    this.findAt = (this.findAt + (back ? -1 : 1) + this.findMatches.length) % this.findMatches.length;
+    if (this.findAt < 0) {
+      const anchor = this.findAnchorOffset ?? 0;
+      if (back) {
+        let idx = -1;
+        for (let i = this.findMatches.length - 1; i >= 0; i--) {
+          if (this.findMatches[i].start < anchor) { idx = i; break; }
+        }
+        this.findAt = idx >= 0 ? idx : this.findMatches.length - 1;
+      } else {
+        const idx = this.findMatches.findIndex((m) => m.start >= anchor);
+        this.findAt = idx >= 0 ? idx : 0;
+      }
+    } else {
+      this.findAt = (this.findAt + (back ? -1 : 1) + this.findMatches.length) % this.findMatches.length;
+    }
     this.gotoFind(cx);
   }
 
@@ -2004,7 +2033,9 @@ class Workspace extends View {
     const gutter = Math.max(2, String(lines.length).length);
     const gw = Math.ceil(gutter * size * 0.62) + 8;
     const active = this.findMatches[this.findAt] ?? null;
-    const activeLineIdx = active ? this.findLineIndex(lineStarts, active.start) : -1;
+    const activeLineIdx = active
+      ? this.findLineIndex(lineStarts, active.start)
+      : this.findLineIndex(lineStarts, this.findAnchorOffset ?? 0);
     const byLine = new Map();
     for (let i = 0; i < this.findMatches.length; i++) {
       const m = this.findMatches[i];
