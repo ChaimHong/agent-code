@@ -140,9 +140,11 @@ assert.deepStrictEqual(
 const t = ctx.theme(), colors = [t.ansi4], width = 56;
 const dirEl = g.dirRow(rowsTree[1], t, colors, width);
 assert.ok(strings(dirEl).includes("src") && strings(dirEl).includes("2"), "dirRow shows folder name and file count");
+assert.ok(!strings(dirEl).some((s) => /^[+-]\d+$/.test(s)), "dirRow hides line diff counts");
 assert.ok(dirEl.items[0].items.some((c) => c.kind === "path"), "dirRow draws continuation lane path");
 const fileEl = g.fileRow(rowsTree[3], t, "JetBrains Mono", colors, width);
 assert.ok(strings(fileEl).includes("main.js") && !strings(fileEl).includes("src/app/"), "tree fileRow shows only file name");
+assert.ok(!strings(fileEl).some((s) => /^[+-]\d+$/.test(s)), "tree fileRow hides line diff counts");
 assert.ok(fileEl.items[0].items.some((c) => c.kind === "path"), "tree fileRow draws continuation lane path");
 
 // 3. Clicking a dir row collapses it
@@ -178,5 +180,6 @@ assert.deepStrictEqual(
 );
 const flatEl = g.fileRow(rowsFlat[1], t, "JetBrains Mono", colors, width);
 assert.ok(strings(flatEl).includes("src/app/"), "flat fileRow shows folder prefix");
+assert.ok(!strings(flatEl).some((s) => /^[+-]\d+$/.test(s)), "flat fileRow hides line diff counts");
 
 console.log("ok: history commit file tree, folder collapse, flat toggle");

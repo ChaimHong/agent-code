@@ -922,12 +922,10 @@ export class Graph {
       .child(svg(icon(`mods/ac-workspace/icons/${row.open ? "folder-open" : "folder"}.svg`)).size(12).flex_none().text_color(t.muted))
       .child(div().min_w(0).truncate().text_color(t.foreground).child(row.name))
       .child(div().text_size(10).text_color(t.dim).child(String(row.count)))
-      .child(div().flex_1())
-      .when(row.add > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi2).child(`+${row.add}`)))
-      .when(row.del > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi1).child(`-${row.del}`)));
+      .child(div().flex_1());
   }
 
-  // A file of the open commit, one row under it: status, path, its counts. A press opens the
+  // A file of the open commit, one row under it: status, path. A press opens the
   // diff in the workspace's editor, which is what the list cannot draw itself.
   fileRow(row, t, mono, colors, width) {
     const file = row.file, commit = this.commits[row.i];
@@ -947,8 +945,6 @@ export class Graph {
         .child(div().w(10).flex_none())
         .child(svg(icon("mods/ac-workspace/icons/file.svg")).size(12).flex_none().text_color(t.dim))
         .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(row.name ?? name))
-        .when(file.add > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi2).child(`+${file.add}`)))
-        .when(file.del > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi1).child(`-${file.del}`)))
         .when(showOpen, (e) => e.child(div().size(20).flex_none().flex().items_center().justify_center().rounded(4)
           .when(this.hoverFileOpen, (s) => s.bg(t.hover)).text_color(this.hoverFileOpen ? t.foreground : t.muted)
           .child(svg(icon("go-to-file")).size(12))))
@@ -960,8 +956,6 @@ export class Graph {
       .child(div().w(10).flex_none().text_size(10.5).text_color(color).child(file.status ?? "M"))
       .child(h_flex().flex_1().min_w(0).child(div().font_family(mono).text_color(t.dim).truncate().child(parts.length ? parts.join("/") + "/" : ""))
         .child(div().min_w(0).truncate().text_color(t.foreground).child(name)))
-      .when(file.add > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi2).child(`+${file.add}`)))
-      .when(file.del > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi1).child(`-${file.del}`)))
       .when(showOpen, (e) => e.child(div().size(20).flex_none().flex().items_center().justify_center().rounded(4)
         .when(this.hoverFileOpen, (s) => s.bg(t.hover)).text_color(this.hoverFileOpen ? t.foreground : t.muted)
         .child(svg(icon("go-to-file")).size(12))));
