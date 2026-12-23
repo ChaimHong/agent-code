@@ -10,6 +10,31 @@
       "title": "Services panel",
       "command": "ac-tabs.services",
       "words": "services 服务 dev servers 日志 logs"
+    },
+    {
+      "title": "Git: Pull",
+      "command": "ac-tabs.git-pull",
+      "words": "git pull fetch sync 拉取 更新 同步 仓库"
+    },
+    {
+      "title": "Git: Push",
+      "command": "ac-tabs.git-push",
+      "words": "git push sync 推送 上传 同步 仓库"
+    },
+    {
+      "title": "Git: Pull All",
+      "command": "ac-tabs.git-pull-all",
+      "words": "git pull all fetch sync 全部 拉取 更新 同步 仓库"
+    },
+    {
+      "title": "Git: Push All",
+      "command": "ac-tabs.git-push-all",
+      "words": "git push all sync 全部 推送 上传 同步 仓库"
+    },
+    {
+      "title": "Git: Switch Repository",
+      "command": "ac-tabs.switch-repo",
+      "words": "git switch repository repo 切换 仓库 选择"
     }
   ]
 }

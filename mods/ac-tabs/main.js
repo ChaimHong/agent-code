@@ -1,6 +1,6 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings, nextCommand, checking } from "herdr";
+import { spaces, panes, focused, run, openOverlay, theme, window, shared, setShared, layout, settings, nextCommand, checking, exec, notify } from "herdr";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -55,6 +55,11 @@ export default class Tabs extends View {
         else if (command === "search") this.toggleView("search", cx);
         else if (command === "services") this.toggleView("services", cx);
         else if (command === "panel") this.togglePanel(cx);
+        else if (command === "git-pull") this.gitSync("pull", cx);
+        else if (command === "git-push") this.gitSync("push", cx);
+        else if (command === "git-pull-all") this.gitSyncAll("pull", cx);
+        else if (command === "git-push-all") this.gitSyncAll("push", cx);
+        else if (command === "switch-repo") this.switchRepo(cx);
         else continue;
         cx.notify();
       }
@@ -94,6 +99,175 @@ export default class Tabs extends View {
     if (!panel) return;
     run("layout.show", { id: "panel" });
     run("ac-workspace.reveal-active", {});
+  }
+
+  switchRepo(_cx) {
+    const root = layout(), panel = find(root, "panel");
+    if (panel && !panel.hidden && find(root, "panel-body")?.content?.mod === "ac-workspace") {
+      run("ac-workspace.switch-repo");
+      return;
+    }
+    openOverlay({ mod: "ac-workspace", kind: "popup", at: "top", offset: 48, width: 480, height: 340, props: { role: "repo-picker" } });
+  }
+
+  gitSyncAll(kind, cx) {
+    const root = layout(), panel = find(root, "panel");
+    if (panel && !panel.hidden && find(root, "panel-body")?.content?.mod === "ac-workspace") {
+      run(`ac-workspace.git-${kind}-all`);
+      return;
+    }
+    if (this.gitSyncing) return;
+    const space = spaces().find((s) => s.active), f = focused();
+    const pane = f?.pane ? panes().find((p) => p.pane === f.pane) : null;
+    const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
+    const cwd = pane?.cwd || f?.cwd || space?.folder;
+    const cachedRepos = space?.id ? shared("ac-workspace.repos")?.[space.id] : null;
+    if (!cwd && !cachedRepos?.length) {
+      notify({ title: "No folder", body: "Focus a terminal in a repository first.", level: "warning", timeout: 3000 });
+      return;
+    }
+    this.gitSyncing = true;
+    cx.spawn(async () => {
+      try {
+        const repos = [];
+        const seen = new Set();
+        const addRepo = (path, repoOn) => {
+          const k = `${repoOn ?? ""}\0${path}`;
+          if (!path || seen.has(k)) return;
+          seen.add(k);
+          repos.push({ path, on: repoOn ?? null });
+        };
+        if (Array.isArray(cachedRepos)) {
+          for (const r of cachedRepos) addRepo(r.path, r.on ?? null);
+        }
+        if (cwd) {
+          const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => ({ code: 1 }));
+          if (top.code === 0 && top.stdout?.trim()) addRepo(top.stdout.trim(), on);
+          const found = await exec("find", [cwd, "-maxdepth", "4", "-name", ".git", "-not", "-path", "*/node_modules/*"], { on }).catch(() => ({ code: 1 }));
+          if (found.code === 0) {
+            for (const line of (found.stdout ?? "").split(/\r?\n/)) {
+              const p = line.trim().replace(/\/\.git$/, "");
+              if (p) addRepo(p, on);
+            }
+          }
+        }
+        if (!repos.length) {
+          notify({ title: "No repositories found", body: cwd || "", level: "warning", timeout: 3000 });
+          return;
+        }
+        let okCount = 0, skipped = 0;
+        const failures = [];
+        for (const r of repos) {
+          const br = await exec("git", ["symbolic-ref", "--short", "-q", "HEAD"], { cwd: r.path, on: r.on });
+          if (br.code !== 0 || !br.stdout?.trim()) { skipped++; continue; }
+          const branch = br.stdout.trim();
+          const name = r.path.split("/").filter(Boolean).pop() || r.path;
+          if (kind === "pull") {
+            const up = await exec("git", ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], { cwd: r.path, on: r.on });
+            if (up.code !== 0 || !up.stdout?.trim()) { skipped++; continue; }
+            const res = await exec("git", ["pull", "--ff-only", "--quiet"], { cwd: r.path, on: r.on });
+            if (res.code === 0) okCount++;
+            else failures.push(`${name}: ${(res.stderr || res.stdout || "Pull failed").trim().split("\n")[0]}`);
+          } else {
+            const rem = await exec("git", ["remote"], { cwd: r.path, on: r.on });
+            const remotes = (rem.stdout ?? "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+            if (!remotes.length) { skipped++; continue; }
+            const up = await exec("git", ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], { cwd: r.path, on: r.on });
+            const remote = remotes.includes("origin") ? "origin" : remotes[0];
+            const args = up.code === 0 ? ["push"] : ["push", "--set-upstream", remote, branch];
+            const res = await exec("git", args, { cwd: r.path, on: r.on });
+            if (res.code === 0) okCount++;
+            else failures.push(`${name}: ${(res.stderr || res.stdout || "Push failed").trim().split("\n")[0]}`);
+          }
+        }
+        setShared("git-graph.changed", Date.now());
+        const verb = kind === "pull" ? "Pulled" : "Pushed";
+        const verbTitle = kind === "pull" ? "Pull All" : "Push All";
+        if (failures.length) {
+          notify({ title: `${verbTitle}: ${okCount} ok, ${failures.length} failed`, body: failures.slice(0, 4).join("\n"), level: "error" });
+        } else if (okCount > 0) {
+          notify({ title: `${verb} ${okCount} ${okCount === 1 ? "repository" : "repositories"}`, body: skipped ? `${skipped} skipped` : undefined, level: "success", timeout: 3500 });
+        } else {
+          notify({ title: `No repositories to ${kind}`, body: skipped ? `${skipped} skipped (no upstream/remote or detached)` : undefined, level: "warning", timeout: 3500 });
+        }
+      } catch (e) {
+        notify({ title: "Git didn't run", body: String(e?.message ?? e), level: "error" });
+      } finally {
+        this.gitSyncing = false;
+      }
+    });
+  }
+
+  gitSync(kind, cx) {
+    const root = layout(), panel = find(root, "panel");
+    if (panel && !panel.hidden && find(root, "panel-body")?.content?.mod === "ac-workspace") {
+      run(`ac-workspace.git-${kind}`);
+      return;
+    }
+    if (this.gitSyncing) return;
+    const space = spaces().find((s) => s.active), f = focused();
+    const picked = space?.id ? shared("ac-workspace.picked")?.[space.id] : null;
+    const pane = f?.pane ? panes().find((p) => p.pane === f.pane) : null;
+    const on = picked?.cwd ? (picked.on ?? null) : (f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null);
+    const cwd = picked?.cwd || pane?.cwd || f?.cwd || space?.folder;
+    if (!cwd) {
+      notify({ title: "Not a git repository", body: "Focus a terminal in a repository first.", level: "warning", timeout: 3000 });
+      return;
+    }
+    this.gitSyncing = true;
+    cx.spawn(async () => {
+      try {
+        const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on });
+        if (top.code !== 0 || !top.stdout?.trim()) {
+          notify({ title: "Not a git repository", body: cwd, level: "warning", timeout: 3000 });
+          return;
+        }
+        const repo = top.stdout.trim();
+        const br = await exec("git", ["symbolic-ref", "--short", "-q", "HEAD"], { cwd: repo, on });
+        if (br.code !== 0 || !br.stdout?.trim()) {
+          notify({ title: "Detached HEAD", body: "Checkout a branch before pulling or pushing.", level: "warning", timeout: 3500 });
+          return;
+        }
+        const branch = br.stdout.trim();
+        if (kind === "pull") {
+          const up = await exec("git", ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], { cwd: repo, on });
+          if (up.code !== 0 || !up.stdout?.trim()) {
+            notify({ title: "No upstream branch", body: `Branch ${branch} has no upstream configured.`, level: "warning", timeout: 3500 });
+            return;
+          }
+          const upstream = up.stdout.trim();
+          const res = await exec("git", ["pull", "--ff-only", "--quiet"], { cwd: repo, on });
+          if (res.code === 0) {
+            setShared("git-graph.changed", Date.now());
+            notify({ title: `Pulled ${upstream}`, level: "success", timeout: 3000 });
+          } else {
+            notify({ title: "Git pull failed", body: (res.stderr || res.stdout || "Pull failed").trim(), level: "error" });
+          }
+          return;
+        }
+        const rem = await exec("git", ["remote"], { cwd: repo, on });
+        const remotes = (rem.stdout ?? "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+        if (!remotes.length) {
+          notify({ title: "No remote configured", body: "Add a remote before pushing.", level: "warning", timeout: 3500 });
+          return;
+        }
+        const up = await exec("git", ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], { cwd: repo, on });
+        const hasUpstream = up.code === 0;
+        const remote = remotes.includes("origin") ? "origin" : remotes[0];
+        const args = hasUpstream ? ["push"] : ["push", "--set-upstream", remote, branch];
+        const res = await exec("git", args, { cwd: repo, on });
+        if (res.code === 0) {
+          setShared("git-graph.changed", Date.now());
+          notify({ title: hasUpstream ? `Pushed ${branch}` : `Pushed ${branch} to ${remote}`, level: "success", timeout: 3000 });
+        } else {
+          notify({ title: "Git push failed", body: (res.stderr || res.stdout || "Push failed").trim(), level: "error" });
+        }
+      } catch (e) {
+        notify({ title: "Git didn't run", body: String(e?.message ?? e), level: "error" });
+      } finally {
+        this.gitSyncing = false;
+      }
+    });
   }
 
   // One tab per wheel notch. A touchpad or smooth-scrolling mouse sends many

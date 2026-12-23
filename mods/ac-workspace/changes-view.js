@@ -82,7 +82,7 @@ async function commit(ws, cx) {
 // Push asks the first time (picking a remote) and then remembers per repository. Either way
 // there are stale-repo checks, a toast, and a refresh of the history and this view. Pull
 // stays fast-forward-only, as the graph's menu does.
-function syncRepository(ws, path, kind, st, _cx) {
+export function syncRepository(ws, path, kind, st, _cx) {
   if (!path || ws.busy) return;
   const remotes = st?.remotes ?? [];
   if (!st || !st.branch || st.error || st.detached) return;

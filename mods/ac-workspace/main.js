@@ -13,12 +13,15 @@ import * as git from "./git.js";
 import { syncOf, ignoredRepositoriesFromSettings, isRepoIgnored } from "./graph/repos.js";
 import { listFolder, joinPath, nameOf, dirOf, ancestorsOf } from "./tree.js";
 import { FileName, FileMenu, TabMenu, tabMenuItems } from "./file-overlays.js";
+import { RepoPicker } from "./repo-picker.js";
 import { removeEntry } from "./file-actions.js";
 import { Graph, graphHooks, KEYS } from "./graph/graph.js";
+import { executeAction } from "./graph/execute.js";
+import { silentValues } from "./graph/act.js";
 import * as search from "./search.js";
 import { diffSplitEnabled, copyDiffSelection, selectAllDiff, diffBody, vscodeSyntaxPalette, DIFF_SPLIT_MIN_WIDTH, codeSpans, DIFF_ROW } from "./diff-view.js";
 import { isImagePath, extOf, clearImageCache, uncacheImage, uncacheTabImages, cacheDiskImage, loadDiffImages } from "./image-cache.js";
-import { changesView, stageEntries, unstageEntries, discardEntries } from "./changes-view.js";
+import { changesView, stageEntries, unstageEntries, discardEntries, syncRepository } from "./changes-view.js";
 import { fileTree } from "./file-tree-view.js";
 import { searchView, findBar } from "./search-view.js";
 import { mdToolbar, goToolbar, conflictBar, goHoverCardView } from "./editor-bars.js";
@@ -281,6 +284,12 @@ class Workspace extends View {
         else if (what === "tab-close") this.maybeClose(arg, cx);
         else if (what === "tab-close-others") { this.closeOthers(arg); cx.notify(); }
         else if (what === "commit") this.commit(cx);
+        else if (what === "git-pull") this.gitSyncCommand("pull", cx);
+        else if (what === "git-push") this.gitSyncCommand("push", cx);
+        else if (what === "git-pull-all") this.gitSyncAllCommand("pull", cx);
+        else if (what === "git-push-all") this.gitSyncAllCommand("push", cx);
+        else if (what === "switch-repo") this.openRepoPicker(cx);
+        else if (what === "pick-repo") { try { this.pickRepo(JSON.parse(arg), cx); } catch {} }
         else if (what === "find") this.openFind(cx);
         else if (what === "search") this.show("search", cx);
         else if (what === "md-toggle") this.toggleMarkdownMode(cx);
@@ -320,6 +329,128 @@ class Workspace extends View {
     // Restoring this space's tabs starts their folders' watches, so a file the person left
     // open is up to date as soon as they come back to it.
     if (!checking()) { this.watchOpenFiles(cx); cx.spawn(async (cx) => this.openActive(cx, { focus: false })); }
+  }
+
+  openRepoPicker(_cx) {
+    const p = this.place();
+    openOverlay({
+      mod: "ac-workspace",
+      kind: "popup",
+      at: "top",
+      offset: 48,
+      width: 480,
+      height: 340,
+      props: {
+        role: "repo-picker",
+        space: this.space,
+        repos: this.repos ?? [],
+        repoStatus: this.repoStatus ?? {},
+        current: this.picked?.cwd ?? this.root,
+        picked: Boolean(this.picked),
+        cwd: p.cwd,
+        on: p.on ?? null,
+      },
+    });
+  }
+
+    gitSyncCommand(kind, cx) {
+    if (this.busy) {
+      notify({ title: "Git is busy", body: "Wait for the current Git operation to finish.", level: "warning", timeout: 2500 });
+      return;
+    }
+    cx.spawn(async (cx) => {
+      const p = this.repoPlace();
+      let path = this.root;
+      if (!path && p?.cwd) {
+        const repo = await git.repository(p.cwd, p.on);
+        path = repo?.root ?? null;
+      }
+      if (!path) {
+        notify({ title: "Not a git repository", body: p?.cwd || "Focus a terminal in a repository first.", level: "warning", timeout: 3000 });
+        return;
+      }
+      const repoOn = (this.repos ?? []).find((r) => r.path === path)?.on;
+      const on = repoOn !== undefined ? repoOn : p?.on ?? null;
+      let st = this.repoStatus?.[path];
+      if (!st || st.error) {
+        const rows = await git.readRepositoryRows([path], on, { remotesByPath: this.repoRemotes });
+        st = rows?.[path];
+      }
+      if (!st || st.error) {
+        notify({ title: "Couldn't check repository", body: st?.error || "Failed to read repository status.", level: "error" });
+        return;
+      }
+      if (st.detached) {
+        notify({ title: "Detached HEAD", body: "Checkout a branch before pulling or pushing.", level: "warning", timeout: 3500 });
+        return;
+      }
+      if (kind === "pull" && (!st.upstream || st.gone)) {
+        notify({ title: "No upstream branch", body: st.gone ? "Upstream branch is gone." : `Branch ${st.branch} has no upstream configured.`, level: "warning", timeout: 3500 });
+        return;
+      }
+      if (kind === "push" && !st.remotes?.length) {
+        notify({ title: "No remote configured", body: "Add a remote before pushing.", level: "warning", timeout: 3500 });
+        return;
+      }
+      syncRepository(this, path, kind, st, cx);
+    });
+  }
+
+  gitSyncAllCommand(kind, cx) {
+    if (this.busy) {
+      notify({ title: "Git is busy", body: "Wait for the current Git operation to finish.", level: "warning", timeout: 2500 });
+      return;
+    }
+    cx.spawn(async () => {
+      const p = this.place();
+      let repos = this.repos ?? [];
+      if (!repos.length && p?.cwd && git.shouldScan(p.cwd, p.on)) {
+        repos = await git.scanRepositories(p.cwd, p.on);
+      }
+      if (!repos.length) {
+        notify({ title: "No repositories found", body: p?.cwd || "Focus a terminal in a repository first.", level: "warning", timeout: 3000 });
+        return;
+      }
+      const missing = repos.filter((r) => !this.repoStatus?.[r.path] || this.repoStatus[r.path].error).map((r) => r.path);
+      const fresh = {};
+      if (missing.length) {
+        const buckets = new Map();
+        for (const r of repos) {
+          if (!missing.includes(r.path)) continue;
+          const on = (r.on !== undefined ? r.on : p?.on) ?? null;
+          const k = on ?? "";
+          if (!buckets.has(k)) buckets.set(k, { on, paths: [] });
+          buckets.get(k).paths.push(r.path);
+        }
+        for (const b of buckets.values()) {
+          Object.assign(fresh, await git.readRepositoryRows(b.paths, b.on, { remotesByPath: this.repoRemotes }));
+        }
+      }
+      let okCount = 0, skipped = 0;
+      const failures = [];
+      for (const r of repos) {
+        const st = fresh[r.path] ?? this.repoStatus?.[r.path];
+        if (!st || st.error || st.detached || !st.branch) { skipped++; continue; }
+        if (kind === "pull" ? (!st.upstream || st.gone) : !st.remotes?.length) { skipped++; continue; }
+        const repoOn = r.on !== undefined ? r.on : p?.on ?? null;
+        const ctx = { root: r.path, on: repoOn, current: st.branch, head: st.head, upstream: st.upstream ?? null, branches: [st.branch], remotes: st.remotes ?? [] };
+        const action = kind === "pull" ? { type: "pull", upstream: st.upstream } : { type: "push", name: st.branch };
+        const values = silentValues(action, ctx);
+        const res = await executeAction(action, values, ctx, exec);
+        if (res.ok) okCount++;
+        else failures.push(`${r.name || r.path}: ${res.message}`);
+      }
+      setShared("git-graph.changed", Date.now());
+      const verb = kind === "pull" ? "Pulled" : "Pushed";
+      const verbTitle = kind === "pull" ? "Pull All" : "Push All";
+      if (failures.length) {
+        notify({ title: `${verbTitle}: ${okCount} ok, ${failures.length} failed`, body: failures.slice(0, 4).join("\n"), level: "error" });
+      } else if (okCount > 0) {
+        notify({ title: `${verb} ${okCount} ${okCount === 1 ? "repository" : "repositories"}`, body: skipped ? `${skipped} skipped` : undefined, level: "success", timeout: 3500 });
+      } else {
+        notify({ title: `No repositories to ${kind}`, body: skipped ? `${skipped} skipped (no upstream/remote or detached)` : undefined, level: "warning", timeout: 3500 });
+      }
+    });
   }
 
   // The wrapper's close (it is the exported view): drop the graph's hooks, then let go of
@@ -450,6 +581,7 @@ class Workspace extends View {
   pickRepo(picked, cx) {
     this.picked = picked && typeof picked.cwd === "string" ? { cwd: picked.cwd, on: picked.on ?? null } : null;
     this.keep();
+    setShared("ac-workspace.picked", { ...(shared("ac-workspace.picked") ?? {}), [this.space]: this.picked });
     // Files keeps its tree: only what Source control reads comes back empty.
     this.root = null; this.changes = []; this.hasHead = false; this.error = null; this.limited = false; this.inProgressOp = null;
     this.selected = null; this.ready = false; this.nextAt = 0;
@@ -519,7 +651,8 @@ class Workspace extends View {
           repos.unshift({ path: this.picked.cwd, name: nameOf(this.picked.cwd) ?? this.picked.cwd, group: "", pinned: true, on: this.picked.on ?? null });
         }
         if (this.scanning !== key) return;
-        this.repos = repos; this.scannedKey = key; this.repoError = null;
+        this.repos = repos;
+        setShared("ac-workspace.repos", { ...(shared("ac-workspace.repos") ?? {}), [this.space]: repos.map((r) => ({ path: r.path, on: r.on ?? null })) }); this.scannedKey = key; this.repoError = null;
         cx.notify();
         await this.readRepoRows(cx);
         if (this.scannedKey === key) this.watchRepoDirs(cx);
@@ -2526,6 +2659,7 @@ export default class WorkspaceMod extends View {
     if (role === "file-name") { this.role = new FileName(); this.role.init(cx); return; }
     if (role === "file-menu") { this.role = new FileMenu(); this.role.init(cx); return; }
     if (role === "tab-menu") { this.role = new TabMenu(); this.role.init(cx); return; }
+    if (role === "repo-picker") { this.role = new RepoPicker(); this.role.init(cx); return; }
     // The graph's own overlays (its menus, the dialogs its actions ask, its update window and
     // its settings).
     if (role) { this.role = new GraphRole(); this.role.init(_props, cx); return; }
