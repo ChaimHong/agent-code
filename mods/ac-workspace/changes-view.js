@@ -42,7 +42,7 @@ function stepCommitHistoryCmd(ws, direction, cx) {
   return true;
 }
 
-async function commit(ws, cx) {
+export async function commit(ws, cx) {
   const message = ws.commitInput.value().trim(), root = ws.root, on = ws.repoPlace().on;
   if (!message || !root || ws.busy) return;
   // With something staged, the commit takes exactly the index — the Staged Changes group —

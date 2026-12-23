@@ -21,7 +21,7 @@ import { silentValues } from "./graph/act.js";
 import * as search from "./search.js";
 import { diffSplitEnabled, copyDiffSelection, selectAllDiff, diffBody, vscodeSyntaxPalette, DIFF_SPLIT_MIN_WIDTH, codeSpans, DIFF_ROW } from "./diff-view.js";
 import { isImagePath, extOf, clearImageCache, uncacheImage, uncacheTabImages, cacheDiskImage, loadDiffImages } from "./image-cache.js";
-import { changesView, stageEntries, unstageEntries, discardEntries, syncRepository } from "./changes-view.js";
+import { changesView, commit, stageEntries, unstageEntries, discardEntries, syncRepository } from "./changes-view.js";
 import { fileTree } from "./file-tree-view.js";
 import { searchView, findBar } from "./search-view.js";
 import { mdToolbar, goToolbar, conflictBar, goHoverCardView } from "./editor-bars.js";
@@ -195,7 +195,7 @@ class Workspace extends View {
     this.commitInput = InputState.new({ placeholder: "Message (⌘Enter commits what is staged)" });
     this.commitHistory = { index: -1, draft: "", root: null, applied: null };
     this.commitInputProgrammatic = false;
-    this.commitInput.on("submit", (_e, cx) => this.commit(cx));
+    this.commitInput.on("submit", (_e, cx) => commit(this, cx));
     this.commitInput.on("change", (_e, cx) => {
       if (!this.commitInputProgrammatic && !(this.commitHistory.index >= 0 && this.commitInput.value() === this.commitHistory.applied)) {
         this.commitHistory = { index: -1, draft: "", root: this.root, applied: null };
@@ -283,7 +283,7 @@ class Workspace extends View {
         else if (what === "tab-pin") this.togglePinned(arg, cx);
         else if (what === "tab-close") this.maybeClose(arg, cx);
         else if (what === "tab-close-others") { this.closeOthers(arg); cx.notify(); }
-        else if (what === "commit") this.commit(cx);
+        else if (what === "commit") commit(this, cx);
         else if (what === "git-pull") this.gitSyncCommand("pull", cx);
         else if (what === "git-push") this.gitSyncCommand("push", cx);
         else if (what === "git-pull-all") this.gitSyncAllCommand("pull", cx);
