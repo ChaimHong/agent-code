@@ -61,7 +61,7 @@ function clean(v) {
     changeTree: v.changeTree !== false,
     softWrap: v.softWrap !== false,
     collapsedDirs: Array.isArray(v.collapsedDirs) ? v.collapsedDirs.filter((p) => typeof p === "string") : [],
-    tabs: Array.isArray(v.tabs) ? v.tabs.filter((t) => t && typeof t.path === "string").map((t) => ({ ...t, state: null, text: null, saved: null, rows: null, pairs: null, stale: null, reading: false, dirty: false, overwriting: false, mdSelText: null, mdLastText: null, mdSuppressAuto: false, pendingJump: null, mdScanned: false, tokens: null, sel: null })) : [],
+    tabs: Array.isArray(v.tabs) ? v.tabs.filter((t) => t && typeof t.path === "string").map((t) => ({ ...t, state: null, text: null, saved: null, rows: null, pairs: null, image: null, imageDiff: null, stale: null, reading: false, dirty: false, overwriting: false, mdSelText: null, mdLastText: null, mdSuppressAuto: false, pendingJump: null, mdScanned: false, tokens: null, sel: null })) : [],
     active: typeof v.active === "string" ? v.active : null,
     picked: v.picked && typeof v.picked.cwd === "string"
       ? { cwd: v.picked.cwd, on: typeof v.picked.on === "string" ? v.picked.on : null } : null,
@@ -94,6 +94,7 @@ export function loadBucket(buckets, id) {
 // a stale mark, a half-finished read or a dirty flag must not outlive the window that set it.
 export function saveBucket(buckets, id, state) {
   const tabs = (state.tabs ?? []).map(({ state: _state, text: _text, saved: _saved, rows: _rows, pairs: _pairs,
+    image: _image, imageDiff: _imageDiff,
     stale: _stale, reading: _reading, dirty: _dirty, overwriting: _overwriting, mdSelText: _mdSelText,
     mdLastText: _mdLastText, mdSuppressAuto: _mdSuppressAuto, pendingJump: _pendingJump,
     mdScanned: _mdScanned, tokens: _tokens, sel: _sel, jumped: _jumped, ...rest }) => rest);

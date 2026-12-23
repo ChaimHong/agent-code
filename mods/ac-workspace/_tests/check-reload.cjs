@@ -53,7 +53,7 @@ const cx = {
 };
 
 const env = {
-  View: class {}, div: el, h_flex: () => el("h_flex"), v_flex: () => el("v_flex"), svg: (s) => el("svg", s),
+  View: class {}, div: el, h_flex: () => el("h_flex"), v_flex: () => el("v_flex"), svg: (s) => el("svg", s), image: (s) => el("image", s),
   InputState: { new: () => ({ on() {}, value: () => "", set_value() {}, focus() {} }) },
   Input: { new: () => el("input") }, Editor: { new: () => el("editor") },
   EditorState: {
@@ -105,7 +105,7 @@ const env = {
 };
 
 const wrap = (file, names) => `(() => {\n${stripModule(read(file))}\nObject.assign(globalThis, { ${names.join(", ")} });\n})();`;
-const context = vm.createContext({ ...env, console, setTimeout, clearTimeout, globalThis: null });
+const context = vm.createContext({ ...env, console, setTimeout, clearTimeout, Buffer, fs: { mkdir: async () => {}, rm: async () => {}, writeFile: async () => {}, unlink: async () => {} }, globalThis: null });
 context.globalThis = context;
 vm.runInContext([
   wrap("model.js", ["location", "placeKey", "normPath", "shouldReloadTab", "shouldReloadDiffTab", "changeStamp", "changedPaths", "gitError", "needsEditor", "tokenize", "familyOf", "markdownRow", "isMarkdownPath"]),
@@ -113,6 +113,7 @@ vm.runInContext([
   wrap("store.js", ["STORE", "readBuckets", "loadBucket", "saveBucket", "tabOrder", "nextPinPlace"]),
   wrap("tree.js", ["listFolder", "joinPath", "nameOf", "dirOf", "ancestorsOf", "changedTree", "relativeTo", "changesUnder"]),
   wrap("diff-view.js", ["diffSplitEnabled", "copyDiffSelection", "selectAllDiff", "diffBody", "vscodeSyntaxPalette", "DIFF_SPLIT_MIN_WIDTH"]),
+  wrap("image-cache.js", ["isImagePath", "extOf", "clearImageCache", "uncacheImage", "uncacheTabImages", "cacheDiskImage", "loadDiffImages"]),
   wrap("changes-view.js", ["changesView", "stageEntries", "unstageEntries", "discardEntries"]),
   wrap("file-tree-view.js", ["fileTree"]),
   wrap("search-view.js", ["searchView", "findBar"]),

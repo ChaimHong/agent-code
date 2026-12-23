@@ -2,7 +2,7 @@
 // source control that holds the commit box, the changed files and the history) beside one
 // editor that keeps every file and every diff it was given, each in its own tab. The history
 // is the vendored git-graph column in graph/, whose pressed commit spreads its files out under it.
-import { View, div, svg } from "gpui-kit";
+import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Editor, EditorState, TextView, Scrollbar, ScrollHandle, VirtualListScrollHandle, v_virtual_list } from "gpui-base";
 import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, notify, run, focused, nextCommand, checking, props, shared, setShared, openOverlay, spaces, appHome, home } from "herdr";
 import { location, placeKey, shouldReloadTab, shouldReloadDiffTab, changedPaths, gitError, needsEditor, emacsEdit, familyOf } from "./model.js";
@@ -17,6 +17,7 @@ import { removeEntry } from "./file-actions.js";
 import { Graph, graphHooks, KEYS } from "./graph/graph.js";
 import * as search from "./search.js";
 import { diffSplitEnabled, copyDiffSelection, selectAllDiff, diffBody, vscodeSyntaxPalette, DIFF_SPLIT_MIN_WIDTH, codeSpans, DIFF_ROW } from "./diff-view.js";
+import { isImagePath, extOf, clearImageCache, uncacheImage, uncacheTabImages, cacheDiskImage, loadDiffImages } from "./image-cache.js";
 import { changesView, stageEntries, unstageEntries, discardEntries } from "./changes-view.js";
 import { fileTree } from "./file-tree-view.js";
 import { searchView, findBar } from "./search-view.js";
@@ -78,10 +79,8 @@ const editorFontFamily = () => (settings().font_ligatures === false ? "Menlo" : 
 const languageOf = (path) => LANGUAGES[String(path ?? "").split(".").pop()?.toLowerCase() ?? ""] ?? null;
 // A Markdown tab opens as a rendered page, with the source a press away. A tab saved before
 // this existed has no `rendered` yet, so it reads the extension until it is toggled.
-const extOf = (path) => String(path ?? "").split(".").pop()?.toLowerCase() ?? "";
 const isMarkdown = (path) => ["md", "markdown", "mdx"].includes(extOf(path));
 const renderedMd = (tab) => isMarkdown(tab?.path) && tab.rendered !== false;
-const IMAGES = new Set(["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico"]);
 
 const zoomOf = () => Number(settings()?.zoom) || 1;
 
@@ -188,6 +187,7 @@ class Workspace extends View {
     this.goHoverHovered = false;
     this.goHoverLeaveAt = 0;
     cx.timer.every(100, (cx) => this.pollGoHover(cx));
+    clearImageCache();
     bindEditorKeys(cx);
     this.commitInput = InputState.new({ placeholder: "Message (⌘Enter commits what is staged)" });
     this.commitHistory = { index: -1, draft: "", root: null, applied: null };
@@ -829,7 +829,10 @@ class Workspace extends View {
   }
 
   // A tab's editor, released when another takes the keyboard.
-  closeState(tab) { if (tab?.state) { tab.state.release(); tab.state = null; } }
+  closeState(tab) {
+    if (tab?.state) { tab.state.release(); tab.state = null; }
+    uncacheTabImages(tab);
+  }
 
   // A tab with unsaved text asks first (the shipped confirm dialog); the rest go at once.
   maybeClose(key, cx) {
@@ -932,7 +935,7 @@ class Workspace extends View {
       if (tab.stale && !tab.dirty) this.forceReload(tab, cx);
       else if (tab.stale === "gone") tab.error = "This file is gone. It was deleted, or moved away from this path.";
     }
-    if (tab.kind === "diff" && tab.rows === null && !tab.error) this.loadDiff(tab, cx);
+    if (tab.kind === "diff" && tab.rows === null && !tab.imageDiff && !tab.error) this.loadDiff(tab, cx);
     if (tab.pendingJump && tab.text !== null) this.applyPendingJump(tab, cx);
     else if (focus) this.focusTab(tab, cx);
     if (this.findOpen) this.runFind(cx);
@@ -943,10 +946,19 @@ class Workspace extends View {
     const key = tab.key;
     cx.spawn(async (cx) => {
       try {
+        if (isImagePath(tab.path)) {
+          const res = await cacheDiskImage(tab.path, { on: tab.on ?? null });
+          if (!this.tabs.includes(tab)) { uncacheImage(res?.path); return; }
+          if (res.error) throw new Error(res.error);
+          const prev = tab.image;
+          tab.image = res.path;
+          if (prev && prev !== res.path) uncacheImage(prev);
+          tab.preview = "image"; tab.text = ""; tab.saved = ""; tab.error = null;
+          return cx.notify();
+        }
         const text = await readTextFile(tab.path, { on: tab.on ?? null });
         if (text === null) throw new Error("This file is gone.");
         if (text.includes("\0")) { tab.preview = "binary"; tab.text = ""; tab.saved = ""; return cx.notify(); }
-        if (IMAGES.has(extOf(tab.path))) { tab.preview = "image"; tab.text = ""; tab.saved = ""; return cx.notify(); }
         tab.text = text.length > MAX_TEXT ? text.slice(0, MAX_TEXT) : text;
         tab.saved = tab.text;
         tab.truncated = text.length > MAX_TEXT;
@@ -1433,16 +1445,32 @@ class Workspace extends View {
       cx.spawn(async (cx) => {
         let touched = false;
         try {
+          if (isImagePath(tab.path)) {
+            const res = await cacheDiskImage(tab.path, { on: tab.on ?? null });
+            if (!this.tabs.includes(tab)) { uncacheImage(res?.path); return; }
+            if (res.error) { if (tab.stale !== "gone") touched = true; tab.stale = "gone"; }
+            else {
+              if (tab.state) { tab.state.release(); tab.state = null; }
+              const prev = tab.image;
+              tab.image = res.path;
+              if (prev && prev !== res.path) uncacheImage(prev);
+              tab.preview = "image"; tab.text = ""; tab.saved = ""; tab.dirty = false; tab.stale = null; tab.error = null;
+              touched = true;
+            }
+            tab.reading = false;
+            if (touched) cx.notify();
+            return;
+          }
           const text = await readTextFile(tab.path, { on: tab.on ?? null });
           if (text === null) { if (tab.stale !== "gone") touched = true; tab.stale = "gone"; }
           // Unsaved edits stay. If the disk moved away from what the tab was opened with, the
           // tab says so; a save will then be refused rather than overwrite the other writer.
           else if (tab.dirty) { if (text !== tab.saved && tab.stale !== "disk") { tab.stale = "disk"; touched = true; } }
           else if (text !== tab.saved) {
-            if (text.includes("\0") || IMAGES.has(extOf(tab.path))) {
+            if (text.includes("\0")) {
               // It turned into something the editor cannot show: say that instead of drawing junk.
               if (tab.state) { tab.state.release(); tab.state = null; }
-              tab.preview = text.includes("\0") ? "binary" : "image";
+              tab.preview = "binary";
               tab.text = ""; tab.saved = ""; tab.dirty = false; tab.stale = null;
             } else this.applyText(tab, text);
             touched = true;
@@ -1455,7 +1483,7 @@ class Workspace extends View {
         if (touched) cx.notify();
       });
     }
-    const diffHits = this.tabs.filter((t) => shouldReloadDiffTab(t, paths, on) && t.rows !== null);
+    const diffHits = this.tabs.filter((t) => shouldReloadDiffTab(t, paths, on) && (t.rows !== null || t.imageDiff));
     for (const tab of diffHits) this.refreshDiffTab(tab, cx, { preserveScroll: true });
     return hits.length > 0 || diffHits.length > 0;
   }
@@ -1530,11 +1558,22 @@ class Workspace extends View {
     tab.reading = true;
     cx.spawn(async (cx) => {
       try {
+        if (isImagePath(tab.path)) {
+          const res = await cacheDiskImage(tab.path, { on: tab.on ?? null });
+          if (!this.tabs.includes(tab)) { uncacheImage(res?.path); return; }
+          if (res.error) throw new Error(res.error);
+          if (tab.state) { tab.state.release(); tab.state = null; }
+          const prev = tab.image;
+          tab.image = res.path;
+          if (prev && prev !== res.path) uncacheImage(prev);
+          tab.preview = "image"; tab.text = ""; tab.saved = ""; tab.dirty = false; tab.stale = null; tab.error = null;
+          return;
+        }
         const text = await readTextFile(tab.path, { on: tab.on ?? null });
         if (text === null) throw new Error("This file is gone. It was deleted, or moved away from this path.");
-        if (text.includes("\0") || IMAGES.has(extOf(tab.path))) {
+        if (text.includes("\0")) {
           if (tab.state) { tab.state.release(); tab.state = null; }
-          tab.preview = text.includes("\0") ? "binary" : "image";
+          tab.preview = "binary";
           tab.text = ""; tab.saved = ""; tab.dirty = false; tab.stale = null; tab.error = null;
         } else this.applyText(tab, text);
         if (this.active === tab.key && this.findOpen) this.runFind(cx);
@@ -1578,6 +1617,23 @@ class Workspace extends View {
       try {
         let read;
         if (tab.kind !== "diff") return;
+        if (isImagePath(tab.path) && tab.diffMode !== "text") {
+          const imgDiff = await loadDiffImages(tab);
+          if (!this.tabs.includes(tab) || tab.diffGen !== gen) {
+            uncacheImage(imgDiff.before?.path);
+            uncacheImage(imgDiff.after?.path);
+            return;
+          }
+          if (tab.imageDiff) {
+            uncacheImage(tab.imageDiff.before?.path);
+            uncacheImage(tab.imageDiff.after?.path);
+          }
+          tab.imageDiff = imgDiff;
+          tab.rows = []; tab.pairs = [];
+          if (this.error) this.error = null;
+          cx.notify();
+          return;
+        }
         if (tab.commit) read = await git.commitDiff(tab.root, tab.on, tab.commit, tab.path);
         else read = await git.worktreeDiff(tab.root, tab.on, tab.file, tab.hasHead, tab.side ?? null);
         if (!this.tabs.includes(tab) || tab.diffGen !== gen) return;
@@ -2074,6 +2130,17 @@ class Workspace extends View {
           .child(div().text_color(t.dim).child(dir ? dir + "/" : "")).child(div().text_color(t.foreground).child(name)))
         .child(div().text_size(10.5).text_color(t.dim).child(tab.source ?? ""))
         .when(tab.status !== "D" && Boolean(tab.root), (el) => el.child(this.iconButton("ws-diff-open", "go-to-file", "Open File", (_e, cx) => { cx.stop_propagation(); this.openRepoFile(tab.root, tab.path, cx, tab.on ?? null); })))
+        .when(extOf(tab.path) === "svg", (el) => el.child(div().id("ws-diff-mode").px(6).py(1).rounded(4).border_1()
+          .border_color(tab.diffMode === "text" ? t.accent : t.border).cursor_pointer()
+          .text_size(10).text_color(tab.diffMode === "text" ? t.accent : t.muted)
+          .tooltip(tab.diffMode === "text" ? "Showing XML text diff · click for image comparison" : "Showing image comparison · click for XML text diff")
+          .on_click((_e, cx) => {
+            tab.diffMode = tab.diffMode === "text" ? "image" : "text";
+            if (tab.diffMode === "text" && (!tab.rows || !tab.rows.length)) this.loadDiff(tab, cx);
+            else if (tab.diffMode !== "text" && !tab.imageDiff) this.loadDiff(tab, cx);
+            cx.notify();
+          })
+          .child(tab.diffMode === "text" ? "Text" : "Image")))
         .child(div().id("ws-split").px(6).py(1).rounded(4).border_1().border_color(split ? t.accent : t.border).cursor_pointer()
           .text_size(10).text_color(split ? t.accent : t.muted)
           .tooltip(split ? "Showing both sides · click for one" : wantSplit ? `Split view needs ${DIFF_SPLIT_MIN_WIDTH}px` : "Showing one side · click for both")
@@ -2204,9 +2271,13 @@ class Workspace extends View {
 
   fileBody(tab, t, size, mono, cx) {
     if (tab.error) return div().p(14).text_size(12).text_color(t.ansi1).child(tab.error);
-    if (tab.preview === "image") return v_flex().flex_1().min_h(0).items_center().justify_center().gap(8)
-      .child(div().text_size(11.5).text_color(t.dim).child("Images open in the terminal; this is the path:"))
-      .child(div().font_family(mono).text_size(11.5).text_color(t.muted).child(tab.path));
+    if (tab.preview === "image") {
+      if (!tab.image) return div().p(14).text_size(12).text_color(t.dim).child("Loading image…");
+      return v_flex().flex_1().min_h(0).p(16).gap(10).items_center().justify_center()
+        .child(v_flex().flex_1().min_h(0).w_full().p(12).rounded(6).border_1().border_color(t.border).bg(t.surface).items_center().justify_center()
+          .child(image(tab.image).max_w_full().max_h_full()))
+        .child(div().font_family(mono).text_size(11).text_color(t.dim).child(nameOf(tab.path)));
+    }
     if (tab.preview === "binary") return div().p(14).text_size(12).text_color(t.dim).child("This is a binary file, so there's no text to show.");
     if (!tab.state) return div().p(14).text_size(12).text_color(t.dim).child("Reading the file…");
     // A rendered page reads at the prose size, not at the code size the editor uses.

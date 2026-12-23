@@ -1,5 +1,5 @@
-import { div } from "gpui-kit";
-import { h_flex, Scrollbar, v_virtual_list } from "gpui-base";
+import { div, image } from "gpui-kit";
+import { h_flex, v_flex, Scrollbar, v_virtual_list } from "gpui-base";
 import { settings } from "herdr";
 import { tokenize, familyOf, markdownRow, isMarkdownPath, diffMapBars } from "./model.js";
 import * as search from "./search.js";
@@ -338,9 +338,34 @@ function diffMap(ws, tab, list, t) {
     .children(marks);
 }
 
+function imageDiffCard(label, badgeColor, side, emptyText, t) {
+  return v_flex().flex_1().min_w(0).min_h(0).rounded(6).border_1().border_color(t.border).bg(t.surface).overflow_hidden()
+    .child(h_flex().h(26).px(10).flex_none().items_center().justify_between().border_b_1().border_color(t.border).bg(t.chrome)
+      .child(div().text_size(11).text_color(badgeColor).child(label)))
+    .child(v_flex().flex_1().min_h(0).p(12).items_center().justify_center()
+      .child(side?.path
+        ? image(side.path).max_w_full().max_h_full()
+        : div().text_size(11.5).text_color(side?.error ? t.ansi1 : t.dim).child(side?.error ?? emptyText)));
+}
+
+function imageDiffBody(ws, tab, t, size) {
+  const { before, after } = tab.imageDiff;
+  if (!before && !after) {
+    return div().p(14).text_size(12).text_color(t.dim).child("No image preview available for this diff.");
+  }
+  const both = Boolean(before && after);
+  const split = both && size.width >= 480 && diffSplitEnabled(ws, tab);
+  const box = (split ? h_flex() : v_flex()).flex_1().min_h(0).p(12).gap(12);
+  if (before) box.child(imageDiffCard(after ? "Before" : "Before (Deleted)", t.ansi1, before, "Not in previous version", t));
+  if (after) box.child(imageDiffCard(before ? "After" : "After (Added)", t.ansi2, after, "Deleted", t));
+  return box;
+}
+
 /** Render the diff viewer body (unified or split) with minimap and horizontal scrollbars. */
 export function diffBody(ws, tab, t, size, _mono, _cx) {
   if (tab.error) return div().p(14).text_size(12).text_color(t.ansi1).child(tab.error);
+  if (tab.rows === null && !tab.imageDiff) return div().p(14).text_size(12).text_color(t.dim).child("Reading the diff…");
+  if (tab.imageDiff && tab.diffMode !== "text") return imageDiffBody(ws, tab, t, size);
   if (tab.rows === null) return div().p(14).text_size(12).text_color(t.dim).child("Reading the diff…");
   const rows = tab.rows, gutter = tab.gutter ?? 4, family = familyOf(tab.path);
   // A Markdown diff reads row by row only for its fences: which rows are inside a ``` block

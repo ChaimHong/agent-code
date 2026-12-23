@@ -95,6 +95,7 @@ function loadWorkspace() {
     h_flex: () => el("h_flex"),
     v_flex: () => el("v_flex"),
     svg: (src) => el("svg", src),
+    image: (src) => el("image", src),
     InputState: { new: () => ({ on() {}, value: () => "", set_value() {}, focus() {} }) },
     Input: { new: () => el("input") },
     Editor: { new: () => el("editor") },
@@ -159,7 +160,7 @@ function loadWorkspace() {
   const wrap = (file, exportsList) =>
     `(() => {\n${stripModule(read(file))}\nObject.assign(globalThis, { ${exportsList.join(", ")} });\n})();`;
 
-  const context = vm.createContext({ ...env, console, setTimeout, clearTimeout });
+  const context = vm.createContext({ ...env, console, setTimeout, clearTimeout, Buffer, fs: { mkdir: async () => {}, rm: async () => {}, writeFile: async () => {}, unlink: async () => {} } });
   vm.runInContext(
     [
       wrap("model.js", ["location", "placeKey", "normPath", "shouldReloadTab", "changeStamp", "changedPaths", "gitError", "needsEditor", "tokenize", "familyOf", "markdownRow", "isMarkdownPath", "diffMapBars"]),
@@ -167,6 +168,7 @@ function loadWorkspace() {
       wrap("store.js", ["STORE", "readBuckets", "loadBucket", "saveBucket", "tabOrder", "nextPinPlace"]),
       wrap("tree.js", ["listFolder", "joinPath", "nameOf", "dirOf", "ancestorsOf", "changedTree", "relativeTo", "changesUnder"]),
       wrap("diff-view.js", ["diffSplitEnabled", "copyDiffSelection", "selectAllDiff", "diffBody", "vscodeSyntaxPalette", "DIFF_SPLIT_MIN_WIDTH"]),
+      wrap("image-cache.js", ["isImagePath", "extOf", "clearImageCache", "uncacheImage", "uncacheTabImages", "cacheDiskImage", "loadDiffImages"]),
       wrap("changes-view.js", ["changesView", "stageEntries", "unstageEntries", "discardEntries"]),
       wrap("file-tree-view.js", ["fileTree"]),
       wrap("search-view.js", ["searchView", "findBar"]),
