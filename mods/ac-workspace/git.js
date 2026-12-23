@@ -67,16 +67,18 @@ export async function scanRepositories(cwd, on, ignored = []) {
 
 // One status call per repository, eight at a time, for the list's branch, dirty count
 // and ahead/behind. A repository whose upstream is gone has no branch.ab, as in Manygit.
-export async function readRepositoryRows(paths, on) {
+// Remotes rarely change, so callers may pass `remotesByPath` to skip re-reading `git config`.
+export async function readRepositoryRows(paths, on, { remotesByPath = null } = {}) {
   const rows = {};
   let next = 0;
   const read = async (path) => {
+    const cached = remotesByPath && Object.prototype.hasOwnProperty.call(remotesByPath, path) ? remotesByPath[path] : null;
     const [status, remotes] = await Promise.all([
       exec("git", REPO_STATUS, { cwd: path, on }).catch(() => ({ code: 1, stdout: "" })),
-      exec("git", REMOTES, { cwd: path, on }).catch(() => ({ code: 1, stdout: "" })),
+      cached ? Promise.resolve(null) : exec("git", REMOTES, { cwd: path, on }).catch(() => ({ code: 1, stdout: "" })),
     ]);
     const st = status.code === 0 ? parseRepoStatus(status.stdout) : { error: "git status failed" };
-    const names = remotes.code === 0 ? parseRemotes(remotes.stdout).map((r) => r.name) : [];
+    const names = cached ?? (remotes.code === 0 ? parseRemotes(remotes.stdout).map((r) => r.name) : []);
     st.hasRemote = names.length > 0;
     // The row's own Pull/Push need to know where a push goes.
     st.remotes = names;

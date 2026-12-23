@@ -105,9 +105,11 @@ class Workspace extends View {
     this.outlineCollapsed = new Set();
     this.tabs = saved.tabs; this.active = saved.active; this.picked = saved.picked ?? null; this.addedRepos = saved.addedRepos ?? [];
     // Source control's repository list: scanned folders and each repository's git status.
-    this.repos = []; this.repoStatus = {}; this.scanning = false;
+    this.repos = []; this.repoStatus = {}; this.repoRemotes = {}; this.scanning = false;
     // The rows' own auto-refresh: one timer and one <repo>/.git watch per scan.
-    this.rowsWatched = new Set(); this.readingRows = false;
+    this.rowsWatched = new Set(); this.rowWatchHandles = new Map(); this.readingRows = false;
+    this.pendingRowPaths = new Set(); this.pendingRowAll = false;
+    this.watchDirtyRepos = new Set(); this.watchRowSeq = 0;
     this.filesRoot = null;
     this.handle = cx.focus_handle();
     // Whether an editor, search or find box inside this mod holds the keyboard (informational),
@@ -207,9 +209,9 @@ class Workspace extends View {
     this.graph.init(cx);
     cx.timer.every(800, (cx) => this.poll(cx));
     // The repository rows read their own dirty counts and ahead/behind: nothing else watches
-    // them. 15 s, paused while the window is in the background, as the changed files are.
+    // them. 15 s, paused while the window is in the background or not viewing Changes.
     cx.timer.every(15000, (cx) => {
-      if (!this.scannedKey) return;
+      if (!this.scannedKey || this.view !== "changes") return;
       if (typeof window !== "undefined" && window.is_window_active && !window.is_window_active()) return;
       this.triggerRepoRows(cx);
     });
@@ -347,7 +349,8 @@ class Workspace extends View {
     this.outlineHeight = saved.outlineHeight || null;
     this.outlineCollapsed = new Set();
     this.tabs = saved.tabs; this.active = saved.active; this.picked = saved.picked ?? null; this.addedRepos = saved.addedRepos ?? [];
-    this.repos = []; this.repoStatus = {}; this.scannedKey = null; this.repoSkipped = false;
+    this.repos = []; this.repoStatus = {}; this.repoRemotes = {}; this.scannedKey = null; this.repoSkipped = false;
+    this.clearRepoWatches();
     // History reads from the picked repository, which belongs to this space. Carry it over,
     // or the graph keeps its old folder and `graph.pane()` sees no key change to refresh on.
     this.graph.folder = this.picked?.cwd ?? null;
@@ -381,7 +384,10 @@ class Workspace extends View {
       // cmd-shift-f / a view button should land the caret in the search box, ready to
       // type. The Input only exists after this render, so ask searchView() to focus it.
       this.focusSearchPending = true;
-    } else this.poll(cx);
+    } else {
+      this.poll(cx);
+      if (view === "changes" && this.scannedKey) this.triggerRepoRows(cx);
+    }
     if (view === "files") {
       const tab = this.tab();
       if (tab?.kind === "file" && tab.path) this.reveal(tab.path, cx);
@@ -433,7 +439,8 @@ class Workspace extends View {
         this.ready = false; this.nextAt = 0;
       // A picked repository follows its space, not the focused folder; leaving the
       // folder still scans the repository list for that folder anew.
-      this.repos = []; this.repoStatus = {};
+      this.repos = []; this.repoStatus = {}; this.repoRemotes = {};
+      this.clearRepoWatches();
     }
     return p;
   }
@@ -446,7 +453,8 @@ class Workspace extends View {
     // Files keeps its tree: only what Source control reads comes back empty.
     this.root = null; this.changes = []; this.hasHead = false; this.error = null; this.limited = false; this.inProgressOp = null;
     this.selected = null; this.ready = false; this.nextAt = 0;
-    this.scannedKey = null; this.repos = []; this.repoStatus = {};
+    this.scannedKey = null; this.repos = []; this.repoStatus = {}; this.repoRemotes = {};
+    this.clearRepoWatches();
     this.graph.folder = this.picked?.cwd ?? null;
     this.graph.on = this.picked?.on ?? null;
     this.graph.opened = null;
@@ -460,7 +468,8 @@ class Workspace extends View {
   // pinned repository's changed files. The history reads itself (its .git watch) but a failed
   // read leaves it stale, so it is asked too.
   refreshAll(cx) {
-    this.repos = []; this.repoStatus = {}; this.scannedKey = null;
+    this.repos = []; this.repoStatus = {}; this.repoRemotes = {}; this.scannedKey = null;
+    this.clearRepoWatches();
     this.scanRepos(cx, true);
     this.nextAt = 0;
     this.refresh(cx, true);
@@ -523,16 +532,24 @@ class Workspace extends View {
     });
   }
 
-  triggerRepoRows(cx) {
+  triggerRepoRows(cx, onlyPaths = null) {
     if (!this.scannedKey) return;
-    if (this.readingRows) { this.rowsPending = true; return; }
+    if (Array.isArray(onlyPaths) && onlyPaths.length) {
+      for (const path of onlyPaths) this.pendingRowPaths.add(path);
+    } else {
+      this.pendingRowAll = true;
+    }
+    if (this.readingRows) return;
     this.readingRows = true;
     cx.spawn(async (cx) => {
       try {
-        do {
-          this.rowsPending = false;
-          await this.readRepoRows(cx);
-        } while (this.rowsPending);
+        while (this.pendingRowAll || this.pendingRowPaths.size) {
+          const all = this.pendingRowAll;
+          const batch = all ? null : [...this.pendingRowPaths];
+          this.pendingRowAll = false;
+          this.pendingRowPaths.clear();
+          await this.readRepoRows(cx, batch);
+        }
       } finally {
         this.readingRows = false;
       }
@@ -541,8 +558,11 @@ class Workspace extends View {
 
   // Every row's status, one `git status` each, on the machine its folder is on. Kept in one
   // place so the scan, the timer and the .git watchers all read the same way.
-  async readRepoRows(cx) {
-    const p = this.place(), repos = this.repos ?? [], key = placeKey(p);
+  async readRepoRows(cx, onlyPaths = null) {
+    const p = this.place(), allRepos = this.repos ?? [], key = placeKey(p);
+    const wanted = onlyPaths ? new Set(onlyPaths) : null;
+    const repos = wanted ? allRepos.filter((r) => wanted.has(r.path)) : allRepos;
+    if (!repos.length) return;
     const statuses = {};
     const buckets = new Map();
     for (const r of repos) {
@@ -553,16 +573,50 @@ class Workspace extends View {
     }
     for (const bucket of buckets.values()) {
       if (!bucket.paths.length) continue;
-      Object.assign(statuses, await git.readRepositoryRows(bucket.paths, bucket.on));
+      Object.assign(statuses, await git.readRepositoryRows(bucket.paths, bucket.on, { remotesByPath: this.repoRemotes }));
     }
     if (placeKey(this.place()) !== key) return;
-    this.repoStatus = statuses;
+    for (const [path, st] of Object.entries(statuses)) {
+      if (!st.error && Array.isArray(st.remotes)) this.repoRemotes[path] = st.remotes;
+    }
+    this.repoStatus = wanted ? { ...this.repoStatus, ...statuses } : statuses;
     cx.notify();
   }
 
+  clearRepoWatches() {
+    for (const h of this.rowWatchHandles?.values() ?? []) {
+      try { h?.cancel?.(); } catch {}
+    }
+    this.rowWatchHandles?.clear();
+    this.rowsWatched?.clear();
+  }
+
+  // Resolve a local repository's real git directory. For a normal repo this is `<repo>/.git`;
+  // for a worktree or submodule `.git` is a file containing `gitdir: <path>`.
+  async resolveLocalGitDir(repoPath) {
+    const dotGit = `${repoPath}/.git`;
+    try {
+      const raw = await readTextFile(dotGit, { on: null });
+      const m = /^gitdir:\s*(.+)$/m.exec(raw ?? "");
+      if (m) {
+        const target = m[1].trim().replace(/\\/g, "/");
+        if (target.startsWith("/")) return target;
+        const parts = `${repoPath.replace(/\\/g, "/")}/${target}`.split("/");
+        const norm = [];
+        for (const seg of parts) {
+          if (!seg || seg === ".") continue;
+          if (seg === "..") norm.pop();
+          else norm.push(seg);
+        }
+        return `/${norm.join("/")}`;
+      }
+    } catch { /* `.git` is a directory, not a readable file */ }
+    return dotGit;
+  }
+
   // The rows' dirty counts and ahead/behind read on their own: a 15 s timer, plus a
-  // <repo>/.git watch on this machine so a commit or checkout shows at once. Reads skip when
-  // the window is in the background, as the changed-files list does.
+  // <repo>/.git (or worktree gitdir) watch on this machine so a commit or checkout shows at once,
+  // plus debounced working-tree events from watch(). Reads skip when the window is in the background.
   // Local repositories only: another machine's .git cannot be watched from here. Started
   // beside each scan (this copy's init task), so the loop outlives the scan that found them.
   watchRepoDirs(cx) {
@@ -575,16 +629,64 @@ class Workspace extends View {
       const key = this.scannedKey;
       cx.spawn(async (cx) => {
         try {
+          const gitDir = await this.resolveLocalGitDir(repo.path);
           for (;;) {
-            await watchFolder(`${repo.path}/.git`);
             if (this.scannedKey !== key) break;
             if (!(this.repos ?? []).some((r) => r.path === repo.path)) break;
-            if (!this.readingRows) { this.triggerRepoRows(cx); }
+            const handle = watchFolder(gitDir);
+            this.rowWatchHandles.set(repo.path, handle);
+            const changed = await handle;
+            if (this.rowWatchHandles.get(repo.path) === handle) this.rowWatchHandles.delete(repo.path);
+            if (this.scannedKey !== key) break;
+            if (!(this.repos ?? []).some((r) => r.path === repo.path)) break;
+            if (!Array.isArray(changed) || !changed.length) continue;
+            if (changed.some((f) => f === gitDir || f.endsWith("/config"))) {
+              delete this.repoRemotes[repo.path];
+            }
+            this.triggerRepoRows(cx, [repo.path]);
+            if (this.root === repo.path) {
+              this.nextAt = 0;
+              this.refresh(cx, true);
+            }
           }
-        } catch { /* a worktree's .git is a file: the timer covers it */ }
+        } catch { /* unreadable or unwatchable gitdir: the timer covers it */ }
+        this.rowWatchHandles.delete(repo.path);
         this.rowsWatched.delete(repo.path);
       });
     }
+  }
+
+  // Map working-tree watchFolder paths to the deepest matching local repository and
+  // debounce rapid bursts (builds, agent writes) before refreshing only those rows.
+  scheduleWatchedRepoRows(paths, rootFolder, key, cx) {
+    if (this.view !== "changes" || !this.repos?.length) return;
+    const normRoot = rootFolder.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+    let matchedAny = false;
+    for (const raw of paths) {
+      const f = String(raw).replace(/\\/g, "/");
+      if (f === normRoot) {
+        for (const r of this.repos) this.watchDirtyRepos.add(r.path);
+        matchedAny = true;
+        break;
+      }
+      if (/\/(?:\.git|node_modules|target|dist|\.next|\.cache|build)(?:\/|$)/.test(f)) continue;
+      let best = null;
+      for (const r of this.repos) {
+        const rp = r.path.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+        if (f === rp || f.startsWith(`${rp}/`)) {
+          if (!best || rp.length > best.length) best = r.path;
+        }
+      }
+      if (best) { this.watchDirtyRepos.add(best); matchedAny = true; }
+    }
+    if (!matchedAny) return;
+    const seq = ++this.watchRowSeq;
+    cx.timer.after(350, (cx) => {
+      if (this.map !== key || seq !== this.watchRowSeq || !this.watchDirtyRepos.size) return;
+      const dirty = [...this.watchDirtyRepos];
+      this.watchDirtyRepos.clear();
+      this.triggerRepoRows(cx, dirty);
+    });
   }
 
   // ---- reading
@@ -620,8 +722,8 @@ class Workspace extends View {
       this.map = filesKey; this.root = null; this.filesRoot = null; this.changes = []; this.hasHead = false; this.error = null; this.limited = false; this.inProgressOp = null;
       this.folders = new Map(); this.expanded = new Set(); this.selected = null;
       this.ready = false; this.nextAt = 0;
-      this.repos = []; this.repoStatus = {}; this.scannedKey = null; this.repoSkipped = false;
-      this.rowsWatched = new Set();
+      this.repos = []; this.repoStatus = {}; this.repoRemotes = {}; this.scannedKey = null; this.repoSkipped = false;
+      this.clearRepoWatches();
       this.watch(p, filesKey, cx);
     }
     if (this.repoKey !== key) { this.repoKey = key; this.root = null; this.changes = []; this.ready = false; }
@@ -701,6 +803,7 @@ class Workspace extends View {
             const dirs = new Set(paths.map((f) => dirOf(f)));
             for (const dir of dirs) if (this.folders.get(dir)?.entries) this.folders.delete(dir);
             this.refresh(cx, true);
+            this.scheduleWatchedRepoRows(paths, folder, key, cx);
           }
         }
       } catch { if (this.watching === key) this.watching = null; }
