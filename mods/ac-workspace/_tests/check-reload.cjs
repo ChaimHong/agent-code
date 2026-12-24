@@ -108,7 +108,7 @@ const wrap = (file, names) => `(() => {\n${stripModule(read(file))}\nObject.assi
 const context = vm.createContext({ ...env, console, setTimeout, clearTimeout, Buffer, fs: { mkdir: async () => {}, rm: async () => {}, writeFile: async () => {}, unlink: async () => {} }, globalThis: null });
 context.globalThis = context;
 vm.runInContext([
-  wrap("model.js", ["location", "placeKey", "normPath", "shouldReloadTab", "shouldReloadDiffTab", "changeStamp", "changedPaths", "gitError", "needsEditor", "tokenize", "familyOf", "markdownRow", "isMarkdownPath"]),
+  wrap("model.js", ["location", "placeKey", "normPath", "shouldReloadTab", "shouldReloadDiffTab", "shouldCloseDiffTab", "changeStamp", "changedPaths", "gitError", "needsEditor", "tokenize", "familyOf", "markdownRow", "isMarkdownPath"]),
   wrap("conflicts.js", ["parseConflicts", "conflictResolutionEdit", "resolveAllConflictsText", "activeConflictIndex"]),
   wrap("store.js", ["STORE", "readBuckets", "loadBucket", "saveBucket", "tabOrder", "nextPinPlace"]),
   wrap("tree.js", ["listFolder", "joinPath", "nameOf", "dirOf", "ancestorsOf", "changedTree", "relativeTo", "changesUnder"]),
@@ -247,6 +247,26 @@ const openTab = (p, text) => {
   ws.reloadChangedTabs(cx, ["/repo/g.txt"], null);
   await new Promise((r) => setTimeout(r, 20));
   assert.strictEqual(ctab.rows[0].text, "pinned", "commit diff tabs do not reload");
+
+  // 10. Committed/gone uncommitted diff tabs are closed by pruneDiffTabs, while commit diffs,
+  // other-repo diffs, and files that still have worktree changes stay open.
+  ws.openDiff({ root: "/repo", on: null, path: "g.txt", side: "index", file: ws.changes[0], status: "A" }, cx);
+  ws.openDiff({ root: "/repo", on: null, path: "other.txt", side: null, file: { path: "other.txt", status: "M" }, status: "M" }, cx);
+  const otherRepoDiff = { kind: "diff", key: "diff::x.txt:work:worktree", path: "x.txt", root: "/other-repo", on: null, side: "worktree", rows: [] };
+  ws.tabs = [...ws.tabs, otherRepoDiff];
+
+  // Staged-only commit: g.txt still has worktreeStatus "M", other.txt is committed (gone).
+  ws.pruneDiffTabs("/repo", null, [{ path: "g.txt", indexStatus: null, worktreeStatus: "M" }], cx);
+  assert.ok(!ws.tabs.some((t) => t.key === "diff::g.txt:work:index"), "staged diff tab closes when indexStatus clears");
+  assert.ok(ws.tabs.some((t) => t.key === "diff::g.txt:work:worktree"), "worktree diff tab stays open while worktreeStatus remains");
+  assert.ok(!ws.tabs.some((t) => t.key === "diff::other.txt:work:head"), "combined diff tab closes when file is committed");
+  assert.ok(ws.tabs.some((t) => t.key === ctab.key), "commit history diff tab stays open");
+  assert.ok(ws.tabs.some((t) => t.key === otherRepoDiff.key), "other-repo diff tab stays open");
+
+  // Full commit: g.txt is gone from changes.
+  ws.pruneDiffTabs("/repo", null, [], cx);
+  assert.ok(!ws.tabs.some((t) => t.key === "diff::g.txt:work:worktree"), "worktree diff tab closes after full commit");
+  assert.ok(ws.tabs.some((t) => t.key === ctab.key), "commit history diff tab still stays open");
 
   console.log("ok: reload on disk change (clean follows, dirty marked, save refused, overwrite, gone, remote, confirm, diff)");
 })().catch((e) => { console.error(e); process.exit(1); });

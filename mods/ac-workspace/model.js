@@ -49,6 +49,18 @@ export function shouldReloadDiffTab(tab, paths = null, on = undefined) {
   });
 }
 
+/** Should this open uncommitted diff tab be closed because `files` (the latest git status
+ *  for `root` on `on`) no longer has a matching diff? Commit diffs are never closed. */
+export function shouldCloseDiffTab(tab, root, on, files) {
+  if (!tab || tab.kind !== "diff" || tab.commit || !tab.path || !tab.root) return false;
+  if (normPath(tab.root) !== normPath(root) || (tab.on ?? null) !== (on ?? null)) return false;
+  const f = (files ?? []).find((x) => normPath(x?.path) === normPath(tab.path));
+  if (!f) return true;
+  if (tab.side === "index") return !f.indexStatus;
+  if (tab.side === "worktree") return !f.worktreeStatus;
+  return false;
+}
+
 /** One changed file's identity as a `git status` read reports it: its path, both status
  *  letters and which halves exist. A commit, a stage or a discard changes this; a plain
  *  re-read of the same state does not, so a poll that finds it unchanged reloads nothing. */

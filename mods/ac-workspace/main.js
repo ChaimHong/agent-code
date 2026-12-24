@@ -5,7 +5,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Editor, EditorState, TextView, Scrollbar, ScrollHandle, VirtualListScrollHandle, v_virtual_list } from "gpui-base";
 import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, notify, run, focused, nextCommand, checking, props, shared, setShared, openOverlay, spaces, appHome, home } from "herdr";
-import { location, placeKey, shouldReloadTab, shouldReloadDiffTab, changedPaths, gitError, needsEditor, emacsEdit, familyOf, isMarkdownPath, markdownRow, tokenize } from "./model.js";
+import { location, placeKey, shouldReloadTab, shouldReloadDiffTab, shouldCloseDiffTab, changedPaths, gitError, needsEditor, emacsEdit, familyOf, isMarkdownPath, markdownRow, tokenize } from "./model.js";
 import { markdownEnterEdit, parseMarkdownOutline, parseMarkdownLinkAt, resolveMarkdownTarget, linkifyMarkdownBareUrls } from "./markdown.js";
 import { isGoPath, offsetToLineCol, lineColToOffset, warmupGopls, goDefinition, goReferences, goHover } from "./gopls.js";
 import { STORE, readBuckets, loadBucket, saveBucket, tabOrder, nextPinPlace } from "./store.js";
@@ -893,6 +893,7 @@ class Workspace extends View {
         // the paths that actually moved are reloaded, not every tab.
         const moved = changedPaths(root, this.changes, read.files);
         this.changes = read.files; this.hasHead = read.hasHead; this.limited = read.limited; this.inProgressOp = read.inProgress ?? null;
+        this.pruneDiffTabs(root, on ?? null, read.files, cx);
         if (moved.length) this.reloadChangedTabs(cx, moved, on ?? null);
         this.ready = true;
         if (map === this.map && this.view === "files" && folderRoot) this.loadFolder(folderRoot, map, cx);
@@ -984,6 +985,12 @@ class Workspace extends View {
       return;
     }
     this.closeTab(key, cx);
+  }
+
+  pruneDiffTabs(root, on, files, cx) {
+    if (!root) return;
+    const gone = this.tabs.filter((t) => shouldCloseDiffTab(t, root, on ?? null, files));
+    for (const t of gone) this.closeTab(t.key, cx);
   }
 
   closeTab(key, cx) {

@@ -63,6 +63,10 @@ export async function commit(ws, cx) {
       try { ws.commitInput.set_value(""); } finally { ws.commitInputProgrammatic = false; }
       ws.commitHistory = { index: -1, draft: "", root: ws.root, applied: null };
       notify({ title: "Committed", body: message, level: "success", timeout: 2500 });
+      const remaining = staged
+        ? (ws.changes ?? []).filter((f) => f.worktreeStatus).map((f) => ({ ...f, indexStatus: null }))
+        : [];
+      ws.pruneDiffTabs?.(root, on ?? null, remaining, cx);
       // A commit leaves the folder as it was; the tabs have nothing to re-read.
       // The history column reads again (its change stamp), and this view's own files after it.
       setShared(KEYS.changed, Date.now());
