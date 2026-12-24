@@ -7,11 +7,11 @@ import { v_flex, h_flex, InputState, Input, Editor, EditorState, TextView, Scrol
 import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, notify, run, focused, nextCommand, checking, props, shared, setShared, openOverlay, spaces, appHome, home } from "herdr";
 import { location, placeKey, shouldReloadTab, shouldReloadDiffTab, changedPaths, gitError, needsEditor, emacsEdit, familyOf } from "./model.js";
 import { markdownEnterEdit, parseMarkdownOutline, parseMarkdownLinkAt, resolveMarkdownTarget, linkifyMarkdownBareUrls } from "./markdown.js";
-import { isGoPath, offsetToLineCol, lineColToOffset, warmupGopls, goDefinition, goHover } from "./gopls.js";
+import { isGoPath, offsetToLineCol, lineColToOffset, warmupGopls, goDefinition, goReferences, goHover } from "./gopls.js";
 import { STORE, readBuckets, loadBucket, saveBucket, tabOrder, nextPinPlace } from "./store.js";
 import * as git from "./git.js";
 import { syncOf, ignoredRepositoriesFromSettings, isRepoIgnored } from "./graph/repos.js";
-import { listFolder, joinPath, nameOf, dirOf, ancestorsOf } from "./tree.js";
+import { listFolder, joinPath, nameOf, dirOf, ancestorsOf, relativeTo } from "./tree.js";
 import { FileName, FileMenu, TabMenu, tabMenuItems } from "./file-overlays.js";
 import { RepoPicker } from "./repo-picker.js";
 import { removeEntry } from "./file-actions.js";
@@ -24,7 +24,7 @@ import { isImagePath, extOf, clearImageCache, uncacheImage, uncacheTabImages, ca
 import { changesView, commit, stageEntries, unstageEntries, discardEntries, syncRepository } from "./changes-view.js";
 import { fileTree } from "./file-tree-view.js";
 import { searchView, findBar } from "./search-view.js";
-import { mdToolbar, goToolbar, conflictBar, goHoverCardView } from "./editor-bars.js";
+import { mdToolbar, goToolbar, conflictBar, goHoverCardView, goRefsPanelView } from "./editor-bars.js";
 import { Services } from "./services.js";
 import GraphRole from "./graph/role.js";
 
@@ -183,6 +183,9 @@ class Workspace extends View {
     this.goNavHistory = [];
     this.goToolchains = new Map();
     this.goBusy = false;
+    this.goRefsBusy = false;
+    this.goRefsPanel = null;
+    this.goRefsHeight = 220;
     this.goHoverCard = null;
     this.goHoverBusy = false;
     this.goCursorTrack = null;
@@ -301,6 +304,8 @@ class Workspace extends View {
         else if (what === "md-task") this.runMarkdownFormat((txt, r) => toggleTaskCheckbox(txt, r), cx);
         else if (what === "md-follow-link") this.followLinkAtCursor(cx);
         else if (what === "go-def") this.goToDefinitionAtCursor(cx);
+        else if (what === "go-refs") this.findReferencesAtCursor(cx);
+        else if (what === "go-refs-close") this.dismissGoRefs(cx);
         else if (what === "go-back") this.goBackInHistory(cx);
         else if (what === "md-outline") {
           this.view = "files";
@@ -1447,27 +1452,117 @@ class Workspace extends View {
           if (!silent) notify({ title: "No definition found", body: `${nameOf(tab.path)}:${line + 1}:${character + 1}`, level: "info" });
           return;
         }
-        this.goNavHistory = [...this.goNavHistory.slice(-29), { path: tab.path, on: tab.on ?? null, offset: sel.start }];
-        const sameFile = loc.file === tab.path;
-        if (sameFile) {
-          const { start, end } = lineColToOffset(text, loc.line, loc.col, loc.endLine, loc.endCol);
-          this.jumpToOffset(tab, start, end, cx, { center: true });
-          return;
-        }
-        const jump = { line: loc.line, col: loc.col, endLine: loc.endLine, endCol: loc.endCol };
-        const key = `file:${tab.on ?? ""}:${loc.file}`;
-        const existing = this.tabs.find((t) => t.key === key);
-        if (existing) {
-          existing.pendingJump = jump;
-          this.pickTab(key, cx);
-        } else {
-          this.openFile(loc.file, cx, tab.on ?? null, jump);
-        }
+        this.jumpToGoLocation(loc, cx, tab.on ?? null);
       } finally {
         this.goBusy = false;
         cx.notify();
       }
     });
+  }
+
+  jumpToGoLocation(loc, cx, on = null) {
+    if (!loc?.file) return;
+    const tab = this.tab();
+    if (tab && tab.kind === "file" && tab.state) {
+      const sel = tab.state.selected_range();
+      if (sel) {
+        this.goNavHistory = [...this.goNavHistory.slice(-29), { path: tab.path, on: tab.on ?? null, offset: sel.start }];
+      }
+    }
+    if (tab && tab.kind === "file" && tab.state && tab.path === loc.file && (tab.on ?? null) === (on ?? null)) {
+      const text = tab.state.value() ?? "";
+      const { start, end } = lineColToOffset(text, loc.line, loc.col, loc.endLine, loc.endCol);
+      this.jumpToOffset(tab, start, end, cx, { center: true });
+      return;
+    }
+    const jump = { line: loc.line, col: loc.col, endLine: loc.endLine, endCol: loc.endCol };
+    const key = `file:${on ?? ""}:${loc.file}`;
+    const existing = this.tabs.find((t) => t.key === key);
+    if (existing) {
+      existing.pendingJump = jump;
+      this.pickTab(key, cx);
+    } else {
+      this.openFile(loc.file, cx, on ?? null, jump);
+    }
+  }
+
+  dismissGoRefs(cx) {
+    if (!this.goRefsPanel) return;
+    this.goRefsPanel = null;
+    cx?.notify();
+  }
+
+  findReferencesAtCursor(cx, { silent = false } = {}) {
+    const tab = this.tab();
+    if (!tab || tab.kind !== "file" || !tab.state || tab.on || !isGoPath(tab.path)) return;
+    this.goHoverCard = null;
+    const text = tab.state.value() ?? "";
+    const sel = tab.state.selected_range();
+    if (!sel) return;
+    const { line, character } = offsetToLineCol(text, sel.start);
+    const root = this.filesRoot || this.root || dirOf(tab.path);
+    const symbolMatch = text.slice(0, sel.start).match(/[A-Za-z0-9_]+$/);
+    const symbolTail = text.slice(sel.start).match(/^[A-Za-z0-9_]+/);
+    const symbol = ((symbolMatch?.[0] ?? "") + (symbolTail?.[0] ?? "")) || null;
+    this.goRefsBusy = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await goReferences(tab.path, root, line, character, tab.dirty ? text : null, cx, true);
+        if (res?.toolchain) {
+          this.goToolchains.set(tab.path, { status: "ready", ...res.toolchain });
+        }
+        if (!res?.ok) {
+          if (!silent) notify({ title: "Find References failed", body: res?.error || "gopls error", level: "warn" });
+          return;
+        }
+        const rawLocations = Array.isArray(res.locations) ? res.locations : [];
+        if (!rawLocations.length) {
+          this.goRefsPanel = null;
+          if (!silent) notify({ title: "No references found", body: `${nameOf(tab.path)}:${line + 1}:${character + 1}`, level: "info" });
+          return;
+        }
+        const groupMap = new Map();
+        const locations = rawLocations.map((loc, index) => {
+          const item = { ...loc, index };
+          let g = groupMap.get(loc.file);
+          if (!g) {
+            const relFile = relativeTo(root, loc.file);
+            const relDir = dirOf(relFile);
+            g = {
+              file: loc.file,
+              name: nameOf(loc.file),
+              relDir: relDir === "." || relDir === loc.file ? "" : relDir,
+              hits: [],
+            };
+            groupMap.set(loc.file, g);
+          }
+          g.hits.push(item);
+          return item;
+        });
+        const activeIndex = locations.findIndex((loc) =>
+          loc.file === tab.path && loc.line === line + 1 && (character + 1) >= loc.col && (character + 1) <= Math.max(loc.col, loc.endCol));
+        this.goRefsPanel = {
+          source: { path: tab.path, on: tab.on ?? null, offset: sel.start, line: line + 1, col: character + 1, symbol },
+          root,
+          locations,
+          groups: [...groupMap.values()],
+          activeIndex,
+        };
+      } finally {
+        this.goRefsBusy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  openGoReference(loc, idx, cx) {
+    if (!loc?.file) return;
+    if (this.goRefsPanel) {
+      this.goRefsPanel = { ...this.goRefsPanel, activeIndex: idx };
+    }
+    this.jumpToGoLocation(loc, cx, this.goRefsPanel?.source?.on ?? null);
+    cx?.notify();
   }
 
   goBackInHistory(cx) {
@@ -2452,7 +2547,10 @@ class Workspace extends View {
         .key_context("acFileEditor")
         .when(isMarkdown(tab.path) && this.mdAltHeld, (el) => el.cursor_pointer())
         .on_size_change((box) => { this.mdEditorBox = box; })
-        .on_action("ac_workspace_escape", (_e, cx) => this.dismissGoHover(cx))
+        .on_action("ac_workspace_escape", (_e, cx) => {
+          if (this.goHoverCard) this.dismissGoHover(cx);
+          else if (this.goRefsPanel) this.dismissGoRefs(cx);
+        })
         .on_mouse_up("left", (e, cx) => {
           const jumpMod = (e.modifiers?.alt && !e.modifiers?.platform && !e.modifiers?.control)
             || (e.modifiers?.platform && !e.modifiers?.alt && !e.modifiers?.control && !e.modifiers?.shift);
@@ -2546,6 +2644,7 @@ class Workspace extends View {
       .child(tabBar)
       .when(Boolean(tab), (e) => e.child(this.diffHeader(tab, t, cx)))
       .child(body)
+      .when(Boolean(this.goRefsPanel), (e) => e.child(goRefsPanelView(this, t, cx)))
       .when(this.findOpen && Boolean(tab), (e) => e.child(findBar(this, t, cx, 69)));
   }
 

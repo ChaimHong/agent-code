@@ -117,7 +117,7 @@ vm.runInContext([
   wrap("changes-view.js", ["changesView", "stageEntries", "unstageEntries", "discardEntries"]),
   wrap("file-tree-view.js", ["fileTree"]),
   wrap("search-view.js", ["searchView", "findBar"]),
-  wrap("editor-bars.js", ["mdToolbar", "goToolbar", "conflictBar", "goHoverCardView"]),
+  wrap("editor-bars.js", ["mdToolbar", "goToolbar", "conflictBar", "goHoverCardView", "goRefsPanelView"]),
   stripModule(read("main.js")).replace(/export default class WorkspaceMod/, "globalThis.WorkspaceMod = class WorkspaceMod"),
 ].join("\n"), context, { filename: "main.js" });
 

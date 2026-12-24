@@ -1,7 +1,7 @@
 import { exec, appHome, checking } from "herdr";
 
 const BRIDGE_URL = "http://127.0.0.1:47391";
-const BRIDGE_VERSION = 2;
+const BRIDGE_VERSION = 3;
 
 export const isGoPath = (path) => /\.go$/i.test(String(path ?? ""));
 
@@ -113,6 +113,17 @@ export async function goDefinition(file, root, line, character, text = null, cx 
   try {
     const safeText = typeof text === "string" && text.length <= 65536 ? text : null;
     return await httpJson("POST", "/definition", { file, root, line, character, text: safeText }, 25);
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) };
+  }
+}
+
+export async function goReferences(file, root, line, character, text = null, cx = null, includeDeclaration = true) {
+  const up = await ensureGoplsBridge(cx);
+  if (!up) return { ok: false, error: "gopls bridge unavailable" };
+  try {
+    const safeText = typeof text === "string" && text.length <= 65536 ? text : null;
+    return await httpJson("POST", "/references", { file, root, line, character, text: safeText, includeDeclaration }, 25);
   } catch (e) {
     return { ok: false, error: String(e?.message || e) };
   }

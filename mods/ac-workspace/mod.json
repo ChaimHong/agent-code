@@ -15,6 +15,9 @@
     { "title": "Markdown: Insert Link", "command": "ac-workspace.md-link", "words": "markdown link 链接 插入" },
     { "title": "Markdown: Toggle Task Checkbox", "command": "ac-workspace.md-task", "words": "markdown task checkbox todo 待办 复选框" },
     { "title": "Markdown: Follow Link / Jump to File", "command": "ac-workspace.md-follow-link", "words": "markdown follow link jump file 跳转 打开链接" },
-    { "title": "Markdown: Toggle Outline", "command": "ac-workspace.md-outline", "words": "markdown outline 大纲 目录 侧边栏" }
+    { "title": "Markdown: Toggle Outline", "command": "ac-workspace.md-outline", "words": "markdown outline 大纲 目录 侧边栏" },
+    { "title": "Go: Go to Definition", "command": "ac-workspace.go-def", "words": "go definition goto def 跳转 定义" },
+    { "title": "Go: Find All References", "command": "ac-workspace.go-refs", "words": "go references find refs 查找 引用" },
+    { "title": "Go: Navigate Back", "command": "ac-workspace.go-back", "words": "go back history 返回 后退" }
   ]
 }

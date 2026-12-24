@@ -1,4 +1,4 @@
-import { div } from "gpui-kit";
+import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, TextView } from "gpui-base";
 import { exec, writeTextFile, settings } from "herdr";
 import { parseConflicts, conflictResolutionEdit, resolveAllConflictsText, activeConflictIndex } from "./conflicts.js";
@@ -8,6 +8,7 @@ import { nameOf, relativeTo } from "./tree.js";
 
 const zoomOf = () => Number(settings()?.zoom) || 1;
 const editorFontFamily = () => (settings().font_ligatures === false ? "Menlo" : (settings().font_family ?? "JetBrains Mono"));
+const ICON = (name) => `mods/ac-workspace/icons/${name}.svg`;
 
 /** Render the Markdown formatting and link-jump toolbar above the Markdown source editor. */
 export function mdToolbar(ws, tab, t) {
@@ -60,7 +61,8 @@ export function goToolbar(ws, tab, t) {
     .bg(t.chrome).border_b(1).border_color(t.border)
     .child(item("ws-go-back", "← Back", "Back to previous location (⌃⇧X)", !hasBack, (cx) => ws.goBackInHistory(cx)))
     .child(div().w(1).h(12).bg(t.border).mx(2))
-    .child(item("ws-go-def", ws.goBusy ? "Jumping…" : "Go to Def", "Go to Definition at cursor (F12 / ⌘Click)", ws.goBusy, (cx) => ws.goToDefinitionAtCursor(cx)))
+    .child(item("ws-go-def", ws.goBusy ? "Jumping…" : "Go to Def", "Go to Definition at cursor (F12 / ⌘Click)", ws.goBusy || ws.goRefsBusy, (cx) => ws.goToDefinitionAtCursor(cx)))
+    .child(item("ws-go-refs", ws.goRefsBusy ? "Finding…" : "Find Refs", "Find All References at cursor (⇧F12)", ws.goRefsBusy || ws.goBusy, (cx) => ws.findReferencesAtCursor(cx)))
     .child(div().flex_1())
     .child(div().text_size(10).text_color(info?.status === "error" ? t.ansi1 : t.dim).max_w(320).truncate().child(verLabel));
 }
@@ -255,4 +257,75 @@ export function goHoverCardView(ws, t, _cx) {
     })
     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
     .child(v_flex().flex_1().min_h(0).overflow_y_scrollbar().px(10).py(6).children(children));
+}
+
+/** Render the bottom Find All References panel inside the editor column. */
+export function goRefsPanelView(ws, t, _cx) {
+  const panel = ws.goRefsPanel;
+  if (!panel) return null;
+  const total = panel.locations?.length ?? 0;
+  const fileCount = panel.groups?.length ?? 0;
+  const summary = `${total} ${total === 1 ? "reference" : "references"} in ${fileCount} ${fileCount === 1 ? "file" : "files"}`;
+  const mono = editorFontFamily();
+
+  const header = h_flex().id("ws-go-refs-head").h(26).flex_none().px(10).gap(6).items_center()
+    .border_b(1).border_color(t.border)
+    .child(div().text_size(11).font_medium().text_color(t.foreground).child("References"))
+    .when(Boolean(panel.source?.symbol), (el) => el.child(
+      div().px(5).py(1).rounded(4).bg(t.raised).font_family(mono).text_size(10.5).text_color(t.accent).child(panel.source.symbol),
+    ))
+    .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(summary))
+    .child(div().id("ws-go-refs-close").size(18).flex_none().flex().items_center().justify_center().rounded(4)
+      .cursor_pointer().text_size(12).text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .tooltip("Close References (Esc)")
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => ws.dismissGoRefs(cx))
+      .child("×"));
+
+  const hitRow = (hit) => {
+    const active = panel.activeIndex === hit.index;
+    const raw = String(hit.text ?? "");
+    const lead = raw.length - raw.trimStart().length;
+    const trimmed = raw.slice(lead);
+    const s0 = Math.max(0, (hit.col - 1) - lead);
+    const e0 = (hit.endLine === hit.line && hit.endCol > hit.col)
+      ? Math.max(s0, (hit.endCol - 1) - lead)
+      : s0;
+    const runs = [];
+    if (e0 > s0 && s0 < trimmed.length) {
+      const clampedEnd = Math.min(e0, trimmed.length);
+      if (s0 > 0) runs.push(div().flex_none().child(trimmed.slice(0, s0)));
+      runs.push(div().flex_none().rounded(2).bg(t.accent + "33").text_color(t.foreground).child(trimmed.slice(s0, clampedEnd)));
+      if (clampedEnd < trimmed.length) runs.push(div().flex_none().child(trimmed.slice(clampedEnd)));
+    } else {
+      runs.push(div().flex_none().child(trimmed));
+    }
+    return h_flex().id(`ws-go-ref-${hit.index}`).h(21).flex_none().pl(24).pr(10).gap(8).items_center().cursor_pointer()
+      .when(active, (el) => el.bg(t.selected))
+      .hover((s) => s.bg(active ? t.selected : t.hover))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => ws.openGoReference(hit, hit.index, cx))
+      .child(div().w(36).flex_none().text_right().text_size(10).text_color(t.dim).child(String(hit.line)))
+      .child(h_flex().flex_1().min_w(0).overflow_hidden().font_family(mono).text_size(11)
+        .text_color(active ? t.foreground : t.muted).children(runs));
+  };
+
+  const fileGroup = (g) => {
+    const groupHead = h_flex().h(22).flex_none().px(10).gap(6).items_center()
+      .child(svg(ICON("file")).size(11).flex_none().text_color(t.dim))
+      .child(div().flex_none().text_size(11).text_color(t.foreground).tooltip(g.file).child(g.name))
+      .child(div().flex_1().min_w(0).truncate().text_size(10).text_color(t.dim).child(g.relDir))
+      .child(div().px(5).h(15).flex_none().flex().items_center().justify_center().rounded(7)
+        .bg(t.raised).text_size(9.5).text_color(t.muted).child(String(g.hits.length)));
+    return v_flex().flex_none().child(groupHead).children(g.hits.map(hitRow));
+  };
+
+  const list = v_flex().absolute().inset_0().overflow_y_scrollbar().py(2)
+    .children((panel.groups ?? []).map(fileGroup));
+
+  return v_flex().id("ws-go-refs-panel")
+    .h(ws.goRefsHeight ?? 220).flex_none().w_full().min_w(0)
+    .bg(t.chrome).border_t(1).border_color(t.border)
+    .child(header)
+    .child(v_flex().flex_1().min_h(0).relative().child(list));
 }
