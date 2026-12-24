@@ -206,7 +206,7 @@ export function readDiff(text) {
 // draws in the foreground, which is also what an unknown language gets.
 const KEYWORDS = {
   js: "await async break case catch class const continue debugger default delete do else export extends finally for from function if import in instanceof let new of return static switch this throw try typeof var void while with yield interface type enum implements readonly declare namespace as satisfies abstract public private protected get set",
-  go: "break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var nil true false iota make new len cap append panic recover",
+  go: "break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var bool byte complex64 complex128 error float32 float64 int int8 int16 int32 int64 rune string uint uint8 uint16 uint32 uint64 uintptr any comparable",
   rust: "as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while",
   python: "and as assert async await break class continue def del elif else except False finally for from global if import in is lambda None nonlocal not or pass raise return True try while with yield self",
   c: "auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while bool true false NULL nullptr class public private protected virtual override namespace template typename using new delete try catch throw",
@@ -228,6 +228,36 @@ const FAMILY = {
 };
 // The words, as sets, made once: a diff of a big file asks for the same family thousands of times.
 const WORDS = Object.fromEntries(Object.entries(KEYWORDS).map(([name, words]) => [name, new Set(words.split(" "))]));
+const BOOLEANS = {
+  js: new Set(["true", "false"]),
+  go: new Set(["true", "false"]),
+  rust: new Set(["true", "false"]),
+  python: new Set(["True", "False"]),
+  c: new Set(["true", "false"]),
+  java: new Set(["true", "false"]),
+  kotlin: new Set(["true", "false"]),
+  ruby: new Set(["true", "false"]),
+  php: new Set(["true", "false"]),
+  sql: new Set(["true", "false"]),
+  lua: new Set(["true", "false"]),
+  sh: new Set(["true", "false"]),
+  yaml: new Set(["true", "false", "yes", "no", "on", "off"]),
+};
+const CONSTANTS = {
+  js: new Set(["null", "undefined", "NaN", "Infinity"]),
+  go: new Set(["nil", "iota"]),
+  python: new Set(["None"]),
+  c: new Set(["NULL", "nullptr"]),
+  java: new Set(["null"]),
+  kotlin: new Set(["null"]),
+  ruby: new Set(["nil"]),
+  php: new Set(["null"]),
+  sql: new Set(["null"]),
+  lua: new Set(["nil"]),
+  yaml: new Set(["null"]),
+};
+const BUILTIN_TYPES = {};
+const REGEX_PRE_WORDS = new Set(["return", "throw", "case", "in", "of", "typeof", "void", "delete", "await", "yield", "else", "do"]);
 // How a family opens a comment: `#`, `--`, or the C pair `//` and `/*`.
 const HASH_COMMENT = new Set(["python", "ruby", "sh", "yaml"]);
 const DASH_COMMENT = new Set(["sql", "lua"]);
@@ -243,31 +273,93 @@ export function familyOf(path) {
 }
 
 /** One line as spans: `{ kind, text }`, kind one of keyword, string, comment, number,
- *  function, type, operator, punctuation. Anything else (a name, a space) has no kind and
- *  draws in the row's own text color, so the diff's backgrounds still read as a diff.
+ *  function, type, variable, boolean, constant, operator, punctuation.
  *
- *  A row is tokenized on its own, so a block comment or a template literal that spans rows
- *  colors only where it opens: a false positive that keeps the list cheap enough to do for
- *  every row on screen and needs no state carried between rows. */
-export function tokenize(text, family) {
+ *  Pass `state = { inComment: false }` across lines of a whole file to keep multi-line
+ *  block comments colored consistently; single-row callers (diffs) omit it. */
+export function tokenize(text, family, state = null) {
   if (!family || !WORDS[family]) return [{ kind: null, text }];
-  const words = WORDS[family], hash = HASH_COMMENT.has(family), dash = DASH_COMMENT.has(family), out = [];
+  const words = WORDS[family], bools = BOOLEANS[family], consts = CONSTANTS[family], builtinTypes = BUILTIN_TYPES[family];
+  const hash = HASH_COMMENT.has(family), dash = DASH_COMMENT.has(family), out = [];
   let i = 0;
-  const push = (kind, slice) => { if (slice) out.push({ kind, text: slice }); };
+  let prevToken = null;
+  const push = (kind, slice) => {
+    if (!slice) return;
+    out.push({ kind, text: slice });
+    if (kind !== null) prevToken = { kind, text: slice };
+  };
+  if (state?.inBacktick && (family === "go" || family === "js")) {
+    let j = 0, closed = false;
+    while (j < text.length) {
+      if (family === "js" && text[j] === "\\") { j += 2; continue; }
+      if (text[j] === "`") { j++; closed = true; break; }
+      j++;
+    }
+    push("string", text.slice(0, j));
+    if (!closed) return out;
+    state.inBacktick = false;
+    i = j;
+  }
+  if (state?.inComment && !hash && !dash) {
+    const closeAt = text.indexOf("*/", i);
+    if (closeAt < 0) { push("comment", text.slice(i)); return out; }
+    push("comment", text.slice(i, closeAt + 2));
+    state.inComment = false;
+    i = closeAt + 2;
+  }
   while (i < text.length) {
     const ch = text[i], at = text.slice(i);
-    // Comments: `#` in the shells and the hashed formats, `//` and `/* */` in the rest.
-    const opensComment = hash ? ch === "#"
+    // Block comments (`/* ... */`): close on the same line when present, else carry state across lines.
+    if (!hash && !dash && ch === "/" && text[i + 1] === "*") {
+      const closeAt = text.indexOf("*/", i + 2);
+      if (closeAt < 0) {
+        if (state) state.inComment = true;
+        push("comment", at);
+        break;
+      }
+      push("comment", text.slice(i, closeAt + 2));
+      i = closeAt + 2;
+      continue;
+    }
+    // Line comments: `#` in the shells and the hashed formats, `--` in sql/lua, `//` in the rest.
+    const opensLineComment = hash ? ch === "#"
       : dash ? ch === "-" && text[i + 1] === "-"
-      : ch === "/" && (text[i + 1] === "/" || text[i + 1] === "*");
-    if (opensComment) { push("comment", at); break; }
+      : ch === "/" && text[i + 1] === "/";
+    if (opensLineComment) { push("comment", at); break; }
+    // JS/TS regex literals (`/pattern/flags`) after an operator, opening punctuation, or prefix keyword.
+    if (family === "js" && ch === "/") {
+      const canRegex = !prevToken
+        || prevToken.kind === "operator"
+        || (prevToken.kind === "punctuation" && prevToken.text !== ")" && prevToken.text !== "]")
+        || (prevToken.kind === "keyword" && REGEX_PRE_WORDS.has(prevToken.text));
+      if (canRegex) {
+        let j = i + 1, inClass = false, closed = false;
+        while (j < text.length) {
+          const c = text[j];
+          if (c === "\\") { j += 2; continue; }
+          if (c === "[") { inClass = true; j++; continue; }
+          if (c === "]" && inClass) { inClass = false; j++; continue; }
+          if (c === "/" && !inClass) { j++; closed = true; break; }
+          j++;
+        }
+        if (closed && j > i + 1) {
+          while (j < text.length && /[dgimsuvy]/.test(text[j])) j++;
+          push("string", text.slice(i, j));
+          i = j;
+          continue;
+        }
+      }
+    }
     // Strings: the quote, the escapes inside it, and its end on this row or at its end.
     if (ch === '"' || ch === "'" || ch === "`") {
-      let j = i + 1;
+      let j = i + 1, closed = false;
       while (j < text.length) {
-        if (text[j] === "\\") { j += 2; continue; }
-        if (text[j] === ch) { j++; break; }
+        if (!(family === "go" && ch === "`") && text[j] === "\\") { j += 2; continue; }
+        if (text[j] === ch) { j++; closed = true; break; }
         j++;
+      }
+      if (!closed && ch === "`" && state && (family === "go" || family === "js")) {
+        state.inBacktick = true;
       }
       push("string", text.slice(i, j)); i = j;
       continue;
@@ -277,7 +369,7 @@ export function tokenize(text, family) {
       let j = i + 1;
       while (j < text.length && /[0-9a-zA-Z_.]/.test(text[j])) j++;
       const slice = text.slice(i, j);
-      push(NUMERAL.test(slice) ? "number" : null, slice); i = j;
+      push(NUMERAL.test(slice) ? "number" : "variable", slice); i = j;
       continue;
     }
     if (/[A-Za-z_$@]/.test(ch)) {
@@ -288,10 +380,24 @@ export function tokenize(text, family) {
       if (ch === "@" || ch === "$") start = i + 1;
       const word = text.slice(start, j);
       const after = text.slice(j).replace(/^\s+/, "");
-      const kind = words.has(word) ? "keyword"
-        : after[0] === "(" ? "function"
-        : /^[A-Z][a-z]/.test(word) || /^[A-Z]{2,}/.test(word) ? "type"
-        : null;
+      const afterDot = prevToken?.kind === "operator" && prevToken.text === ".";
+      const isCall = after[0] === "(" || (after[0] === "[" && /^\[[^\]\n]+\]\s*\(/.test(after));
+      const goTypeName = family === "go" && !isCall && (
+        (prevToken?.kind === "keyword" && prevToken.text === "type")
+        || (prevToken?.kind === "operator" && prevToken.text === "*")
+        || (prevToken?.kind === "punctuation" && prevToken.text === "]")
+        || (afterDot && /^[A-Z]/.test(word))
+        || (prevToken?.kind === "variable" && !afterDot && /^[A-Za-z_][A-Za-z0-9_.]*$/.test(word) && (after === "" || after.startsWith("//") || after.startsWith("/*")))
+      );
+      const kind = bools?.has(word) ? "boolean"
+        : consts?.has(word) ? "constant"
+        : words.has(word) ? "keyword"
+        : isCall ? "function"
+        : goTypeName ? null
+        : (!afterDot && builtinTypes?.has(word)) ? "type"
+        : /^[A-Z][A-Z0-9_]+$/.test(word) ? "constant"
+        : (!afterDot && family !== "js" && family !== "go" && /^[A-Z][a-z]/.test(word)) ? "type"
+        : "variable";
       if (start > i) push(null, text.slice(i, start));
       push(kind, word); i = j;
       continue;

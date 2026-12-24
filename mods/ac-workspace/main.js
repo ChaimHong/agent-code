@@ -5,7 +5,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Editor, EditorState, TextView, Scrollbar, ScrollHandle, VirtualListScrollHandle, v_virtual_list } from "gpui-base";
 import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, notify, run, focused, nextCommand, checking, props, shared, setShared, openOverlay, spaces, appHome, home } from "herdr";
-import { location, placeKey, shouldReloadTab, shouldReloadDiffTab, changedPaths, gitError, needsEditor, emacsEdit, familyOf } from "./model.js";
+import { location, placeKey, shouldReloadTab, shouldReloadDiffTab, changedPaths, gitError, needsEditor, emacsEdit, familyOf, isMarkdownPath, markdownRow, tokenize } from "./model.js";
 import { markdownEnterEdit, parseMarkdownOutline, parseMarkdownLinkAt, resolveMarkdownTarget, linkifyMarkdownBareUrls } from "./markdown.js";
 import { isGoPath, offsetToLineCol, lineColToOffset, warmupGopls, goDefinition, goReferences, goHover } from "./gopls.js";
 import { STORE, readBuckets, loadBucket, saveBucket, tabOrder, nextPinPlace } from "./store.js";
@@ -2226,11 +2226,23 @@ class Workspace extends View {
     const raw = String(text ?? "").split("\n");
     const lines = new Array(raw.length);
     const lineStarts = new Array(raw.length);
+    const md = isMarkdownPath(tab.path);
+    const family = md ? null : familyOf(tab.path);
+    const commentState = family ? { inComment: false, inBacktick: false } : null;
+    let inFence = null;
     let at = 0;
     for (let i = 0; i < raw.length; i++) {
       const t = raw[i];
       lineStarts[i] = at;
-      lines[i] = { text: t, start: at, end: at + t.length, tokens: null };
+      let tokens = null;
+      if (md) {
+        const res = markdownRow(t, inFence);
+        tokens = res.spans;
+        inFence = res.inFence;
+      } else if (family) {
+        tokens = tokenize(t, family, commentState);
+      }
+      lines[i] = { text: t, start: at, end: at + t.length, tokens };
       at += t.length + 1;
     }
     this.findLinesCache = { key: tab.key, text, lines, lineStarts };
@@ -2445,6 +2457,7 @@ class Workspace extends View {
     }
     const shift = this.findHShift ?? 0;
     const clipW = Math.max(200, Math.round(this.editorWidth ?? 600));
+    const rowH = Math.max(DIFF_ROW, Math.round(size * 1.42));
     const armScroll = (_box, cx) => {
       if (this.findPendingScroll === null) return;
       const idx = this.findPendingScroll;
@@ -2452,14 +2465,14 @@ class Workspace extends View {
       this.findScroll.scroll_to_item(idx, "center");
       cx.notify();
     };
-    return div().flex_1().min_w(0).min_h(0).relative().overflow_hidden()
+    return div().flex_1().min_w(0).min_h(0).relative().overflow_hidden().p(4)
       .bg(t.background).font_family(editorFontFamily()).text_size(size).text_color(t.foreground).cursor_text()
       .on_size_change((box, cx) => this.measureEditor(box, cx))
       .on_mouse_down("left", (e, cx) => {
         if (!e.local_position) return;
         cx.stop_propagation();
         const offY = Math.abs(this.findScroll.offset()?.y ?? 0);
-        const rowIdx = Math.max(0, Math.min(lines.length - 1, Math.floor((e.local_position.y / zoomOf() + offY) / DIFF_ROW)));
+        const rowIdx = Math.max(0, Math.min(lines.length - 1, Math.floor((e.local_position.y / zoomOf() + offY) / rowH)));
         const line = lines[rowIdx];
         const hits = byLine.get(rowIdx);
         const actHit = hits?.find((h) => h.active);
@@ -2481,14 +2494,14 @@ class Workspace extends View {
         const next = Math.max(0, Math.round((this.findHShift ?? 0) - d));
         if (next !== this.findHShift) { this.findHShift = next; cx.notify(); }
       })
-      .child(v_virtual_list(`ws-file-find-${tab.key}`, lines.length, DIFF_ROW, (i) => String(i),
+      .child(v_virtual_list(`ws-file-find-${tab.key}`, lines.length, rowH, (i) => String(i),
         (range) => lines.slice(range.start, range.end).map((line, offset) => {
           const i = range.start + offset;
           const hits = byLine.get(i);
           const actHit = hits?.find((h) => h.active);
           const selRange = actHit ? { from: actHit.start, to: actHit.end } : null;
           const matchRanges = hits ? hits.filter((h) => !h.active) : null;
-          return h_flex().w(clipW).h(DIFF_ROW).flex_none().gap(8).overflow_hidden()
+          return h_flex().w(clipW).h(rowH).flex_none().gap(8).overflow_hidden()
             .when(i === activeLineIdx, (e) => e.bg(t.accent + "14"))
             .child(div().w(gw).flex_none().text_right().text_color(i === activeLineIdx ? t.foreground : t.dim).child(String(i + 1)))
             .child(div().flex_none().ml(-shift).child(codeSpans(this, line, family, t, selRange, matchRanges)));

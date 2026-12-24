@@ -127,9 +127,15 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
   assert.strictEqual(m.familyOf("Makefile"), null);
   assert.strictEqual(m.familyOf("x.png"), null);
   assert.deepStrictEqual(m.tokenize("let x", null), [{ kind: null, text: "let x" }]);
-  const go = m.tokenize("func (t *Tx) Run() { return nil }", "go");
-  assert.deepStrictEqual(go.filter((s) => s.kind === "keyword").map((s) => s.text), ["func", "return", "nil"]);
+  const go = m.tokenize("func (t *Tx) Run(n int) error { return nil }", "go");
+  assert.deepStrictEqual(go.filter((s) => s.kind === "keyword").map((s) => s.text), ["func", "int", "error", "return"]);
+  assert.strictEqual(go.find((s) => s.text === "nil").kind, "constant");
   assert.strictEqual(go.find((s) => s.kind === "function").text, "Run");
+  const goCall = m.tokenize("s.Port = len(items) + toInt[int8](record[0])", "go");
+  assert.strictEqual(goCall.find((s) => s.text === "Port").kind, null);
+  assert.strictEqual(goCall.find((s) => s.text === "len").kind, "function");
+  assert.strictEqual(goCall.find((s) => s.text === "toInt").kind, "function");
+  assert.strictEqual(goCall.find((s) => s.text === "int8").kind, "keyword");
   // Every span, joined back, is the line it came from: nothing is dropped or reordered.
   for (const line of ['a := "b" + 12 // c', "  x\ty  ", "/* z */ (q)", "CONST_NAME, mixed3", "s = 'it" + "\\'" + "s'"])
     for (const family of ["go", "js", "python", "sql"])
@@ -137,6 +143,20 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
   assert.strictEqual(m.tokenize("x # tail", "python").at(-1).kind, "comment");
   assert.strictEqual(m.tokenize("x -- tail", "sql").at(-1).kind, "comment");
   assert.strictEqual(m.tokenize('x = "unclosed', "js").at(-1).kind, "string");
+  const js = m.tokenize("const ok = true ? node : null;", "js");
+  assert.strictEqual(js.find((s) => s.text === "true").kind, "boolean");
+  assert.strictEqual(js.find((s) => s.text === "null").kind, "constant");
+  assert.strictEqual(js.find((s) => s.text === "node").kind, "variable");
+  const jsBlock = m.tokenize("/* a */ let x = 1;", "js");
+  assert.strictEqual(jsBlock[0].kind, "comment");
+  assert.strictEqual(jsBlock.find((s) => s.text === "let").kind, "keyword");
+  const jsRe = m.tokenize("s.replace(/a\\/b/gi, '');", "js");
+  assert.strictEqual(jsRe.find((s) => s.text === "/a\\/b/gi").kind, "string");
+  const cState = { inComment: false };
+  assert.strictEqual(m.tokenize("/* open", "js", cState).at(-1).kind, "comment");
+  assert.strictEqual(cState.inComment, true);
+  assert.strictEqual(m.tokenize("still comment */ let y = 2;", "js", cState)[0].kind, "comment");
+  assert.strictEqual(cState.inComment, false);
 
   // Git's words without its hints.
   assert.strictEqual(m.gitError({ code: 1, stdout: "", stderr: "hint: no\nfatal: bad\n" }), "fatal: bad");
