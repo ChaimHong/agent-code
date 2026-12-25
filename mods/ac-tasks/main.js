@@ -110,7 +110,7 @@ export default class Tasks extends View {
           else if (this.hovered === hoverId) this.hovered = null;
           cx.notify();
         })
-        .when(Boolean(task.logPath), (el) => el.on_click(() => run("ac-workspace.open", { path: task.logPath })))
+        .when(Boolean(task.logPath), (el) => el.on_click(() => run(`ac-workspace.open:${task.logPath}`)))
         .when(Boolean(task.detail), (el) => el.tooltip(task.detail))
         .child(svg("mods/workspace-chrome/server.svg").size(15).flex_none().text_color(t.muted))
         .child(div().flex_1().min_w(0).truncate().text_color(st === "done" ? t.muted : t.foreground).child(task.title))
