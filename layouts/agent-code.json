@@ -1,6 +1,16 @@
 {
   "id": "root",
   "type": "row",
+  "floating": [
+    {
+      "id": "coding-buddy",
+      "content": {
+        "mod": "ac-buddy"
+      },
+      "edge": "bottom",
+      "align": "end"
+    }
+  ],
   "children": [
     {
       "id": "sidebar",

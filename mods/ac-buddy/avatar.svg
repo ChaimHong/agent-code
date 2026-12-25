@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <radialGradient id="bgGrad" cx="35%" cy="28%" r="75%">
+      <stop offset="0%" stop-color="#1e293b"/>
+      <stop offset="65%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#090d16"/>
+    </radialGradient>
+    <radialGradient id="furGrad" cx="38%" cy="30%" r="68%">
+      <stop offset="0%" stop-color="#fbbf24"/>
+      <stop offset="55%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#b45309"/>
+    </radialGradient>
+    <radialGradient id="earGrad" cx="40%" cy="25%" r="75%">
+      <stop offset="0%" stop-color="#fb923c"/>
+      <stop offset="60%" stop-color="#ea580c"/>
+      <stop offset="100%" stop-color="#9a3412"/>
+    </radialGradient>
+    <radialGradient id="muzzleGrad" cx="50%" cy="35%" r="65%">
+      <stop offset="0%" stop-color="#fffbeb"/>
+      <stop offset="70%" stop-color="#fef3c7"/>
+      <stop offset="100%" stop-color="#fde68a"/>
+    </radialGradient>
+    <linearGradient id="hoodieGrad" x1="25%" y1="0%" x2="75%" y2="100%">
+      <stop offset="0%" stop-color="#334155"/>
+      <stop offset="55%" stop-color="#1e293b"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="glassGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f172a" stop-opacity="0.95"/>
+      <stop offset="50%" stop-color="#082f49" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#020617" stop-opacity="0.98"/>
+    </linearGradient>
+    <radialGradient id="eyeGlow" cx="40%" cy="35%" r="60%">
+      <stop offset="0%" stop-color="#e0f2fe"/>
+      <stop offset="45%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#0284c7"/>
+    </radialGradient>
+    <filter id="softShadow" x="-15%" y="-15%" width="130%" height="135%">
+      <feDropShadow dx="0" dy="4" stdDeviation="3.5" flood-color="#000000" flood-opacity="0.55"/>
+    </filter>
+    <filter id="neonGlow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="0" stdDeviation="2.5" flood-color="#22d3ee" flood-opacity="0.7"/>
+    </filter>
+  </defs>
+
+  <!-- 3D Rounded Badge -->
+  <rect width="128" height="128" rx="34" fill="url(#bgGrad)"/>
+  <rect x="2" y="2" width="124" height="124" rx="32" stroke="#38bdf8" stroke-opacity="0.22" stroke-width="1.5"/>
+  <ellipse cx="64" cy="24" rx="40" ry="12" fill="#ffffff" fill-opacity="0.06"/>
+
+  <!-- Hoodie 3D -->
+  <g filter="url(#softShadow)">
+    <path d="M22 122 C25 91, 41 83, 64 83 C87 83, 103 91, 106 122 Z" fill="url(#hoodieGrad)"/>
+    <path d="M39 122 C41 99, 51 92, 64 92 C77 92, 87 99, 89 122 Z" fill="#0b1120"/>
+    <path d="M52 93 L50 112" stroke="#22d3ee" stroke-width="2.6" stroke-linecap="round" filter="url(#neonGlow)"/>
+    <path d="M76 93 L78 112" stroke="#22d3ee" stroke-width="2.6" stroke-linecap="round" filter="url(#neonGlow)"/>
+  </g>
+
+  <!-- 3D Ears -->
+  <g filter="url(#softShadow)">
+    <path d="M30 54 L25 19 L53 37 Z" fill="url(#earGrad)"/>
+    <path d="M33 48 L30 26 L47 38 Z" fill="#fed7aa"/>
+    <path d="M98 54 L103 19 L75 37 Z" fill="url(#earGrad)"/>
+    <path d="M95 48 L98 26 L81 38 Z" fill="#fed7aa"/>
+  </g>
+
+  <!-- 3D Headset + Antenna -->
+  <path d="M26 60 C26 34, 102 34, 102 60" stroke="#475569" stroke-width="5.5" stroke-linecap="round"/>
+  <path d="M28 58 C28 36, 100 36, 100 58" stroke="#94a3b8" stroke-opacity="0.35" stroke-width="1.5" stroke-linecap="round"/>
+  <rect x="20" y="53" width="10" height="21" rx="5" fill="#1e293b" stroke="#22d3ee" stroke-width="1.6"/>
+  <rect x="98" y="53" width="10" height="21" rx="5" fill="#1e293b" stroke="#22d3ee" stroke-width="1.6"/>
+  <line x1="103" y1="53" x2="108" y2="36" stroke="#22d3ee" stroke-width="2.2" stroke-linecap="round"/>
+  <circle cx="108" cy="34" r="3.8" fill="#22d3ee" filter="url(#neonGlow)"/>
+
+  <!-- 3D Head Sphere -->
+  <g filter="url(#softShadow)">
+    <ellipse cx="64" cy="64" rx="35" ry="30.5" fill="url(#furGrad)"/>
+    <!-- Rim highlight on top of head -->
+    <ellipse cx="64" cy="40" rx="20" ry="5" fill="#fef3c7" fill-opacity="0.28"/>
+    <!-- Cheek tufts -->
+    <path d="M29 66 L23 72 L33 74 Z" fill="#d97706"/>
+    <path d="M99 66 L105 72 L95 74 Z" fill="#d97706"/>
+    <!-- 3D Muzzle -->
+    <path d="M33 67 C33 58, 46 61.5, 64 61.5 C82 61.5, 95 58, 95 67 C95 84, 81 92.5, 64 92.5 C47 92.5, 33 84, 33 67 Z" fill="url(#muzzleGrad)"/>
+    <path d="M59 35 L64 46 L69 35 Z" fill="#fde68a" fill-opacity="0.65"/>
+  </g>
+
+  <!-- 3D Smart Glasses Frame -->
+  <g filter="url(#neonGlow)">
+    <rect x="33" y="50" width="27" height="18" rx="6" fill="url(#glassGrad)" stroke="#22d3ee" stroke-width="2.4"/>
+    <rect x="68" y="50" width="27" height="18" rx="6" fill="url(#glassGrad)" stroke="#22d3ee" stroke-width="2.4"/>
+    <line x1="60" y1="58" x2="68" y2="58" stroke="#22d3ee" stroke-width="2.4"/>
+  </g>
+
+  <!-- EXPRESSION_EYES -->
+  
+          <circle cx="46.5" cy="59" r="4.2" fill="url(#eyeGlow)"/>
+          <circle cx="48" cy="57.4" r="1.4" fill="#ffffff"/>
+          <circle cx="81.5" cy="59" r="4.2" fill="url(#eyeGlow)"/>
+          <circle cx="83" cy="57.4" r="1.4" fill="#ffffff"/>
+        
+
+  <!-- Glossy lens reflection -->
+  <path d="M37 53 L47 53 L41 65 L36 65 Z" fill="#ffffff" fill-opacity="0.14"/>
+  <path d="M72 53 L82 53 L76 65 L71 65 Z" fill="#ffffff" fill-opacity="0.14"/>
+
+  <!-- Nose & Mouth -->
+  <polygon points="60,72 68,72 64,77" fill="#0f172a"/>
+  <ellipse cx="63" cy="73.2" rx="1.5" ry="0.7" fill="#94a3b8" fill-opacity="0.6"/>
+  <path d="M56 80 Q60 84.5 64 79.5 Q68 84.5 72 80" stroke="#1e293b" stroke-width="2.4" stroke-linecap="round" fill="none"/>
+  <ellipse cx="40" cy="74.5" rx="5" ry="2.8" fill="#fb7185" fill-opacity="0.5"/><ellipse cx="88" cy="74.5" rx="5" ry="2.8" fill="#fb7185" fill-opacity="0.5"/>
+</svg>

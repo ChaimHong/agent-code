@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Collect today's session counts, token usage, and Herdr telemetry."""
+
+import datetime
+import glob
+import json
+import os
+import sqlite3
+import sys
+
+
+def parse_local_date(ts_str):
+    if not ts_str or not isinstance(ts_str, str):
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return dt.date().isoformat()
+        return dt.astimezone().date().isoformat()
+    except Exception:
+        return ts_str[:10] if len(ts_str) >= 10 else None
+
+
+def collect_pi(today):
+    sessions = 0
+    t_in = 0
+    t_out = 0
+    t_cache = 0
+    t_total = 0
+    cost = 0.0
+    for path in glob.glob(os.path.expanduser("~/.pi/agent/sessions/*/*.jsonl")):
+        try:
+            if datetime.date.fromtimestamp(os.stat(path).st_mtime).isoformat() != today:
+                continue
+        except OSError:
+            continue
+        active_today = False
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if today not in line and '"usage"' not in line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    if parse_local_date(obj.get("timestamp")) != today:
+                        continue
+                    active_today = True
+                    usage = (obj.get("message") or {}).get("usage")
+                    if isinstance(usage, dict):
+                        u_in = usage.get("input") or 0
+                        u_out = usage.get("output") or 0
+                        u_cache = (usage.get("cacheRead") or 0) + (usage.get("cacheWrite") or 0)
+                        u_tot = usage.get("totalTokens") or (u_in + u_out + u_cache)
+                        t_in += u_in
+                        t_out += u_out
+                        t_cache += u_cache
+                        t_total += u_tot
+                        c = usage.get("cost")
+                        if isinstance(c, dict):
+                            cost += c.get("total") or 0.0
+        except OSError:
+            continue
+        if active_today:
+            sessions += 1
+    return {
+        "sessions": sessions,
+        "input": t_in,
+        "output": t_out,
+        "cache": t_cache,
+        "total": t_total,
+        "cost": cost,
+    }
+
+
+def collect_claude(today):
+    sessions = 0
+    t_in = 0
+    t_out = 0
+    t_cache = 0
+    for path in glob.glob(os.path.expanduser("~/.claude/projects/*/*.jsonl")):
+        try:
+            if datetime.date.fromtimestamp(os.stat(path).st_mtime).isoformat() != today:
+                continue
+        except OSError:
+            continue
+        active_today = False
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    ts = obj.get("timestamp")
+                    if ts and parse_local_date(ts) != today:
+                        continue
+                    if ts:
+                        active_today = True
+                    usage = (obj.get("message") or {}).get("usage")
+                    if isinstance(usage, dict) and (not ts or parse_local_date(ts) == today):
+                        active_today = True
+                        t_in += usage.get("input_tokens") or 0
+                        t_out += usage.get("output_tokens") or 0
+                        t_cache += (usage.get("cache_read_input_tokens") or 0) + (
+                            usage.get("cache_creation_input_tokens") or 0
+                        )
+        except OSError:
+            continue
+        if active_today:
+            sessions += 1
+    return {
+        "sessions": sessions,
+        "input": t_in,
+        "output": t_out,
+        "cache": t_cache,
+        "total": t_in + t_out + t_cache,
+    }
+
+
+def collect_codex(today):
+    sessions = 0
+    y, m, d = today.split("-")
+    pattern = os.path.expanduser(f"~/.codex/sessions/{y}/{m}/{d}/*.jsonl")
+    for path in glob.glob(pattern):
+        try:
+            if os.path.getsize(path) > 0:
+                sessions += 1
+        except OSError:
+            continue
+    return {"sessions": sessions}
+
+
+def collect_agy(today):
+    db_path = os.path.expanduser("~/.gemini/antigravity-cli/conversation_summaries.db")
+    if not os.path.exists(db_path):
+        return {"sessions": 0, "steps": 0}
+    sessions = 0
+    steps = 0
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+        cur = con.cursor()
+        # Fetch recent rows modified within the last 2 days and filter accurately in local timezone
+        since = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
+        rows = cur.execute(
+            "SELECT last_modified_time, step_count FROM conversation_summaries WHERE last_modified_time >= ?",
+            (since,),
+        ).fetchall()
+        con.close()
+        for ts, sc in rows:
+            if not ts:
+                continue
+            try:
+                norm = str(ts).replace(" ", "T")
+                dt = datetime.datetime.fromisoformat(norm)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=datetime.timezone.utc)
+                if dt.astimezone().date().isoformat() == today:
+                    sessions += 1
+                    steps += sc or 0
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return {"sessions": sessions, "steps": steps}
+
+
+def collect_telemetry(app_home, today):
+    path = os.path.join(app_home, "telemetry", "today.json")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if data.get("day") == today:
+            return {
+                "open_secs": data.get("open_secs") or 0,
+                "foreground_secs": data.get("foreground_secs") or 0,
+                "startups": data.get("startups") or 0,
+            }
+    except Exception:
+        pass
+    return {"open_secs": 0, "foreground_secs": 0, "startups": 0}
+
+
+def main():
+    app_home = sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser("~/.config/herdr-app")
+    today = datetime.date.today().isoformat()
+    pi = collect_pi(today)
+    claude = collect_claude(today)
+    codex = collect_codex(today)
+    agy = collect_agy(today)
+    tel = collect_telemetry(app_home, today)
+
+    total_sessions = pi["sessions"] + claude["sessions"] + codex["sessions"] + agy["sessions"]
+    total_tokens = pi["total"] + claude["total"]
+    total_in = pi["input"] + claude["input"]
+    total_out = pi["output"] + claude["output"]
+    total_cache = pi["cache"] + claude["cache"]
+
+    out = {
+        "day": today,
+        "sessions": {
+            "total": total_sessions,
+            "pi": pi["sessions"],
+            "agy": agy["sessions"],
+            "agy_steps": agy["steps"],
+            "claude": claude["sessions"],
+            "codex": codex["sessions"],
+        },
+        "tokens": {
+            "total": total_tokens,
+            "input": total_in,
+            "output": total_out,
+            "cache": total_cache,
+            "cost": round(pi["cost"], 4),
+        },
+        "telemetry": tel,
+    }
+    print(json.dumps(out))
+
+
+if __name__ == "__main__":
+    main()
