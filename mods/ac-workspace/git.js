@@ -6,7 +6,7 @@ import { findArgs, symlinkFindArgs, parseFound, insideAnyRoot, unsearched, isRep
 
 // Reads write nothing under .git (no index refresh or lock, no fsmonitor cookie),
 // so a folder watch never wakes for the workspace's own reads.
-export const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
+export const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false", "-c", "core.quotePath=false"];
 // v2, not v1: a rename is one record with its own "2 XY ... path\0origPath" shape (v1 -z
 // gives "R  new\0old\0", a bare second field), and v2 names the rename score. Without
 // --no-renames Git pairs a moved or renamed file, which is what VS Code's R row shows.
