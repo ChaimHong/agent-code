@@ -7,12 +7,12 @@ import { v_flex, h_flex, InputState, Input, Editor, EditorState, TextView, Scrol
 import { exec, readTextFile, writeTextFile, watchFolder, theme, settings, notify, run, focused, nextCommand, checking, props, shared, setShared, openOverlay, spaces, appHome, home } from "herdr";
 import { location, placeKey, shouldReloadTab, shouldReloadDiffTab, shouldCloseDiffTab, changedPaths, gitError, needsEditor, emacsEdit, familyOf, isMarkdownPath, markdownRow, tokenize } from "./model.js";
 import { markdownEnterEdit, parseMarkdownOutline, parseMarkdownLinkAt, resolveMarkdownTarget, linkifyMarkdownBareUrls } from "./markdown.js";
-import { isGoPath, offsetToLineCol, lineColToOffset, warmupGopls, goDefinition, goReferences, goHover } from "./gopls.js";
+import { isGoPath, offsetToLineCol, lineColToOffset, warmupGopls, goDefinition, goImplementation, goReferences, goHover } from "./gopls.js";
 import { STORE, readBuckets, loadBucket, saveBucket, tabOrder, nextPinPlace } from "./store.js";
 import * as git from "./git.js";
 import { syncOf, ignoredRepositoriesFromSettings, isRepoIgnored } from "./graph/repos.js";
 import { listFolder, joinPath, nameOf, dirOf, ancestorsOf, relativeTo } from "./tree.js";
-import { FileName, FileMenu, TabMenu, tabMenuItems } from "./file-overlays.js";
+import { FileName, FileMenu, TabMenu, tabMenuItems, EditorMenu, editorMenuItems, menuHeight } from "./file-overlays.js";
 import { RepoPicker } from "./repo-picker.js";
 import { removeEntry } from "./file-actions.js";
 import { Graph, graphHooks, KEYS } from "./graph/graph.js";
@@ -183,6 +183,7 @@ class Workspace extends View {
     this.goNavHistory = [];
     this.goToolchains = new Map();
     this.goBusy = false;
+    this.goImplBusy = false;
     this.goRefsBusy = false;
     this.goRefsPanel = null;
     this.goRefsHeight = 220;
@@ -304,6 +305,7 @@ class Workspace extends View {
         else if (what === "md-task") this.runMarkdownFormat((txt, r) => toggleTaskCheckbox(txt, r), cx);
         else if (what === "md-follow-link") this.followLinkAtCursor(cx);
         else if (what === "go-def") this.goToDefinitionAtCursor(cx);
+        else if (what === "go-impl") this.goToImplementationAtCursor(cx);
         else if (what === "go-refs") this.findReferencesAtCursor(cx);
         else if (what === "go-refs-close") this.dismissGoRefs(cx);
         else if (what === "go-back") this.goBackInHistory(cx);
@@ -1499,6 +1501,80 @@ class Workspace extends View {
     cx?.notify();
   }
 
+  buildGoResultsPanel(kind, rawLocations, tab, root, text, sel, line, character) {
+    const symbolMatch = text.slice(0, sel.start).match(/[A-Za-z0-9_]+$/);
+    const symbolTail = text.slice(sel.start).match(/^[A-Za-z0-9_]+/);
+    const symbol = ((symbolMatch?.[0] ?? "") + (symbolTail?.[0] ?? "")) || null;
+    const groupMap = new Map();
+    const locations = rawLocations.map((loc, index) => {
+      const item = { ...loc, index };
+      let g = groupMap.get(loc.file);
+      if (!g) {
+        const relFile = relativeTo(root, loc.file);
+        const relDir = dirOf(relFile);
+        g = {
+          file: loc.file,
+          name: nameOf(loc.file),
+          relDir: relDir === "." || relDir === loc.file ? "" : relDir,
+          hits: [],
+        };
+        groupMap.set(loc.file, g);
+      }
+      g.hits.push(item);
+      return item;
+    });
+    const activeIndex = locations.findIndex((loc) =>
+      loc.file === tab.path && loc.line === line + 1 && (character + 1) >= loc.col && (character + 1) <= Math.max(loc.col, loc.endCol));
+    return {
+      kind,
+      source: { path: tab.path, on: tab.on ?? null, offset: sel.start, line: line + 1, col: character + 1, symbol },
+      root,
+      locations,
+      groups: [...groupMap.values()],
+      activeIndex,
+    };
+  }
+
+  goToImplementationAtCursor(cx, { silent = false } = {}) {
+    const tab = this.tab();
+    if (!tab || tab.kind !== "file" || !tab.state || tab.on || !isGoPath(tab.path)) return;
+    this.goHoverCard = null;
+    const text = tab.state.value() ?? "";
+    const sel = tab.state.selected_range();
+    if (!sel) return;
+    const { line, character } = offsetToLineCol(text, sel.start);
+    const root = this.filesRoot || this.root || dirOf(tab.path);
+    this.goImplBusy = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await goImplementation(tab.path, root, line, character, tab.dirty ? text : null, cx);
+        if (res?.toolchain) {
+          this.goToolchains.set(tab.path, { status: "ready", ...res.toolchain });
+        }
+        if (!res?.ok) {
+          if (!silent) notify({ title: "Go to Implementation failed", body: res?.error || "gopls error", level: "warn" });
+          return;
+        }
+        const rawLocations = Array.isArray(res.locations) ? res.locations : [];
+        if (!rawLocations.length) {
+          this.goRefsPanel = null;
+          if (!silent) notify({ title: "No implementation found", body: `${nameOf(tab.path)}:${line + 1}:${character + 1}`, level: "info" });
+          return;
+        }
+        if (rawLocations.length === 1) {
+          this.goRefsPanel = null;
+          this.jumpToGoLocation(rawLocations[0], cx, tab.on ?? null);
+          return;
+        }
+        this.goRefsPanel = this.buildGoResultsPanel("implementations", rawLocations, tab, root, text, sel, line, character);
+      } finally {
+        this.goImplBusy = false;
+        cx.notify();
+      }
+    });
+  }
+
   findReferencesAtCursor(cx, { silent = false } = {}) {
     const tab = this.tab();
     if (!tab || tab.kind !== "file" || !tab.state || tab.on || !isGoPath(tab.path)) return;
@@ -1508,9 +1584,6 @@ class Workspace extends View {
     if (!sel) return;
     const { line, character } = offsetToLineCol(text, sel.start);
     const root = this.filesRoot || this.root || dirOf(tab.path);
-    const symbolMatch = text.slice(0, sel.start).match(/[A-Za-z0-9_]+$/);
-    const symbolTail = text.slice(sel.start).match(/^[A-Za-z0-9_]+/);
-    const symbol = ((symbolMatch?.[0] ?? "") + (symbolTail?.[0] ?? "")) || null;
     this.goRefsBusy = true;
     cx.notify();
     cx.spawn(async (cx) => {
@@ -1529,33 +1602,7 @@ class Workspace extends View {
           if (!silent) notify({ title: "No references found", body: `${nameOf(tab.path)}:${line + 1}:${character + 1}`, level: "info" });
           return;
         }
-        const groupMap = new Map();
-        const locations = rawLocations.map((loc, index) => {
-          const item = { ...loc, index };
-          let g = groupMap.get(loc.file);
-          if (!g) {
-            const relFile = relativeTo(root, loc.file);
-            const relDir = dirOf(relFile);
-            g = {
-              file: loc.file,
-              name: nameOf(loc.file),
-              relDir: relDir === "." || relDir === loc.file ? "" : relDir,
-              hits: [],
-            };
-            groupMap.set(loc.file, g);
-          }
-          g.hits.push(item);
-          return item;
-        });
-        const activeIndex = locations.findIndex((loc) =>
-          loc.file === tab.path && loc.line === line + 1 && (character + 1) >= loc.col && (character + 1) <= Math.max(loc.col, loc.endCol));
-        this.goRefsPanel = {
-          source: { path: tab.path, on: tab.on ?? null, offset: sel.start, line: line + 1, col: character + 1, symbol },
-          root,
-          locations,
-          groups: [...groupMap.values()],
-          activeIndex,
-        };
+        this.goRefsPanel = this.buildGoResultsPanel("references", rawLocations, tab, root, text, sel, line, character);
       } finally {
         this.goRefsBusy = false;
         cx.notify();
@@ -2582,6 +2629,24 @@ class Workspace extends View {
             cx.timer.after(10, (cx) => this.followLinkAtCursor(cx, { silent: true }));
           }
         })
+        .on_mouse_up("right", (_e, cx) => {
+          this.dismissGoHover(cx);
+          const sel = tab.state?.selected_range?.();
+          if (sel && sel.start === sel.end) {
+            this.goCursorTrack = { key: `${tab.path}:${sel.start}`, offset: sel.start, at: Date.now(), triggered: true };
+          }
+          const isGo = !tab.on && isGoPath(tab.path);
+          const isMd = isMarkdown(tab.path);
+          const opts = { isGo, isMd, hasBack: this.goNavHistory.length > 0 };
+          const items = editorMenuItems(opts);
+          if (!items.length) return;
+          cx.stop_propagation();
+          openOverlay({
+            mod: "ac-workspace", kind: "popup", at: "pointer", width: 235,
+            height: menuHeight(items),
+            props: { role: "editor-menu", editor: opts, space: spaceId() },
+          });
+        })
         .child(Editor.new(tab.state).font_family(editorFontFamily()).text_size(size).size_full())
         .when(Boolean(this.goHoverCard) && tab.path === this.goHoverCard?.path, (el) => el.child(goHoverCardView(this, t, cx)));
     if (!(this.findOpen && this.findMatches.length > 0)) {
@@ -2778,6 +2843,7 @@ export default class WorkspaceMod extends View {
     if (role === "file-name") { this.role = new FileName(); this.role.init(cx); return; }
     if (role === "file-menu") { this.role = new FileMenu(); this.role.init(cx); return; }
     if (role === "tab-menu") { this.role = new TabMenu(); this.role.init(cx); return; }
+    if (role === "editor-menu") { this.role = new EditorMenu(); this.role.init(cx); return; }
     if (role === "repo-picker") { this.role = new RepoPicker(); this.role.init(cx); return; }
     // The graph's own overlays (its menus, the dialogs its actions ask, its update window and
     // its settings).

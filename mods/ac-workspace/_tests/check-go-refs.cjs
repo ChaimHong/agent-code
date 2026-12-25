@@ -191,6 +191,12 @@ vm.runInContext([
   `const lineColToOffset = (text, l, c, el, ec) => ({ start: 94, end: 99 });`,
   `const warmupGopls = async () => ({ ok: true });`,
   `const goDefinition = async () => ({ ok: true, locations: [] });`,
+  `let mockImplLocations = [`,
+  `  { file: "/repo/impl_a.go", line: 10, col: 6, endLine: 10, endCol: 14, text: "func (a *ImplA) Run() {}" },`,
+  `  { file: "/repo/main.go", line: 6, col: 6, endLine: 6, endCol: 11, text: "func helper() {" },`,
+  `];`,
+  `const goImplementation = async () => ({ ok: true, locations: mockImplLocations, toolchain: { goVersion: "go1.24.1", goplsSource: "gvm" } });`,
+  `globalThis.setMockImplLocations = (locs) => { mockImplLocations = locs; };`,
   `const goReferences = async () => (${JSON.stringify(mockRefsResponse)});`,
   `const goHover = async () => ({ ok: true, markdown: "" });`,
   stripModule(read("main.js")).replace(/\bclass WorkspaceMod\b/, "globalThis.WorkspaceMod = class WorkspaceMod"),
@@ -250,5 +256,25 @@ vm.runInContext([
   closeBtn.handlers.on_click({}, cx);
   assert.equal(ws.goRefsPanel, null, "close button should dismiss goRefsPanel");
 
-  console.log("ok: go references toolbar, panel, jump, and close");
+  // Trigger Go to Implementation with multiple implementations -> opens Implementations panel
+  const implBtn = find(tree1, "ws-go-impl");
+  assert.ok(implBtn, "Go toolbar should render Go to Impl button");
+  assert.equal(flatText(implBtn), "Go to Impl");
+  await implBtn.handlers.on_click({}, cx);
+  assert.ok(ws.goRefsPanel, "goRefsPanel should be populated for multiple implementations");
+  assert.equal(ws.goRefsPanel.kind, "implementations");
+  assert.equal(ws.goRefsPanel.locations.length, 2);
+  const tree3 = mod.render(cx);
+  assert.ok(flatText(find(tree3, "ws-go-refs-head")).includes("2 implementations in 2 files"));
+
+  // Trigger Go to Implementation with single implementation -> jumps directly
+  context.setMockImplLocations([
+    { file: "/repo/main.go", line: 6, col: 6, endLine: 6, endCol: 11, text: "func helper() {" },
+  ]);
+  tab.state.set_selected_range({ start: 40, end: 40 });
+  await mod.workspace.goToImplementationAtCursor(cx);
+  assert.equal(ws.goRefsPanel, null, "single implementation should jump directly without panel");
+  assert.deepEqual(tab.state.selected_range(), { start: 94, end: 99 });
+
+  console.log("ok: go references & implementation toolbar, panel, jump, and close");
 })();

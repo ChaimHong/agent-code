@@ -17,6 +17,7 @@
     { "title": "Markdown: Follow Link / Jump to File", "command": "ac-workspace.md-follow-link", "words": "markdown follow link jump file 跳转 打开链接" },
     { "title": "Markdown: Toggle Outline", "command": "ac-workspace.md-outline", "words": "markdown outline 大纲 目录 侧边栏" },
     { "title": "Go: Go to Definition", "command": "ac-workspace.go-def", "words": "go definition goto def 跳转 定义" },
+    { "title": "Go: Go to Implementation", "command": "ac-workspace.go-impl", "words": "go implementation goto impl interface 跳转 实现" },
     { "title": "Go: Find All References", "command": "ac-workspace.go-refs", "words": "go references find refs 查找 引用" },
     { "title": "Go: Navigate Back", "command": "ac-workspace.go-back", "words": "go back history 返回 后退" }
   ]

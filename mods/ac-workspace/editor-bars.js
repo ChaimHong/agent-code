@@ -61,8 +61,9 @@ export function goToolbar(ws, tab, t) {
     .bg(t.chrome).border_b(1).border_color(t.border)
     .child(item("ws-go-back", "← Back", "Back to previous location (⌃⇧X)", !hasBack, (cx) => ws.goBackInHistory(cx)))
     .child(div().w(1).h(12).bg(t.border).mx(2))
-    .child(item("ws-go-def", ws.goBusy ? "Jumping…" : "Go to Def", "Go to Definition at cursor (F12 / ⌘Click)", ws.goBusy || ws.goRefsBusy, (cx) => ws.goToDefinitionAtCursor(cx)))
-    .child(item("ws-go-refs", ws.goRefsBusy ? "Finding…" : "Find Refs", "Find All References at cursor (⇧F12)", ws.goRefsBusy || ws.goBusy, (cx) => ws.findReferencesAtCursor(cx)))
+    .child(item("ws-go-def", ws.goBusy ? "Jumping…" : "Go to Def", "Go to Definition at cursor (F12 / ⌘Click)", ws.goBusy || ws.goRefsBusy || ws.goImplBusy, (cx) => ws.goToDefinitionAtCursor(cx)))
+    .child(item("ws-go-impl", ws.goImplBusy ? "Finding…" : "Go to Impl", "Go to Implementation at cursor (⌘F12)", ws.goImplBusy || ws.goBusy || ws.goRefsBusy, (cx) => ws.goToImplementationAtCursor(cx)))
+    .child(item("ws-go-refs", ws.goRefsBusy ? "Finding…" : "Find Refs", "Find All References at cursor (⇧F12)", ws.goRefsBusy || ws.goBusy || ws.goImplBusy, (cx) => ws.findReferencesAtCursor(cx)))
     .child(div().flex_1())
     .child(div().text_size(10).text_color(info?.status === "error" ? t.ansi1 : t.dim).max_w(320).truncate().child(verLabel));
 }
@@ -259,25 +260,30 @@ export function goHoverCardView(ws, t, _cx) {
     .child(v_flex().flex_1().min_h(0).overflow_y_scrollbar().px(10).py(6).children(children));
 }
 
-/** Render the bottom Find All References panel inside the editor column. */
+/** Render the bottom Find All References / Implementations panel inside the editor column. */
 export function goRefsPanelView(ws, t, _cx) {
   const panel = ws.goRefsPanel;
   if (!panel) return null;
   const total = panel.locations?.length ?? 0;
   const fileCount = panel.groups?.length ?? 0;
-  const summary = `${total} ${total === 1 ? "reference" : "references"} in ${fileCount} ${fileCount === 1 ? "file" : "files"}`;
+  const isImpl = panel.kind === "implementations";
+  const title = isImpl ? "Implementations" : "References";
+  const unit = isImpl
+    ? (total === 1 ? "implementation" : "implementations")
+    : (total === 1 ? "reference" : "references");
+  const summary = `${total} ${unit} in ${fileCount} ${fileCount === 1 ? "file" : "files"}`;
   const mono = editorFontFamily();
 
   const header = h_flex().id("ws-go-refs-head").h(26).flex_none().px(10).gap(6).items_center()
     .border_b(1).border_color(t.border)
-    .child(div().text_size(11).font_medium().text_color(t.foreground).child("References"))
+    .child(div().text_size(11).font_medium().text_color(t.foreground).child(title))
     .when(Boolean(panel.source?.symbol), (el) => el.child(
       div().px(5).py(1).rounded(4).bg(t.raised).font_family(mono).text_size(10.5).text_color(t.accent).child(panel.source.symbol),
     ))
     .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(summary))
     .child(div().id("ws-go-refs-close").size(18).flex_none().flex().items_center().justify_center().rounded(4)
       .cursor_pointer().text_size(12).text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
-      .tooltip("Close References (Esc)")
+      .tooltip(`Close ${title} (Esc)`)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click((_e, cx) => ws.dismissGoRefs(cx))
       .child("×"));

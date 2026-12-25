@@ -15,7 +15,7 @@ const PORT = Number(process.env.HERDR_GOPLS_BRIDGE_PORT || 47391);
 const HOME = os.homedir();
 const GVM_ROOT = process.env.GVM_ROOT || path.join(HOME, ".gvm");
 const MAX_SERVERS = 6;
-const BRIDGE_VERSION = 3;
+const BRIDGE_VERSION = 4;
 
 function parseSemver(raw) {
   const s = String(raw || "").trim().replace(/^go/, "");
@@ -403,6 +403,46 @@ class GoplsClient {
     return raw.length > 240 ? raw.slice(0, 240) + "…" : raw;
   }
 
+  mapLocationsWithSnippets(list) {
+    this._snippetCache = new Map();
+    try {
+      const mapped = list
+        .filter((item) => item?.targetUri || item?.uri)
+        .map((item) => {
+          const targetUri = item.targetUri || item.uri;
+          const range = item.targetSelectionRange || item.targetRange || item.range;
+          const file = fileURLToPath(targetUri);
+          const startLine = range?.start?.line ?? 0;
+          const startCol = range?.start?.character ?? 0;
+          const endLine = range?.end?.line ?? startLine;
+          const endCol = range?.end?.character ?? startCol;
+          return {
+            file,
+            line: startLine + 1,
+            col: startCol + 1,
+            endLine: endLine + 1,
+            endCol: endCol + 1,
+            text: this.readLineSnippet(targetUri, file, startLine),
+          };
+        });
+      mapped.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.col - b.col);
+      return mapped;
+    } finally {
+      this._snippetCache = null;
+    }
+  }
+
+  async implementation(filePath, line, character, textOverride = null) {
+    await this.ensureReady();
+    const uri = this.syncDocument(filePath, textOverride);
+    const res = await this.request("textDocument/implementation", {
+      textDocument: { uri },
+      position: { line, character },
+    });
+    const list = !res ? [] : Array.isArray(res) ? res : [res];
+    return this.mapLocationsWithSnippets(list);
+  }
+
   async references(filePath, line, character, textOverride = null, includeDeclaration = true) {
     await this.ensureReady();
     const uri = this.syncDocument(filePath, textOverride);
@@ -412,30 +452,7 @@ class GoplsClient {
       context: { includeDeclaration },
     });
     const list = !res ? [] : Array.isArray(res) ? res : [];
-    this._snippetCache = new Map();
-    try {
-      const mapped = list
-        .filter((item) => item?.uri)
-        .map((item) => {
-          const file = fileURLToPath(item.uri);
-          const startLine = item.range?.start?.line ?? 0;
-          const startCol = item.range?.start?.character ?? 0;
-          const endLine = item.range?.end?.line ?? startLine;
-          const endCol = item.range?.end?.character ?? startCol;
-          return {
-            file,
-            line: startLine + 1,
-            col: startCol + 1,
-            endLine: endLine + 1,
-            endCol: endCol + 1,
-            text: this.readLineSnippet(item.uri, file, startLine),
-          };
-        });
-      mapped.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.col - b.col);
-      return mapped;
-    } finally {
-      this._snippetCache = null;
-    }
+    return this.mapLocationsWithSnippets(list);
   }
 
   async hover(filePath, line, character, textOverride = null) {
@@ -551,6 +568,21 @@ const httpServer = http.createServer(async (req, res) => {
       }
       const client = getServer(body.file, body.root);
       const locations = await client.definition(
+        body.file,
+        body.line,
+        body.character,
+        typeof body.text === "string" ? body.text : null,
+      );
+      return sendJson(res, 200, { ok: true, locations, toolchain: client.toolchain });
+    }
+
+    if (req.method === "POST" && url.pathname === "/implementation") {
+      const body = await readJson(req);
+      if (!body.file || typeof body.line !== "number" || typeof body.character !== "number") {
+        return sendJson(res, 400, { ok: false, error: "file, line, character required" });
+      }
+      const client = getServer(body.file, body.root);
+      const locations = await client.implementation(
         body.file,
         body.line,
         body.character,

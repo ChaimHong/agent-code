@@ -291,3 +291,73 @@ export class TabMenu {
           .child(div().flex_1().min_w(0).truncate().child(it.label))));
   }
 }
+
+// Editor context menu for common code/link navigation actions.
+export function editorMenuItems(opts = {}) {
+  const list = [];
+  if (opts.isGo) {
+    list.push(
+      { id: "go-def", label: "Go to Definition", key: "F12", cmd: "ac-workspace.go-def" },
+      { id: "go-impl", label: "Go to Implementation", key: "⌘F12", cmd: "ac-workspace.go-impl" },
+      { id: "go-refs", label: "Find All References", key: "⇧F12", cmd: "ac-workspace.go-refs" },
+    );
+    if (opts.hasBack) {
+      list.push(
+        { sep: true },
+        { id: "go-back", label: "Navigate Back", key: "⌃⇧X", cmd: "ac-workspace.go-back" },
+      );
+    }
+  } else if (opts.isMd) {
+    list.push(
+      { id: "md-follow-link", label: "Follow Link", key: "F12", cmd: "ac-workspace.md-follow-link" },
+      { id: "md-toggle", label: "Toggle Preview / Source", key: "⌘⇧V", cmd: "ac-workspace.md-toggle" },
+    );
+  }
+  return list;
+}
+
+export class EditorMenu {
+  init(cx) {
+    this.items = editorMenuItems(props()?.editor);
+    this.at = -1;
+    this.handle = cx.focus_handle();
+    this.handle.focus();
+  }
+
+  choose(i) {
+    const it = this.items[i], p = props() ?? {};
+    if (!it || it.sep || !it.cmd) return;
+    closeOverlay(p.overlay);
+    run(it.cmd);
+  }
+
+  move(step) {
+    const n = this.items.length;
+    for (let k = 1; k <= n; k++) {
+      const i = (this.at + step * k + n * 2) % n;
+      if (!this.items[i].sep) { this.at = i; return; }
+    }
+  }
+
+  render(cx) {
+    const t = theme();
+    return v_flex().id("ws-editor-menu").track_focus(this.handle).w_full().min_h(0).p(5)
+      .bg(t.popover).text_size(12.8)
+      .on_key_down((e, cx) => {
+        if (e.key === "down") this.move(1);
+        else if (e.key === "up") this.move(-1);
+        else if (e.key === "enter") this.choose(this.at);
+        else if (e.key === "escape") closeOverlay(props().overlay);
+        else return;
+        cx.stop_propagation(); cx.notify();
+      })
+      .children(this.items.map((it, i) => it.sep
+        ? div().mx(7).my(4).h(1).flex_none().bg(t.border)
+        : h_flex().id(`wsem-${i}`).h(30).flex_none().px(8).gap(9).rounded(7).items_center().cursor_pointer()
+          .text_color(t.foreground)
+          .when(i === this.at, (el) => el.bg(t.selected)).hover((s) => s.bg(t.hover))
+          .on_click(() => this.choose(i))
+          .child(div().flex_1().min_w(0).truncate().child(it.label))
+          .when(Boolean(it.key), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(it.key)))));
+  }
+}
