@@ -1,0 +1,16 @@
+{
+  "place": "none",
+  "title": "Tasks",
+  "palette": [
+    {
+      "title": "Tasks: Clear Finished",
+      "command": "ac-tasks.clear-tasks",
+      "words": "tasks clear clean finished 清理 任务 消息 已完成"
+    },
+    {
+      "title": "Tasks: Clear All",
+      "command": "ac-tasks.clear-all-tasks",
+      "words": "tasks clear clean all 清理 全部 任务 消息"
+    }
+  ]
+}
