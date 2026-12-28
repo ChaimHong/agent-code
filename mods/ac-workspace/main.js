@@ -315,7 +315,22 @@ class Workspace extends View {
           this.keep();
           cx.notify();
         }
-        else if (what === "open") { if (arg) this.openFile(arg, cx); }
+        else if (what === "open") {
+          if (arg) {
+            let path = arg, jump = null;
+            if (arg.startsWith("{")) {
+              try {
+                const v = JSON.parse(arg);
+                if (v?.path) {
+                  path = v.path;
+                  if (v.line) jump = { line: v.line, ...(v.column ? { col: v.column } : {}) };
+                }
+              } catch {}
+            }
+            if (this.view === "search" || this.view === "services") this.show("files", cx);
+            this.openFile(path, cx, this.place().on, jump);
+          }
+        }
         // A file under a commit in the history, opened as a diff tab in the editor.
         else if (what === "diff") { try { this.openDiff(JSON.parse(arg), cx); } catch { /* a malformed press */ } }
         else if (what === "fileevent") { try { this.fileEvent(JSON.parse(arg), cx); } catch { /* a malformed press */ } }

@@ -2,6 +2,12 @@
   "place": "none",
   "title": "Workspace",
   "focusable": true,
+  "link_handlers": [
+    {
+      "kind": "file",
+      "pattern": "(?i)\\.(md|markdown|txt|json|jsonc|ya?ml|toml|ini|conf|cfg|env|js|jsx|mjs|cjs|ts|tsx|go|py|rs|rb|lua|java|kt|swift|c|cpp|h|hpp|cs|sh|bash|zsh|fish|sql|css|scss|less|html|htm|xml|svg|vue|svelte|graphql|proto|dockerfile|makefile|gitignore)$"
+    }
+  ],
   "palette": [
     { "title": "Reload File from Disk", "command": "ac-workspace.reload", "words": "reload 重载 刷新 磁盘 disk refresh file 撤回" },
     { "title": "Overwrite File on Disk", "command": "ac-workspace.overwrite", "words": "overwrite 覆盖 写入 overwrite disk save" },

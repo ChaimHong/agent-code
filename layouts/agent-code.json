@@ -198,5 +198,8 @@
     12,
     16
   ],
+  "link_handlers": [
+    "ac-workspace"
+  ],
   "title": "Agent Code"
 }
