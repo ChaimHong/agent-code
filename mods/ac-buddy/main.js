@@ -292,12 +292,17 @@ export default class CodingBuddy extends View {
                 : t.foreground;
 
     if (!this.expanded) {
+      const costLine =
+        tokens.cost > 0 ? `估算费用: $${Number(tokens.cost).toFixed(2)}` : null;
       const tip = [
         `今日会话: ${sessions.total} (pi ${sessions.pi} / agy ${sessions.agy || 0} / claude ${sessions.claude} / codex ${sessions.codex})`,
         `今日 Token: ${fmtTokens(tokens.total)} (In ${fmtTokens(tokens.input)} / Out ${fmtTokens(tokens.output)} / Cache ${fmtTokens(tokens.cache)})`,
+        costLine,
         `Herdr: ${spCount} spaces · ${termCount} terminals · ${ag.working}/${ag.total} agents working`,
         `点头像不同部位可互动 · 点文字展开详情 · 可全窗口拖动`,
-      ].join("\n");
+      ]
+        .filter(Boolean)
+        .join("\n");
 
       return h_flex()
         .id("ac-buddy-compact")
@@ -438,9 +443,15 @@ export default class CodingBuddy extends View {
               t.muted,
             ),
           )
-          .when(tokens.cost > 0, (el) =>
-            el.child(this.metricRow(t, "估算费用 (pi)", `$${Number(tokens.cost).toFixed(2)}`, t.muted)),
-          ),
+          .when(tokens.cost > 0, (el) => {
+            const parts = [];
+            if (tokens.cost_pi > 0) parts.push(`pi $${Number(tokens.cost_pi).toFixed(2)}`);
+            if (tokens.cost_agy > 0) parts.push(`agy $${Number(tokens.cost_agy).toFixed(2)}`);
+            const detail = parts.length > 0 ? ` (${parts.join(" / ")})` : "";
+            return el.child(
+              this.metricRow(t, "估算费用", `$${Number(tokens.cost).toFixed(2)}${detail}`, t.muted),
+            );
+          }),
       )
       .child(div().h(1).bg(t.border))
       .child(
