@@ -16,19 +16,16 @@ const REACT_MS = 3500;
 
 const REACTIONS = {
   happy: {
-    img: "mods/ac-buddy/avatar-happy.png",
-    frames: ["(≧◡≦) ♡ 好舒服", "✨ 摸头灵感 +1", "🌟 状态极佳~"],
-    tooltip: "头顶：摸头互动",
+    img: "mods/ac-buddy/dino-happy.png",
+    frames: ["🦖 起飞跳跃!", "✨ 摸头 +1", "🌟 状态极佳~"],
   },
   scan: {
-    img: "mods/ac-buddy/avatar-scan.png",
-    frames: ["(⌐■_■) 雷达全开", "🔍 扫描会话中...", "⚡ 已刷新数据"],
-    tooltip: "眼镜：扫描并刷新状态",
+    img: "mods/ac-buddy/dino-crash.png",
+    frames: ["🦖 哎呀! 刷新中", "(⊙_⊙) 扫描会话", "⚡ 数据已同步"],
   },
-  shy: {
-    img: "mods/ac-buddy/avatar-shy.png",
-    frames: ["(⁄•⁄ω⁄•⁄) 别捏脸", "(>_<) 掉 Token 啦", "💢 哼~ 再戳生气了"],
-    tooltip: "脸颊：戳戳捏脸",
+  turbo: {
+    img: "mods/ac-buddy/dino-body.png",
+    frames: ["💨 涡轮加速跑!", "⚡ 冲刺模式!", "🔥 狂飙中~"],
   },
 };
 
@@ -125,12 +122,12 @@ export default class CodingBuddy extends View {
       return REACTIONS[this.reaction].frames;
     }
     if (mood === "blocked") {
-      return ["(⊙_⊙;) 等你确认", "(•́_•̀)? 卡住了~", "(!•̀ᴗ•́) 快来看看"];
+      return ["🦖 遇到仙人掌!", "(•́_•̀)? 等你确认", "(!•̀ᴗ•́) 快来看看"];
     }
     if (mood === "working") {
-      return ["(•̀ᴗ•́)و 敲码中", "⚡ 狂飙 Token", "(ง •̀_•́)ง 冲!", "✨ 思考中..."];
+      return ["🦖 狂奔敲码中", "⚡ 狂飙 Token", "💨 冲刺中..."];
     }
-    return ["(˘ω˘) ☕ 摸鱼中", "(˘ᴗ˘) ♪ 听歌中", "(•‿•) ✧ 待命中", "(￣▽￣)~* 巡逻"];
+    return ["🦖 悠闲慢跑中", "(˘ω˘) ♪ 巡逻中", "🌵 躲避 Bug 中"];
   }
 
   hitZone(id, topPx, heightPx, tooltip, onHit) {
@@ -150,6 +147,17 @@ export default class CodingBuddy extends View {
       });
   }
 
+  dinoLeg(leftPx, fromTop, toTop, periodMs) {
+    return div()
+      .absolute()
+      .left(leftPx)
+      .w(4)
+      .h(6)
+      .loop("top", { from: fromTop, to: toTop, period: periodMs, easing: "linear" })
+      .child(div().w(2.5).h(5).bg("#e2e8f0"))
+      .child(div().w(4).h(1.5).bg("#e2e8f0"));
+  }
+
   avatarBadge(t, mood) {
     const dot =
       mood === "working"
@@ -158,14 +166,24 @@ export default class CodingBuddy extends View {
           ? div().size(8).rounded(4).bg(t.blocked).loop("opacity", { from: 0.35, to: 1, period: 700 })
           : div().size(8).rounded(4).bg(t.done ?? "#22d3ee");
 
-    const imgPath = (this.reaction && REACTIONS[this.reaction]?.img) || "mods/ac-buddy/avatar.png";
+    const imgPath = (this.reaction && REACTIONS[this.reaction]?.img) || "mods/ac-buddy/dino-body.png";
+    const strideMs =
+      this.reaction === "turbo"
+        ? 150
+        : this.reaction === "happy"
+          ? 200
+          : mood === "working"
+            ? 220
+            : mood === "blocked"
+              ? 650
+              : 340;
     const borderCol =
       this.reaction === "happy"
         ? "#fbbf24"
         : this.reaction === "scan"
           ? "#22d3ee"
-          : this.reaction === "shy"
-            ? "#fb7185"
+          : this.reaction === "turbo"
+            ? "#34d399"
             : mood === "blocked"
               ? t.blocked
               : mood === "working"
@@ -176,29 +194,51 @@ export default class CodingBuddy extends View {
       .relative()
       .size(44)
       .flex_none()
-      .loop("top", { from: 1.5, to: -2, period: 1200 })
+      .rounded(12)
+      .bg("#0f172a")
+      .border(1.5)
+      .border_color(borderCol)
       .child(
-        image(imgPath)
-          .size(44)
-          .rounded(12)
-          .border(1.5)
-          .border_color(borderCol),
+        div()
+          .relative()
+          .size(42)
+          .loop("top", {
+            from: this.reaction === "happy" ? -4 : 0.5,
+            to: this.reaction === "happy" ? 0 : -2,
+            period: strideMs,
+            easing: "ease-in-out",
+          })
+          .child(image(imgPath).size(42)),
       )
-      .child(this.hitZone("ac-buddy-hit-head", 0, 15, "摸摸头 / 耳朵", (cx) => this.react("happy", cx)))
-      .child(this.hitZone("ac-buddy-hit-eyes", 15, 12, "点眼镜：赛博扫描 & 刷新", (cx) => this.react("scan", cx)))
-      .child(this.hitZone("ac-buddy-hit-cheek", 27, 10, "捏捏脸 / 戳鼻子", (cx) => this.react("shy", cx)))
+      .child(this.dinoLeg(17, 30.5, 27.5, strideMs))
+      .child(this.dinoLeg(22, 27.5, 30.5, strideMs))
+      .child(div().absolute().left(4).top(37).w(36).h(1).bg("#475569"))
       .child(
-        this.hitZone("ac-buddy-hit-chest", 37, 7, "展开 / 收起状态面板", (cx) => {
-          this.expanded = !this.expanded;
-          if (this.expanded) this.refresh(cx);
-          cx.notify();
-        }),
+        div()
+          .absolute()
+          .top(38.5)
+          .w(3)
+          .h(1.5)
+          .bg("#64748b")
+          .loop("left", { from: 35, to: 5, period: strideMs * 2.5, easing: "linear" }),
       )
       .child(
         div()
           .absolute()
-          .right(-2)
-          .bottom(-2)
+          .top(39.5)
+          .w(2)
+          .h(1.5)
+          .bg("#475569")
+          .loop("left", { from: 24, to: 4, period: strideMs * 2.1, easing: "linear" }),
+      )
+      .child(this.hitZone("ac-buddy-hit-head", 0, 15, "点小恐龙脑袋：跳跃开心", (cx) => this.react("happy", cx)))
+      .child(this.hitZone("ac-buddy-hit-eyes", 15, 11, "点眼睛：惊讶 & 刷新状态", (cx) => this.react("scan", cx)))
+      .child(this.hitZone("ac-buddy-hit-legs", 26, 18, "点小腿/尾巴：涡轮加速跑", (cx) => this.react("turbo", cx)))
+      .child(
+        div()
+          .absolute()
+          .right(-3)
+          .bottom(-3)
           .size(14)
           .rounded(7)
           .bg(t.chrome)
@@ -243,8 +283,8 @@ export default class CodingBuddy extends View {
         ? "#fbbf24"
         : this.reaction === "scan"
           ? "#22d3ee"
-          : this.reaction === "shy"
-            ? "#fb7185"
+          : this.reaction === "turbo"
+            ? "#34d399"
             : ag.mood === "blocked"
               ? t.blocked
               : ag.mood === "working"
