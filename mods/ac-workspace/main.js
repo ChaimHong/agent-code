@@ -888,16 +888,19 @@ class Workspace extends View {
     const on = used.on, map = this.map;
     cx.spawn(async (cx) => {
       try {
-        // Files reads the focused folder's repository; Source control reads the picked one,
-        // which falls back to that same repository when nothing is picked.
+        // Files reads the focused folder's repository, falling back to the focused folder
+        // itself when outside any Git repository (e.g. a multi-repo workspace root).
+        // Source control reads the picked repository, or that same repository when unpicked.
         const folderRoot = await git.repository(p.cwd, on);
         if (map !== this.map || placeKey(this.repoPlace()) !== key) return;
-        this.filesRoot = folderRoot;
+        const filesRoot = folderRoot || p.cwd;
+        this.filesRoot = filesRoot;
         if (this.pendingReveal) {
           const pending = this.pendingReveal;
           this.pendingReveal = null;
-          if (folderRoot && this.view === "files") this.reveal(pending, cx);
+          if (filesRoot && this.view === "files") this.reveal(pending, cx);
         }
+        if (map === this.map && this.view === "files" && filesRoot) this.loadFolder(filesRoot, map, cx);
         const root = this.picked ? this.picked.cwd : folderRoot;
         this.root = root;
         if (!root) { this.error = "Select a repository below, or focus a terminal in one."; this.changes = []; this.inProgressOp = null; this.ready = true; return; }
@@ -913,7 +916,6 @@ class Workspace extends View {
         this.pruneDiffTabs(root, on ?? null, read.files, cx);
         if (moved.length) this.reloadChangedTabs(cx, moved, on ?? null);
         this.ready = true;
-        if (map === this.map && this.view === "files" && folderRoot) this.loadFolder(folderRoot, map, cx);
       } catch (e) {
         if (map === this.map) { this.error = String(e?.message ?? e); this.ready = true; }
       } finally {
