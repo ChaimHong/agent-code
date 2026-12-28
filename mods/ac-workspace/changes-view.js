@@ -1,7 +1,7 @@
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, Input, Scrollbar } from "gpui-base";
 import { exec, notify, settings, shared, setShared, openOverlay, pickFolder, knownAgents } from "herdr";
-import { gitError, stepCommitHistory } from "./model.js";
+import { COMMIT_HISTORY_STORE, gitError, placeKey, readCommitHistoryMap, recordCommitMessage, stepCommitHistory } from "./model.js";
 import * as git from "./git.js";
 import { REMOTES, parseRemotes, webUrl } from "./graph/repos.js";
 import { READ, menuFor, menuHeight } from "./graph/gitgraph.js";
@@ -19,18 +19,36 @@ function statusColor(status, t) {
     : status === "R" || status === "C" ? t.accent : t.blocked;
 }
 
+function commitRepoKey(ws) {
+  const p = typeof ws.repoPlace === "function" ? ws.repoPlace() : { cwd: ws.root ?? null, on: null };
+  return placeKey(p);
+}
+
+function loadCommitHistoryMap() {
+  try { return readCommitHistoryMap(localStorage.getItem(COMMIT_HISTORY_STORE)); }
+  catch { return {}; }
+}
+
 function commitHistoryMessages(ws) {
-  if (ws.graph?.root && ws.root && ws.graph.root !== ws.root) return [];
-  return (ws.graph?.base ?? []).map((c) => c.subject).filter(Boolean);
+  if (!ws.root) return [];
+  return loadCommitHistoryMap()[commitRepoKey(ws)] ?? [];
+}
+
+function saveCommittedMessage(root, on, message) {
+  const key = placeKey({ cwd: root, on: on ?? null });
+  const map = loadCommitHistoryMap();
+  map[key] = recordCommitMessage(map[key], message);
+  try { localStorage.setItem(COMMIT_HISTORY_STORE, JSON.stringify(map)); } catch {}
 }
 
 function stepCommitHistoryCmd(ws, direction, cx) {
-  if (ws.commitHistory.root !== ws.root) {
-    ws.commitHistory = { index: -1, draft: "", root: ws.root, applied: null };
+  const key = commitRepoKey(ws);
+  if (ws.commitHistory.root !== key) {
+    ws.commitHistory = { index: -1, draft: "", root: key, applied: null };
   }
   const next = stepCommitHistory(ws.commitHistory, direction, commitHistoryMessages(ws), ws.commitInput.value());
   if (!next) return false;
-  ws.commitHistory = { index: next.index, draft: next.draft, root: ws.root, applied: next.text };
+  ws.commitHistory = { index: next.index, draft: next.draft, root: key, applied: next.text };
   ws.commitInputProgrammatic = true;
   try {
     ws.commitInput.set_value(next.text);
@@ -59,9 +77,10 @@ export async function commit(ws, cx) {
       }
       const r = await exec("git", ["commit", "-m", message], { cwd: root, on });
       if (r.code !== 0) throw new Error(gitError(r));
+      saveCommittedMessage(root, on, message);
       ws.commitInputProgrammatic = true;
       try { ws.commitInput.set_value(""); } finally { ws.commitInputProgrammatic = false; }
-      ws.commitHistory = { index: -1, draft: "", root: ws.root, applied: null };
+      ws.commitHistory = { index: -1, draft: "", root: commitRepoKey(ws), applied: null };
       notify({ title: "Committed", body: message, level: "success", timeout: 2500 });
       const remaining = staged
         ? (ws.changes ?? []).filter((f) => f.worktreeStatus).map((f) => ({ ...f, indexStatus: null }))

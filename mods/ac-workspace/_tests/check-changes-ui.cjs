@@ -96,7 +96,18 @@ function loadWorkspace() {
     v_flex: () => el("v_flex"),
     svg: (src) => el("svg", src),
     image: (src) => el("image", src),
-    InputState: { new: () => ({ on() {}, value: () => "", set_value() {}, focus() {} }) },
+    InputState: {
+      new: () => {
+        let val = "";
+        return {
+          on() {},
+          value: () => val,
+          set_value(v) { val = v; },
+          set_selected_range() {},
+          focus() {},
+        };
+      },
+    },
     Input: { new: () => el("input") },
     Editor: { new: () => el("editor") },
     EditorState: { new: () => ({ on() {}, value: () => "", focus() {} }) },
@@ -163,7 +174,7 @@ function loadWorkspace() {
   const context = vm.createContext({ ...env, console, setTimeout, clearTimeout, Buffer, fs: { mkdir: async () => {}, rm: async () => {}, writeFile: async () => {}, unlink: async () => {} } });
   vm.runInContext(
     [
-      wrap("model.js", ["location", "placeKey", "normPath", "shouldReloadTab", "changeStamp", "changedPaths", "gitError", "needsEditor", "tokenize", "familyOf", "markdownRow", "isMarkdownPath", "diffMapBars"]),
+      wrap("model.js", ["location", "placeKey", "normPath", "shouldReloadTab", "changeStamp", "changedPaths", "gitError", "needsEditor", "tokenize", "familyOf", "markdownRow", "isMarkdownPath", "diffMapBars", "COMMIT_HISTORY_STORE", "readCommitHistoryMap", "recordCommitMessage", "stepCommitHistory"]),
       wrap("conflicts.js", ["parseConflicts", "conflictResolutionEdit", "resolveAllConflictsText", "activeConflictIndex"]),
       wrap("store.js", ["STORE", "readBuckets", "loadBucket", "saveBucket", "tabOrder", "nextPinPlace"]),
       wrap("tree.js", ["listFolder", "joinPath", "nameOf", "dirOf", "ancestorsOf", "changedTree", "relativeTo", "changesUnder"]),
@@ -196,7 +207,7 @@ function loadWorkspace() {
     { path: "scripts/b.sh", indexStatus: null, worktreeStatus: "D", index: null, worktree: { add: 0, del: 31 } },
   ];
 
-  return { ws, cx, draw, execCalls, getNotifyCount: () => notifyCount };
+  return { ws, cx, draw, execCalls, spawned, getNotifyCount: () => notifyCount };
 }
 
 async function runChangesUiChecks() {
@@ -385,6 +396,36 @@ async function runChangesUiChecks() {
   const viewAUnified = draw();
   assert.ok(strings(find(viewAUnified, "ws-split")).includes("▤ Unified"), "clicking split button again returns A file to unified");
   assert.strictEqual(ws.split, true, "global split preference stays enabled");
+
+  // 9. Commit history Up/Down uses actively committed messages, not git log (`graph.base`).
+  const h = loadWorkspace();
+  Object.assign(h.ws.graph, { root: "/repo", base: [{ subject: "git-log: should not appear" }] });
+  h.ws.commitInput.set_value("draft msg");
+  const commitTree0 = h.draw();
+  const commitBox0 = find(commitTree0, "ws-commit");
+  fire(commitBox0, "on_action:ac_workspace_commit_prev", {}, h.cx);
+  assert.strictEqual(h.ws.commitInput.value(), "draft msg", "empty active commit history does not pull from git log");
+
+  // Actively commit two messages via the Commit button and verify Up/Down recall.
+  h.ws.commitInput.set_value("feat: active one");
+  fire(find(h.draw(), "ws-commit-go"), "on_click", {}, h.cx);
+  await Promise.all(h.spawned.splice(0));
+  assert.strictEqual(h.ws.commitInput.value(), "", "commit clears input");
+
+  h.ws.commitInput.set_value("fix: active two");
+  fire(find(h.draw(), "ws-commit-go"), "on_click", {}, h.cx);
+  await Promise.all(h.spawned.splice(0));
+
+  h.ws.commitInput.set_value("wip draft");
+  const commitBox = find(h.draw(), "ws-commit");
+  fire(commitBox, "on_action:ac_workspace_commit_prev", {}, h.cx);
+  assert.strictEqual(h.ws.commitInput.value(), "fix: active two");
+  fire(commitBox, "on_action:ac_workspace_commit_prev", {}, h.cx);
+  assert.strictEqual(h.ws.commitInput.value(), "feat: active one");
+  fire(commitBox, "on_action:ac_workspace_commit_next", {}, h.cx);
+  assert.strictEqual(h.ws.commitInput.value(), "fix: active two");
+  fire(commitBox, "on_action:ac_workspace_commit_next", {}, h.cx);
+  assert.strictEqual(h.ws.commitInput.value(), "wip draft");
 }
 
 module.exports = { runChangesUiChecks };

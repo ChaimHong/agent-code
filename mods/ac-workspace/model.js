@@ -630,6 +630,32 @@ export function emacsEdit(text, sel, op, opts = {}) {
   return null;
 }
 
+export const COMMIT_HISTORY_STORE = "ac-workspace.commit-history.v1";
+const COMMIT_HISTORY_LIMIT = 50;
+
+/** Prepend a newly committed message to `messages` (newest first), deduplicating
+ *  any earlier exact match and capping the list at `limit`. */
+export function recordCommitMessage(messages, message, limit = COMMIT_HISTORY_LIMIT) {
+  const msg = String(message ?? "").trim();
+  const list = Array.isArray(messages) ? messages.filter((m) => typeof m === "string" && m.length > 0) : [];
+  if (!msg) return list;
+  return [msg, ...list.filter((m) => m !== msg)].slice(0, Math.max(1, limit));
+}
+
+/** Parse the persisted `{ [repoKey]: string[] }` commit history map from localStorage. */
+export function readCommitHistoryMap(raw) {
+  let v;
+  try { v = JSON.parse(raw ?? "{}"); } catch { v = {}; }
+  if (!v || typeof v !== "object" || Array.isArray(v)) return {};
+  const out = {};
+  for (const [k, arr] of Object.entries(v)) {
+    if (!Array.isArray(arr)) continue;
+    const clean = arr.filter((m) => typeof m === "string" && m.trim().length > 0);
+    if (clean.length) out[k] = clean.slice(0, COMMIT_HISTORY_LIMIT);
+  }
+  return out;
+}
+
 /** Step through previous commit subjects (`messages`, newest first) with `"up"` and `"down"`,
  *  saving the user's unsent `draft` when leaving index `-1` and restoring it on `"down"`
  *  past index `0`. Returns `{ index, draft, text }` or `null` when nothing changes. */

@@ -11,7 +11,7 @@ const read = (name) => fs.readFileSync(path.join(here, "..", name), "utf8");
 
 // import-free checks: the module text, with its one Herdr import dropped.
 const model = read("model.js").replace(/^import .*$/m, "").replace(/^export /gm, "");
-const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, readDiff, diffMapBars, displayColumns, untab, location, placeKey, normPath, shouldReloadTab, shouldReloadDiffTab, changeStamp, changedPaths, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath, emacsEdit, stepCommitHistory };")();
+const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, readDiff, diffMapBars, displayColumns, untab, location, placeKey, normPath, shouldReloadTab, shouldReloadDiffTab, changeStamp, changedPaths, gitError, needsEditor, tokenize, familyOf, markdownRow, isMarkdownPath, emacsEdit, stepCommitHistory, COMMIT_HISTORY_STORE, recordCommitMessage, readCommitHistoryMap };")();
 
 (async () => {
   const m = load(model);
@@ -598,6 +598,19 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
   assert.deepStrictEqual(h4, { index: 0, draft: "wip", text: "feat: second" });
   const h5 = m.stepCommitHistory(h4, "down", msgs, h4.text);
   assert.deepStrictEqual(h5, { index: -1, draft: "", text: "wip" });
+
+  // Active commit history: prepends newest, deduplicates, caps, and parses safely.
+  let hist = m.recordCommitMessage([], "  feat: first  ");
+  hist = m.recordCommitMessage(hist, "fix: second");
+  hist = m.recordCommitMessage(hist, "feat: first");
+  assert.deepStrictEqual(hist, ["feat: first", "fix: second"]);
+  assert.deepStrictEqual(m.recordCommitMessage(hist, "   "), ["feat: first", "fix: second"]);
+  assert.deepStrictEqual(m.recordCommitMessage(["a", "b", "c"], "d", 3), ["d", "a", "b"]);
+  assert.deepStrictEqual(m.readCommitHistoryMap("bad json"), {});
+  assert.deepStrictEqual(
+    m.readCommitHistoryMap(JSON.stringify({ k1: ["ok", "", 123], k2: "nope" })),
+    { k1: ["ok"] }
+  );
 
   await require("./check-changes-ui.cjs").runChangesUiChecks();
 
