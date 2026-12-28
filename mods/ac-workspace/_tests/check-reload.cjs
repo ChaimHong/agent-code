@@ -186,6 +186,15 @@ const openTab = (p, text) => {
   assert.strictEqual(tab.stale, "gone", "a deleted file is marked gone");
   assert.strictEqual(tab.state.value(), "here\n", "and its text is left for the person to see");
 
+  // 6b. When a "gone" file reappears on disk (e.g. atomic save), reloadTab recovers it.
+  disk.set("/repo/d.txt", "reappeared\n");
+  tab.error = "This file is gone.";
+  ws.reloadTab(tab, cx);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(tab.stale, null, "reloadTab clears gone stale state");
+  assert.strictEqual(tab.error, null, "reloadTab clears error state");
+  assert.strictEqual(tab.state.value(), "reappeared\n", "reloadTab loads the new disk content");
+
   // 7. Another machine's path does not reload a local tab.
   tab = openTab("/repo/e.txt", "local\n");
   disk.set("/repo/e.txt", "CHANGED\n");

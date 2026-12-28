@@ -25,6 +25,7 @@ import { changesView, commit, stageEntries, unstageEntries, discardEntries, sync
 import { fileTree } from "./file-tree-view.js";
 import { searchView, findBar } from "./search-view.js";
 import { mdToolbar, goToolbar, conflictBar, goHoverCardView, goRefsPanelView } from "./editor-bars.js";
+import { parseConflicts } from "./conflicts.js";
 import { Services } from "./services.js";
 import GraphRole from "./graph/role.js";
 
@@ -1761,7 +1762,20 @@ class Workspace extends View {
             return;
           }
           const text = await readTextFile(tab.path, { on: tab.on ?? null });
-          if (text === null) { if (tab.stale !== "gone") touched = true; tab.stale = "gone"; }
+          if (text === null) {
+            const wasGone = tab.stale === "gone";
+            if (!wasGone) {
+              touched = true;
+              tab.stale = "gone";
+              // Atomic saves (write temp + rename) can leave the path briefly absent when
+              // watchFolder fires; re-check once shortly after so transient "gone" clears itself.
+              cx.timer?.after?.(150, () => {
+                if (this.tabs.includes(tab) && tab.stale === "gone" && !tab.reading) {
+                  this.reloadChangedTabs(cx, [tab.path], tab.on ?? null);
+                }
+              });
+            }
+          }
           // Unsaved edits stay. If the disk moved away from what the tab was opened with, the
           // tab says so; a save will then be refused rather than overwrite the other writer.
           else if (tab.dirty) { if (text !== tab.saved && tab.stale !== "disk") { tab.stale = "disk"; touched = true; } }
@@ -2484,8 +2498,8 @@ class Workspace extends View {
         // hidden could not be read: its Reload takes the text now.
         .when(Boolean(tab.stale) && !tab.dirty, (e) => e.child(div().id("ws-reload").px(7).py(1).rounded(4).border_1()
           .border_color(t.ansi3).text_size(10).text_color(t.ansi3).cursor_pointer()
-          .tooltip(tab.stale === "gone" ? "This file is gone from disk" : "Reload from disk (⌘⇧R)")
-          .on_click((_e, cx) => this.reloadTab(tab, cx)).child(tab.stale === "gone" ? "File is gone" : "Reload")))
+          .tooltip(tab.stale === "gone" ? "File was not found on disk · click to reload (⌘⇧R)" : "Reload from disk (⌘⇧R)")
+          .on_click((_e, cx) => this.reloadTab(tab, cx)).child(tab.stale === "gone" ? "File is gone · Reload" : "Reload")))
         // A Markdown page reads as a page; the press shows the source (editable) instead.
         .when(isMarkdown(tab.path) && !tab.preview && !tab.error, (e) => e.child(div().id("ws-md-mode").px(7).py(1).rounded(4).border_1()
           .border_color(renderedMd(tab) ? t.accent : t.border).text_size(10).cursor_pointer()
@@ -2582,7 +2596,13 @@ class Workspace extends View {
   }
 
   fileBody(tab, t, size, mono, cx) {
-    if (tab.error) return div().p(14).text_size(12).text_color(t.ansi1).child(tab.error);
+    if (tab.error) return v_flex().flex_1().min_h(0).p(14).gap(10).items_start()
+      .child(div().text_size(12).text_color(t.ansi1).child(tab.error))
+      .child(div().id("ws-error-reload").px(10).py(4).rounded(4).border_1().border_color(t.border)
+        .text_size(11).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .tooltip("Reload from disk (⌘⇧R)")
+        .on_click((_e, cx) => this.reloadTab(tab, cx))
+        .child(tab.reading ? "Reading…" : "Reload"));
     if (tab.preview === "image") {
       if (!tab.image) return div().p(14).text_size(12).text_color(t.dim).child("Loading image…");
       return v_flex().flex_1().min_h(0).p(16).gap(10).items_center().justify_center()
