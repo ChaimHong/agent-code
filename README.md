@@ -14,6 +14,16 @@ Three columns:
 
 The whole window draws its own title bar (`titlebar: none`); window buttons live in `ac-tabs` / the brand bar.
 
+### Feature gallery
+
+| Feature | Preview |
+|---|---|
+| **Source control & Side-by-side Diff** — multi-repo list, staged/unstaged tree, commit history graph, and split diff | ![Source control and diff](screenshots/diff-source-control.png) |
+| **Files & Outline** — file explorer, document outline, and Markdown / code editor | ![Files and outline](screenshots/files-outline.png) |
+| **Repository Search (`⌘⇧F`)** — ripgrep search with `Aa` / `ab` / `.*` toggles and folder scoping | ![Search](screenshots/search.png) |
+| **Quick Open (`⌘P`)** — `ac-picker` fuzzy jump across spaces, tabs, and files | ![Quick Open](screenshots/quick-open.png) |
+| **Agent Catchup (`⌘⇧C`)** — `ac-catchup` agent handoff overview | ![Catchup](screenshots/catchup.png) |
+
 ## Install
 
 Clone into your Herdr home (`~/.config/herdr-app`), keeping this folder layout:
