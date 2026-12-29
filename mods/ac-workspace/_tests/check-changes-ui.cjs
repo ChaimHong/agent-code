@@ -65,6 +65,9 @@ const stripModule = (src) =>
 function loadWorkspace() {
   const el = elements();
   const execCalls = [];
+  const overlays = [];
+  const notifications = [];
+  const disk = new Map();
   const sharedState = {};
   const storage = new Map();
   const spawned = [];
@@ -120,12 +123,12 @@ function loadWorkspace() {
       execCalls.push({ cmd, args, opts });
       return { code: 0, stdout: "", stderr: "" };
     },
-    readTextFile: async () => null,
-    writeTextFile: async () => {},
+    readTextFile: async (p) => (disk.has(p) ? disk.get(p) : null),
+    writeTextFile: async (p, text) => { disk.set(p, text); },
     watchFolder: () => new Promise(() => {}),
     theme: () => themeObj,
     settings: () => ({ zoom: 1, font_size: 13, font_family: "JetBrains Mono" }),
-    notify: () => {},
+    notify: (n) => { notifications.push(n); },
     run: () => {},
     focused: () => ({ cwd: "/repo", on: null }),
     nextCommand: () => new Promise(() => {}),
@@ -133,7 +136,7 @@ function loadWorkspace() {
     props: () => ({}),
     shared: (k) => sharedState[k] ?? null,
     setShared: (k, v) => { sharedState[k] = v; },
-    openOverlay: () => {},
+    openOverlay: (o) => { overlays.push(o); },
     pickFolder: async () => null,
     spaces: () => [{ id: "s1", active: true, folder: "/repo" }],
     appHome: () => "/tmp/herdr-test",
@@ -155,9 +158,13 @@ function loadWorkspace() {
     FileName: class {},
     FileMenu: class {},
     TabMenu: class {},
+    EditorMenu: class {},
+    ChangeMenu: class {},
     items: () => [],
     menuHeight: () => 0,
     tabMenuItems: () => [],
+    editorMenuItems: () => [],
+    changeMenuItems: () => [],
     removeEntry: async () => {},
     Graph: class { init() {} pane() { return el("graph"); } refresh() {} dismissHover() {} },
     graphHooks: { state: null, onDiff: null, showChanges: null },
@@ -209,7 +216,7 @@ function loadWorkspace() {
     { path: "scripts/b.sh", indexStatus: null, worktreeStatus: "D", index: null, worktree: { add: 0, del: 31 } },
   ];
 
-  return { ws, cx, draw, execCalls, spawned, getNotifyCount: () => notifyCount, setGit: (g) => Object.assign(env.git, g) };
+  return { ws, cx, draw, execCalls, overlays, notifications, disk, spawned, context, getNotifyCount: () => notifyCount, setGit: (g) => Object.assign(env.git, g) };
 }
 
 async function runChangesUiChecks() {
@@ -480,6 +487,51 @@ async function runChangesUiChecks() {
   assert.ok(strings(pullBtn).includes("3"), "dirty repo keeps updated behind count instead of auto-pulling");
   const cleanPullBtn = find(r.draw(), "ws-repo-pull-/repo/clean-repo");
   assert.ok(!strings(cleanPullBtn).includes("2"), "clean repo clears behind count after auto-pull");
+
+  // 11. Right-click on changed file/folder rows opens change-menu, and ignoreEntries updates .gitignore.
+  const g = loadWorkspace();
+  g.ws.changeTree = true;
+  const treeFile = find(g.draw(), "ws-c-worktree:scripts/a.sh");
+  assert.ok(treeFile, "tree file row renders");
+  fire(treeFile, "on_mouse_down:right", {}, g.cx);
+  assert.strictEqual(g.overlays.length, 1, "right-clicking tree file opens change-menu overlay");
+  assert.strictEqual(g.overlays[0].props.role, "change-menu");
+  assert.strictEqual(g.overlays[0].props.target.path, "scripts/a.sh");
+
+  const treeDir = find(g.draw(), "ws-unstaged-dir-scripts");
+  assert.ok(treeDir, "tree folder row renders");
+  fire(treeDir, "on_mouse_down:right", {}, g.cx);
+  assert.strictEqual(g.overlays.length, 2, "right-clicking folder row opens change-menu overlay");
+  assert.strictEqual(g.overlays[1].props.target.kind, "dir");
+  assert.strictEqual(g.overlays[1].props.target.path, "scripts");
+
+  g.ws.changeTree = false;
+  const flatFile = find(g.draw(), "ws-c-worktree:scripts/a.sh");
+  assert.ok(flatFile, "flat file row renders");
+  fire(flatFile, "on_mouse_down:right", {}, g.cx);
+  assert.strictEqual(g.overlays.length, 3, "right-clicking flat file row opens change-menu overlay");
+
+  // ignoreEntries creates .gitignore, appends without duplicating, and handles folders.
+  g.context.ignoreEntries(g.ws, [{ path: "scripts/a.sh", side: "worktree", status: "A", fresh: true }], g.cx);
+  while (g.spawned.length) await Promise.all(g.spawned.splice(0));
+  assert.strictEqual(g.disk.get("/repo/.gitignore"), "/scripts/a.sh\n");
+
+  g.disk.set("/repo/.gitignore", "dist/\n*.log"); // no trailing newline
+  g.context.ignoreEntries(g.ws, [{ path: "scripts/a.sh", side: "worktree", status: "A", fresh: true }], g.cx);
+  while (g.spawned.length) await Promise.all(g.spawned.splice(0));
+  assert.strictEqual(g.disk.get("/repo/.gitignore"), "dist/\n*.log\n/scripts/a.sh\n");
+
+  // Duplicate pattern is skipped.
+  const prevNotifs = g.notifications.length;
+  g.context.ignoreEntries(g.ws, [{ path: "scripts/a.sh", side: "worktree", status: "A", fresh: true }], g.cx);
+  while (g.spawned.length) await Promise.all(g.spawned.splice(0));
+  assert.strictEqual(g.disk.get("/repo/.gitignore"), "dist/\n*.log\n/scripts/a.sh\n");
+  assert.strictEqual(g.notifications[prevNotifs]?.title, "Already in .gitignore");
+
+  // Folder entry appends /dir/.
+  g.context.ignoreEntries(g.ws, [{ path: "scripts", dir: true }], g.cx);
+  while (g.spawned.length) await Promise.all(g.spawned.splice(0));
+  assert.strictEqual(g.disk.get("/repo/.gitignore"), "dist/\n*.log\n/scripts/a.sh\n/scripts/\n");
 }
 
 module.exports = { runChangesUiChecks };

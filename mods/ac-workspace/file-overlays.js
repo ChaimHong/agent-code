@@ -361,3 +361,111 @@ export class EditorMenu {
           .when(Boolean(it.key), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(it.key)))));
   }
 }
+
+// Source control row's right-click menu: file/folder actions plus Add to .gitignore.
+export function changeMenuItems(target) {
+  const tg = target ?? {};
+  if (tg.kind === "dir") {
+    const n = tg.entries?.length ?? 0;
+    const out = [];
+    if (tg.side === "index") out.push({ id: "unstage", label: `Unstage ${n} Changes`, icon: "minus" });
+    else if (n > 0) out.push({ id: "stage", label: `Stage ${n} Changes`, icon: "plus" });
+    if (tg.side !== "conflict" && n > 0) out.push({ id: "discard", label: `Discard ${n} Changes…`, icon: "discard", danger: true });
+    if (out.length) out.push({ sep: true });
+    out.push({ id: "add-to-gitignore", label: "Add Folder to .gitignore", icon: "file-plus" });
+    out.push({ sep: true });
+    out.push({ id: "copy-relative", label: "Copy Relative Path", icon: "copy" });
+    out.push({ id: "copy-path", label: "Copy Path", icon: "copy" });
+    return out;
+  }
+  const out = [];
+  if (tg.status !== "D") out.push({ id: "open-file", label: "Open File", icon: "go-to-file" });
+  if (tg.side !== "conflict") out.push({ id: "open-diff", label: "Open Changes", icon: "file" });
+  if (out.length) out.push({ sep: true });
+  if (tg.side === "index") out.push({ id: "unstage", label: "Unstage Changes", icon: "minus" });
+  else out.push({ id: "stage", label: tg.side === "conflict" ? "Mark as Resolved (Stage)" : "Stage Changes", icon: "plus" });
+  if (tg.side !== "conflict") {
+    out.push({ id: "discard", label: tg.side === "index" ? "Discard Staged Changes…" : "Discard Changes…", icon: "discard", danger: true });
+  }
+  out.push({ sep: true });
+  out.push({ id: "add-to-gitignore", label: "Add to .gitignore", icon: "file-plus" });
+  out.push({ sep: true });
+  out.push({ id: "copy-relative", label: "Copy Relative Path", icon: "copy" });
+  out.push({ id: "copy-path", label: "Copy Path", icon: "copy" });
+  return out;
+}
+
+export class ChangeMenu {
+  init(cx) {
+    const p = props() ?? {};
+    this.target = p.target ?? {};
+    this.items = changeMenuItems(this.target);
+    this.at = -1;
+    this.handle = cx.focus_handle();
+    this.handle.focus();
+  }
+
+  choose(i, cx) {
+    const it = this.items[i], p = props() ?? {}, tg = this.target;
+    if (!it || it.sep) return;
+    const rel = String(tg.path ?? "").replace(/^[/\\]+/, "");
+    const root = String(tg.root ?? "").replace(/[/\\]+$/, "");
+    const fullPath = root && rel ? `${root}/${rel}` : rel;
+    if (it.id === "copy-relative") {
+      cx.write_to_clipboard(rel);
+      closeOverlay(p.overlay);
+      notify({ title: "Relative path copied", body: rel, level: "success", timeout: 2000 });
+      return;
+    }
+    if (it.id === "copy-path") {
+      cx.write_to_clipboard(fullPath);
+      closeOverlay(p.overlay);
+      notify({ title: "Path copied", body: fullPath, level: "success", timeout: 2000 });
+      return;
+    }
+    const entries = tg.kind === "dir"
+      ? (it.id === "add-to-gitignore" ? [{ path: rel, dir: true }] : (tg.entries ?? []))
+      : [{ path: tg.path, from: tg.from ?? null, side: tg.side ?? "worktree", status: tg.status, fresh: tg.fresh ?? false }];
+    const actionMap = {
+      "open-file": { action: "open-file", file: entries[0] },
+      "open-diff": { action: "open-diff", file: entries[0] },
+      stage: { action: "stage", entries },
+      unstage: { action: "unstage", entries },
+      discard: { action: "discard", entries },
+      "add-to-gitignore": { action: "ignore", entries },
+    };
+    const payload = actionMap[it.id];
+    closeOverlay(p.overlay);
+    if (payload) run(`ac-workspace.git-file:${JSON.stringify(payload)}`);
+  }
+
+  move(step) {
+    const n = this.items.length;
+    for (let k = 1; k <= n; k++) {
+      const i = (this.at + step * k + n * 2) % n;
+      if (!this.items[i].sep) { this.at = i; return; }
+    }
+  }
+
+  render(cx) {
+    const t = theme();
+    return v_flex().id("ws-change-menu").track_focus(this.handle).w_full().min_h(0).p(5)
+      .bg(t.popover).text_size(12.8)
+      .on_key_down((e, cx) => {
+        if (e.key === "down") this.move(1);
+        else if (e.key === "up") this.move(-1);
+        else if (e.key === "enter") this.choose(this.at, cx);
+        else if (e.key === "escape") closeOverlay(props().overlay);
+        else return;
+        cx.stop_propagation(); cx.notify();
+      })
+      .children(this.items.map((it, i) => it.sep
+        ? div().mx(7).my(4).h(1).flex_none().bg(t.border)
+        : h_flex().id(`wscm-${i}`).h(30).flex_none().px(8).gap(9).rounded(7).items_center().cursor_pointer()
+          .text_color(it.danger ? t.ansi1 : t.foreground)
+          .when(i === this.at, (el) => el.bg(t.selected)).hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => this.choose(i, cx))
+          .child(svg(ICON(it.icon)).size(14).flex_none().text_color(it.danger ? t.ansi1 : t.muted))
+          .child(div().flex_1().min_w(0).truncate().child(it.label))));
+  }
+}

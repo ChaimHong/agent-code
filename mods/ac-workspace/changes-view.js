@@ -1,6 +1,7 @@
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, Input, Scrollbar } from "gpui-base";
-import { exec, notify, settings, shared, setShared, openOverlay, pickFolder, knownAgents } from "herdr";
+import { exec, notify, settings, shared, setShared, openOverlay, pickFolder, knownAgents, readTextFile, writeTextFile } from "herdr";
+import { changeMenuItems, menuHeight as changeMenuHeight } from "./file-overlays.js";
 import { COMMIT_HISTORY_STORE, gitError, placeKey, readCommitHistoryMap, recordCommitMessage, stepCommitHistory } from "./model.js";
 import * as git from "./git.js";
 import { REMOTES, parseRemotes, webUrl } from "./graph/repos.js";
@@ -365,7 +366,7 @@ export function discardEntries(ws, entries, cx) {
   });
 }
 
-function confirmDiscardEntries(entries) {
+export function confirmDiscardEntries(entries) {
   if (!entries?.length) return;
   const one = entries.length === 1, e = entries[0];
   const removes = entries.filter((x) => x.side === "worktree" && x.status === "A");
@@ -383,7 +384,7 @@ function confirmDiscardEntries(entries) {
   } });
 }
 
-function openWorktreeDiff(ws, f, cx) {
+export function openWorktreeDiff(ws, f, cx) {
   if (!ws.root) return;
   ws.selected = f.path;
   // Unmerged conflicts cannot be edited in a read-only diff tab: open the file directly in
@@ -396,6 +397,69 @@ function openWorktreeDiff(ws, f, cx) {
   // index's (HEAD → index) or the folder's (index → working tree).
   ws.openDiff({ root: ws.root, on: ws.repoPlace().on, path: f.path, file: f, status: f.status, side: f.side ?? null,
     subject: f.side === "index" ? "Staged changes" : "Uncommitted changes", short: "work" }, cx);
+}
+
+/** Append changed file/folder paths to the repository's `.gitignore` (skipping duplicates). */
+export function ignoreEntries(ws, entries, cx) {
+  if (!entries?.length || !ws.root || ws.busy) return;
+  const root = ws.root, on = ws.repoPlace().on ?? null;
+  const gitignorePath = `${root.replace(/[/\\]+$/, "")}/.gitignore`;
+  const candidates = [];
+  for (const e of entries) {
+    const rel = String(e.path ?? "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    if (!rel) continue;
+    const pattern = e.dir ? `/${rel}/` : `/${rel}`;
+    const aliases = e.dir ? [`/${rel}/`, `/${rel}`, `${rel}/`, rel] : [`/${rel}`, rel];
+    if (!candidates.some((c) => c.pattern === pattern)) candidates.push({ pattern, aliases, tracked: !e.dir && !e.fresh && e.status !== "A" });
+  }
+  if (!candidates.length) return;
+  ws.busy = "Updating .gitignore…";
+  cx.notify();
+  cx.spawn(async (cx) => {
+    try {
+      const existing = await readTextFile(gitignorePath, { on });
+      const lines = new Set((existing ?? "").split(/\r?\n/).map((l) => l.trim()));
+      const toAdd = candidates.filter((c) => !c.aliases.some((a) => lines.has(a)));
+      if (!toAdd.length) {
+        notify({ title: "Already in .gitignore", body: candidates.map((c) => c.pattern).join(", "), level: "info", timeout: 2500 });
+        return;
+      }
+      const base = existing ?? "";
+      const prefix = !base || base.endsWith("\n") ? base : `${base}\n`;
+      const nextText = `${prefix}${toAdd.map((c) => c.pattern).join("\n")}\n`;
+      if (!on) {
+        await writeTextFile(gitignorePath, nextText, existing);
+      } else {
+        const r = await exec("sh", ["-c", 'printf "%s" "$2" > "$1"', "ac-workspace", gitignorePath, nextText], { cwd: root, on });
+        if (r.code !== 0) throw new Error(r.stderr?.trim() || r.stdout?.trim() || "Couldn't write .gitignore");
+      }
+      ws.reloadEntries(root, on, [{ path: ".gitignore" }], cx);
+      ws.refresh(cx, true);
+      const patterns = toAdd.map((c) => c.pattern).join(", ");
+      const hasTracked = toAdd.some((c) => c.tracked);
+      notify({
+        title: "Added to .gitignore",
+        body: hasTracked ? `${patterns} (already tracked by Git)` : patterns,
+        level: "success",
+        timeout: 2500,
+      });
+    } catch (e) { ws.note = `Add to .gitignore failed: ${String(e?.message ?? e)}`; }
+    finally { ws.busy = ""; cx.notify(); }
+  });
+}
+
+function openChangeMenu(ws, target) {
+  if (!ws.root) return;
+  const fullTarget = { ...target, root: ws.root, on: ws.repoPlace().on ?? null };
+  const list = changeMenuItems(fullTarget);
+  openOverlay({
+    mod: "ac-workspace",
+    kind: "popup",
+    at: "pointer",
+    width: 224,
+    height: changeMenuHeight(list),
+    props: { role: "change-menu", target: fullTarget },
+  });
 }
 
 function toggleChangeDir(ws, path, cx) {
@@ -460,6 +524,7 @@ export function changesView(ws, t, cx) {
       .when(ws.selected === f.path, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
       .on_hover(rowHover(key))
       .on_click((_e, cx) => openWorktreeDiff(ws, f, cx))
+      .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); ws.selected = f.path; openChangeMenu(ws, { kind: "file", path: f.path, from: f.from ?? null, side: f.side ?? "worktree", status: f.status, fresh: Boolean(f.fresh) }); cx.notify(); })
       .child(div().w(11).flex_none().text_size(10.5).text_color(color).child(f.status))
       .child(v_flex().flex_1().min_w(0).gap(0)
         .child(h_flex().flex_1().min_w(0).child(div().text_color(t.dim).truncate().text_size(11.5).child(parts.length ? parts.join("/") + "/" : ""))
@@ -474,6 +539,7 @@ export function changesView(ws, t, cx) {
       .when(ws.selected === f.path, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
       .on_hover(rowHover(key))
       .on_click((_e, cx) => openWorktreeDiff(ws, f, cx))
+      .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); ws.selected = f.path; openChangeMenu(ws, { kind: "file", path: f.path, from: f.from ?? null, side: f.side ?? "worktree", status: f.status, fresh: Boolean(f.fresh) }); cx.notify(); })
       .child(div().w(10).flex_none())
       .child(svg(ICON("file")).size(12).flex_none().text_color(t.dim))
       .child(v_flex().flex_1().min_w(0).gap(0)
@@ -492,6 +558,7 @@ export function changesView(ws, t, cx) {
       .hover((s) => s.bg(t.hover))
       .on_hover(rowHover(key))
       .on_click((_e, cx) => toggleChangeDir(ws, `${group}:${r.path}`, cx))
+      .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openChangeMenu(ws, { kind: "dir", path: rel, side, entries: under }); })
       .child(svg(ICON(`chevron-${r.open ? "down" : "right"}`)).size(10).flex_none().text_color(t.dim))
       .child(svg(ICON(r.open ? "folder-open" : "folder")).size(12).flex_none().text_color(t.muted))
       .child(div().min_w(0).truncate().text_size(11.5).text_color(t.foreground).child(r.name))

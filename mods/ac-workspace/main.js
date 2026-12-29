@@ -12,7 +12,7 @@ import { STORE, readBuckets, loadBucket, saveBucket, tabOrder, nextPinPlace } fr
 import * as git from "./git.js";
 import { syncOf, ignoredRepositoriesFromSettings, isRepoIgnored } from "./graph/repos.js";
 import { listFolder, joinPath, nameOf, dirOf, ancestorsOf, relativeTo } from "./tree.js";
-import { FileName, FileMenu, TabMenu, tabMenuItems, EditorMenu, editorMenuItems, menuHeight } from "./file-overlays.js";
+import { FileName, FileMenu, TabMenu, tabMenuItems, EditorMenu, editorMenuItems, ChangeMenu, menuHeight } from "./file-overlays.js";
 import { RepoPicker } from "./repo-picker.js";
 import { removeEntry } from "./file-actions.js";
 import { Graph, graphHooks, KEYS } from "./graph/graph.js";
@@ -21,7 +21,7 @@ import { silentValues } from "./graph/act.js";
 import * as search from "./search.js";
 import { diffSplitEnabled, copyDiffSelection, selectAllDiff, diffBody, vscodeSyntaxPalette, DIFF_SPLIT_MIN_WIDTH, codeSpans, DIFF_ROW } from "./diff-view.js";
 import { isImagePath, extOf, clearImageCache, uncacheImage, uncacheTabImages, cacheDiskImage, loadDiffImages } from "./image-cache.js";
-import { changesView, commit, stageEntries, unstageEntries, discardEntries, syncRepository } from "./changes-view.js";
+import { changesView, commit, stageEntries, unstageEntries, discardEntries, confirmDiscardEntries, openWorktreeDiff, ignoreEntries, syncRepository } from "./changes-view.js";
 import { fileTree } from "./file-tree-view.js";
 import { searchView, findBar } from "./search-view.js";
 import { mdToolbar, goToolbar, conflictBar, goHoverCardView, goRefsPanelView } from "./editor-bars.js";
@@ -354,6 +354,10 @@ class Workspace extends View {
             if (v.action === "stage") stageEntries(this, entries, cx);
             else if (v.action === "unstage") unstageEntries(this, entries, cx);
             else if (v.action === "discard-confirmed") discardEntries(this, entries, cx);
+            else if (v.action === "discard") confirmDiscardEntries(entries);
+            else if (v.action === "ignore") ignoreEntries(this, entries, cx);
+            else if (v.action === "open-file" && entries[0]?.path) this.openRepoFile(this.root, entries[0].path, cx, this.repoPlace().on ?? null, { conflict: entries[0].side === "conflict" });
+            else if (v.action === "open-diff" && entries[0]?.path) openWorktreeDiff(this, entries[0], cx);
           } catch { /* a malformed press */ }
         }
         else continue;
@@ -2987,6 +2991,7 @@ export default class WorkspaceMod extends View {
     if (role === "file-menu") { this.role = new FileMenu(); this.role.init(cx); return; }
     if (role === "tab-menu") { this.role = new TabMenu(); this.role.init(cx); return; }
     if (role === "editor-menu") { this.role = new EditorMenu(); this.role.init(cx); return; }
+    if (role === "change-menu") { this.role = new ChangeMenu(); this.role.init(cx); return; }
     if (role === "repo-picker") { this.role = new RepoPicker(); this.role.init(cx); return; }
     // The graph's own overlays (its menus, the dialogs its actions ask, its update window and
     // its settings).

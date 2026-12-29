@@ -156,7 +156,7 @@ const context = vm.createContext({
   syncOf: () => null,
   ignoredRepositoriesFromSettings: () => [],
   isRepoIgnored: () => false,
-  FileName: class {}, FileMenu: class {}, TabMenu: class {},
+  FileName: class {}, FileMenu: class {}, TabMenu: class {}, EditorMenu: class {}, ChangeMenu: class {},
   tabMenuItems: () => [],
   RepoPicker: class {},
   removeEntry: async () => {},

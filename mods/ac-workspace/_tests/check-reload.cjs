@@ -94,7 +94,7 @@ const env = {
     shapeDiff: (lines) => ({ rows: lines.map((text, i) => ({ kind: text[0] === "+" ? "+" : " ", number: i + 1, text })), pairs: [], widest: 80, longest: 80, leftWidest: 40, rightWidest: 40, gutter: 4 }),
   },
   _diffFn: () => ({ lines: ["@@ -1,1 +1,1 @@", "+init"], truncated: false }),
-  syncOf: () => null, FileName: class {}, FileMenu: class {}, TabMenu: class {},
+  syncOf: () => null, FileName: class {}, FileMenu: class {}, TabMenu: class {}, EditorMenu: class {}, ChangeMenu: class {},
   items: () => [], menuHeight: () => 0, tabMenuItems: () => [], removeEntry: async () => {},
   Graph: class { init() {} pane() { return el("graph"); } refresh() {} dismissHover() {} },
   graphHooks: { state: null, onDiff: null, showChanges: null, onOpenFile: null },
