@@ -51,7 +51,11 @@ function readLogicalLines(terminalId, total) {
   for (let from = start; from < total; from += CHUNK_SIZE) {
     const count = Math.min(CHUNK_SIZE, total - from);
     const res = terminalRows(terminalId, from, count);
-    if (!res?.rows) break;
+    if (!res?.rows) {
+      // View not attached yet on startup/tab switch: signal caller to retry later.
+      if (rawRows.length === 0 && total > 0) return null;
+      break;
+    }
     for (let i = 0; i < res.rows.length; i++) {
       rawRows.push({
         row: from + i,
@@ -272,6 +276,9 @@ export default class AcPromptNav extends View {
   init(_props, cx) {
     if (checking() || this.polling) return;
     if (props()?.mode === "popup") return;
+    setShared(POPUP_OPEN_KEY, false);
+    setShared(POPUP_HOVER_KEY, false);
+    setShared(HOVER_IDX_KEY, -1);
     this.polling = true;
     cx.spawn(async (cx) => {
       await this.refresh(cx);
@@ -343,6 +350,7 @@ export default class AcPromptNav extends View {
     this.scanning = true;
     try {
       let nextItems = [];
+      let viewReady = true;
       if (kind === "pi") {
         const cacheKey = `${termId}|${pane.cwd || ""}|${scanKey}`;
         if (this.piCache.key !== cacheKey) {
@@ -351,7 +359,11 @@ export default class AcPromptNav extends View {
         }
         if (pane.scroll && total > 0) {
           const lines = readLogicalLines(termId, total);
-          nextItems = matchPiPromptsInLines(lines, this.piCache.messages);
+          if (lines === null) {
+            viewReady = false;
+          } else {
+            nextItems = matchPiPromptsInLines(lines, this.piCache.messages);
+          }
         }
         if (!nextItems.length && this.piCache.messages.length) {
           nextItems = this.piCache.messages.map((msg) => ({
@@ -361,11 +373,17 @@ export default class AcPromptNav extends View {
         }
       } else {
         const lines = readLogicalLines(termId, total);
-        if (kind === "agy") {
+        if (lines === null) {
+          viewReady = false;
+        } else if (kind === "agy") {
           nextItems = extractAgyPrompts(lines, total);
         } else if (kind === "claude") {
           nextItems = extractClaudePrompts(lines, total);
         }
+      }
+
+      if (!viewReady && kind !== "pi") {
+        return;
       }
 
       const nextActive = computeActiveIndex(nextItems, pane.scroll, this.activeIndex);
@@ -378,7 +396,7 @@ export default class AcPromptNav extends View {
       this.termId = termId;
       this.kind = kind;
       this.cwd = pane.cwd;
-      this.totalRows = scanKey;
+      this.totalRows = viewReady ? scanKey : -1;
       this.items = nextItems;
       this.activeIndex = nextActive;
 
@@ -607,6 +625,7 @@ export default class AcPromptNav extends View {
       .on_hover((over, cx) => {
         this.pillHovered = Boolean(over);
         if (over) {
+          if (!this.popupId) setShared(POPUP_OPEN_KEY, false);
           if (!shared(POPUP_OPEN_KEY)) this.popupId = null;
         } else {
           this.scheduleMaybeClose(cx);
