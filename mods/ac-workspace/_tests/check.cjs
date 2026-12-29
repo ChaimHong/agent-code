@@ -437,7 +437,7 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
   const menuCode = read("file-overlays.js")
     .replace(/^import .*$/gm, "")
     .replace(/^export /gm, "") +
-    "\nreturn { items, menuHeight };";
+    "\nreturn { items, menuHeight, tabMenuItems, tabCopyPaths };";
   // The real `fileManagerLabel` reads `window()`; only that host call is stubbed, so the
   // labels the test checks are the ones the mod actually draws.
   const menus = (platform) => new Function("AIOO_PLATFORM",
@@ -460,6 +460,25 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
   // The height is the rows it draws, not a number that can fall behind them.
   assert.strictEqual(mac.menuHeight([{ sep: true }, { id: "new-file" }]), 10 + 9 + 30);
   assert.ok(mac.menuHeight(mac.items(folderRow)) > 214, "the old fixed 214 would clip this menu");
+
+  // Tab right-click menu: Copy Path & Copy Relative Path for both file and diff tabs.
+  const menuFileTab = { kind: "file", path: "/repo/app/src/main.js", pinned: 0 };
+  const menuDiffTab = { kind: "diff", path: "src/main.js", root: "/repo/app" };
+  assert.ok(ids(mac.tabMenuItems(menuFileTab)).includes("copy-path"));
+  assert.ok(ids(mac.tabMenuItems(menuFileTab)).includes("copy-relative"));
+  assert.ok(!ids(mac.tabMenuItems({ pinned: 0 })).includes("copy-path"));
+  assert.deepStrictEqual(mac.tabCopyPaths(menuFileTab, ["/repo/app"]), {
+    fullPath: "/repo/app/src/main.js",
+    relPath: "src/main.js",
+  });
+  assert.deepStrictEqual(mac.tabCopyPaths({ kind: "file", path: "/repo/app-other/main.js" }, ["/repo/app"]), {
+    fullPath: "/repo/app-other/main.js",
+    relPath: "/repo/app-other/main.js",
+  }, "prefix without path separator does not strip");
+  assert.deepStrictEqual(mac.tabCopyPaths(menuDiffTab, ["/other"]), {
+    fullPath: "/repo/app/src/main.js",
+    relPath: "src/main.js",
+  });
 
 
   // ---- Services: the run configurations a project has, and the command that runs one ----

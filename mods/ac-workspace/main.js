@@ -2846,12 +2846,13 @@ class Workspace extends View {
           .border_r(1).border_color(t.border).text_size(11.5).text_color(on ? t.foreground : t.muted)
           .hover((s) => s.bg(on ? t.background : t.hover))
           .on_click((_e, cx) => this.pickTab(x.key, cx))
-          // The tab's own menu: Pin / Unpin, Close, Close Others.
+          // The tab's own menu: Pin / Unpin, Close, Close Others, Copy Path / Relative Path.
           .on_mouse_down("right", (_e, cx) => {
             cx.stop_propagation();
-            openOverlay({ mod: "ac-workspace", kind: "popup", at: "pointer", width: 190,
-              height: 10 + tabMenuItems(x).reduce((n, it) => n + (it.sep ? 9 : 30), 0),
-              props: { role: "tab-menu", id: x.key, tab: { pinned: x.pinned }, space: spaceId() } });
+            const tabInfo = { pinned: x.pinned, kind: x.kind, path: x.path, root: x.root ?? null };
+            openOverlay({ mod: "ac-workspace", kind: "popup", at: "pointer", width: 210,
+              height: menuHeight(tabMenuItems(tabInfo)),
+              props: { role: "tab-menu", id: x.key, tab: tabInfo, roots: [this.filesRoot, this.root].filter(Boolean), space: spaceId() } });
           })
           .when(pinned, (e) => e.child(svg(ICON("pin")).size(10).flex_none().text_color(t.accent)))
           .child(svg(ICON(x.kind === "diff" ? "branch" : "file")).size(11).flex_none().text_color(x.kind === "diff" ? t.ansi2 : t.dim))

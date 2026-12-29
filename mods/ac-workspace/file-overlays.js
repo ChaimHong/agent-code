@@ -232,16 +232,55 @@ export class FileMenu {
   }
 }
 
+const isAbsPath = (p) => p.startsWith("/") || /^[A-Za-z]:[/\\]/.test(p);
+
+const stripSlash = (p) => String(p ?? "").replace(/[/\\]+$/, "");
+
+const relativeToRoot = (fullPath, root) => {
+  const cleanRoot = stripSlash(root);
+  if (!cleanRoot) return null;
+  if (fullPath === cleanRoot) return "";
+  if (fullPath.startsWith(cleanRoot + "/") || fullPath.startsWith(cleanRoot + "\\")) {
+    return fullPath.slice(cleanRoot.length + 1);
+  }
+  return null;
+};
+
+export function tabCopyPaths(tab, roots = []) {
+  const raw = String(tab?.path ?? "");
+  if (!raw) return { fullPath: "", relPath: "" };
+  const candidates = [tab?.root, ...(Array.isArray(roots) ? roots : [roots])].filter(Boolean);
+  if (isAbsPath(raw)) {
+    for (const r of candidates) {
+      const rel = relativeToRoot(raw, r);
+      if (rel !== null) return { fullPath: raw, relPath: rel || raw };
+    }
+    return { fullPath: raw, relPath: raw };
+  }
+  const rel = raw.replace(/^[/\\]+/, "");
+  const root = stripSlash(candidates[0] ?? "");
+  const fullPath = root && rel ? `${root}/${rel}` : rel;
+  return { fullPath, relPath: rel };
+}
+
 // An editor tab's right-click menu: the tab bar's own items, next to Close. It only asks; the
 // copy that draws the workspace pins and closes, through ac-workspace.tab-<action>.
 export function tabMenuItems(tab) {
   const pinned = typeof tab?.pinned === "number";
-  return [
+  const list = [
     { id: pinned ? "unpin" : "pin", label: pinned ? "Unpin Tab" : "Pin Tab", icon: pinned ? "pin-off" : "pin" },
     { sep: true },
     { id: "close", label: "Close" },
     { id: "close-others", label: "Close Others", icon: "collapse-all" },
   ];
+  if (tab?.path) {
+    list.push(
+      { sep: true },
+      { id: "copy-path", label: "Copy Path", icon: "copy" },
+      { id: "copy-relative", label: "Copy Relative Path", icon: "copy" },
+    );
+  }
+  return list;
 }
 
 export class TabMenu {
@@ -252,9 +291,17 @@ export class TabMenu {
     this.handle.focus();
   }
 
-  choose(i) {
+  choose(i, cx) {
     const it = this.items[i], p = props() ?? {};
     if (!it || it.sep) return;
+    if (it.id === "copy-path" || it.id === "copy-relative") {
+      const { fullPath, relPath } = tabCopyPaths(p.tab, p.roots);
+      const text = it.id === "copy-relative" ? relPath : fullPath;
+      cx.write_to_clipboard(text);
+      closeOverlay(p.overlay);
+      notify({ title: it.id === "copy-relative" ? "Relative path copied" : "Path copied", body: text, level: "success", timeout: 2000 });
+      return;
+    }
     closeOverlay(p.overlay);
     if (it.id === "close") return run(`ac-workspace.tab-close:${p.id}`);
     if (it.id === "close-others") return run(`ac-workspace.tab-close-others:${p.id}`);
@@ -276,7 +323,7 @@ export class TabMenu {
       .on_key_down((e, cx) => {
         if (e.key === "down") this.move(1);
         else if (e.key === "up") this.move(-1);
-        else if (e.key === "enter") this.choose(this.at);
+        else if (e.key === "enter") this.choose(this.at, cx);
         else if (e.key === "escape") closeOverlay(props().overlay);
         else return;
         cx.stop_propagation(); cx.notify();
@@ -286,7 +333,7 @@ export class TabMenu {
         : h_flex().id(`wstm-${i}`).h(30).flex_none().px(8).gap(9).rounded(7).items_center().cursor_pointer()
           .text_color(t.foreground)
           .when(i === this.at, (el) => el.bg(t.selected)).hover((s) => s.bg(t.hover))
-          .on_click(() => this.choose(i))
+          .on_click((_e, cx) => this.choose(i, cx))
           .when(Boolean(it.icon), (el) => el.child(svg(ICON(it.icon)).size(14).flex_none().text_color(t.muted)))
           .child(div().flex_1().min_w(0).truncate().child(it.label))));
   }
