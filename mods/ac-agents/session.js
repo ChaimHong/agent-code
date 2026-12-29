@@ -18,7 +18,7 @@
 //
 // Reading goes through `sh`: a mod's `fs/promises` has no stat and is held to the folders it
 // declares, while `exec` runs with the user's own environment, as the agents' own folders need.
-import { agents, terminals, hc, home, exec, checking, window } from "herdr";
+import { agents, terminals, hc, home, exec, checking, window, shared, setShared } from "herdr";
 
 const REFRESH = 10000; // ms between sweeps; a file is only read again when it grew
 const HEAD = 160 * 1024; // bytes from a session's start: the first ask
@@ -228,6 +228,10 @@ export class Intents {
           if (found) next.set(a.address, found);
         }
         this.byAddress = next;
+        const nextObj = Object.fromEntries(next);
+        if (JSON.stringify(nextObj) !== JSON.stringify(shared("ac-agents.intents") ?? {})) {
+          setShared("ac-agents.intents", nextObj);
+        }
         // Forget terminals that are gone, so their bindings don't pile up.
         let dropped = false;
         for (const k of Object.keys(this.bound)) {

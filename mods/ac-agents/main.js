@@ -93,7 +93,7 @@ export default class Agents extends View {
     if (!Array.isArray(this.pendingPins)) this.pendingPins = [];
     if (!this.pendingPins.length) localStorage.removeItem("pins");
     this.migratingPins = new Set();
-    // What each session is about, read from the agent's own transcript (session.js).
+    // What each session is about, read from the agent's own transcript (session.js) and shared with ac-picker.
     this.intents = new Intents();
     this.intents.start(cx);
     cx.timer.every(30000, (cx) => cx.notify());
@@ -307,6 +307,11 @@ export default class Agents extends View {
     // A session's intent comes first: it is what the row is for. Without one the row falls
     // back to the tab or title it had before, so nothing is lost where nothing is known.
     const said = new Map(list.map((a) => [a.address, this.intents.get(a.address)]));
+    const sharedIntents = {};
+    for (const [k, v] of said) if (v?.intent) sharedIntents[k] = v;
+    if (Object.keys(sharedIntents).length && JSON.stringify(sharedIntents) !== JSON.stringify(shared("ac-agents.intents") ?? {})) {
+      setShared("ac-agents.intents", sharedIntents);
+    }
 
     const row = (a, i, subs = []) => {
       const pic = icon(a.program, 16, t.foreground);

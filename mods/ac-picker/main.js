@@ -3,7 +3,7 @@
 // async chunks outside `render()` so QuickJS never hits its interrupt limit and
 // typing / Backspace stays instant even with 40,000+ files.
 
-import { View, div, svg } from "gpui-kit";
+import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import {
   agents, spaces, panes, terminals, run, hc, exec, checking, home,
@@ -53,6 +53,110 @@ function splitRel(rel) {
   const slash = rel.lastIndexOf("/");
   if (slash < 0) return { name: rel, dir: "" };
   return { name: rel.slice(slash + 1), dir: rel.slice(0, slash) };
+}
+
+function cwdBase(cwd) {
+  if (!cwd) return "";
+  const cleanPath = cwd.replace(/[\\/]+$/, "");
+  if (!cleanPath) return "/";
+  const idx = Math.max(cleanPath.lastIndexOf("/"), cleanPath.lastIndexOf("\\"));
+  return idx >= 0 ? cleanPath.slice(idx + 1) : cleanPath;
+}
+
+// Drops what an agent puts before its title: a status glyph or spinner and the separator,
+// and Codex's blinking "[ ! ] " / "[ . ] " mark. Keeps leading brackets/quotes/emojis.
+const cleanTitle = (s) =>
+  (s ?? "")
+    .replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "")
+    .trim();
+
+function pickLeadPane(tabPanes) {
+  let lead = null;
+  for (const p of tabPanes) {
+    if (!p.terminal) continue;
+    if (!lead || (!lead.program?.agent && (p.program?.agent || (!lead.focused && p.focused)))) {
+      lead = p;
+    }
+  }
+  return lead ?? tabPanes[0] ?? null;
+}
+
+function isTellingTitle(rawTitle, clean, lead) {
+  if (!clean) return false;
+  const prog = lead?.program?.name;
+  const path = /^[~/]|^[A-Za-z]:\\/.test((rawTitle ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
+  return (
+    clean !== lead?.terminal &&
+    clean !== prog &&
+    !path &&
+    !clean.includes("@") &&
+    clean.toLowerCase() !== lead?.program?.key
+  );
+}
+
+function describeTab(space, ctx, tabPanes, mine, intents) {
+  const lead = pickLeadPane(tabPanes);
+  const prog = lead?.program?.name;
+  const rawTitle = lead?.title ?? "";
+  const live = cleanTitle(rawTitle);
+  const telling = isTellingTitle(rawTitle, live, lead);
+  const folder = cwdBase(lead?.cwd);
+  const branch = lead?.branch || null;
+  const whoList = mine.map((a) => a.program?.name ?? "agent");
+  const who = whoList.join(" · ");
+  const intent =
+    (lead?.terminal ? intents?.[lead.terminal]?.intent : null) ??
+    mine.map((a) => intents?.[a.address]?.intent).find(Boolean) ??
+    null;
+
+  let title = ctx.name;
+  if (ctx.named) {
+    title = ctx.name;
+  } else if (intent) {
+    title = intent;
+  } else if (telling) {
+    title = live;
+  } else if (lead?.program?.agent) {
+    title = who || prog || "Agent";
+  } else if (prog && !lead?.program?.shell) {
+    title = prog;
+  } else if (folder && folder !== space.name) {
+    title = folder;
+  } else if (branch) {
+    title = branch;
+  } else if (prog) {
+    title = prog;
+  }
+
+  // Secondary context on the right: avoid repeating the exact primary title.
+  const metaParts = [];
+  if (who && who !== title) {
+    metaParts.push(who);
+  } else if (!who && prog && prog !== title) {
+    metaParts.push(prog);
+  }
+  if (branch && branch !== title && branch !== space.branch) {
+    metaParts.push(branch);
+  }
+  if (folder && folder !== title && folder !== space.name && !metaParts.includes(folder)) {
+    metaParts.push(folder);
+  }
+  if (tabPanes.length > 1 && !who.includes("·")) {
+    metaParts.push(`${tabPanes.length} panes`);
+  }
+
+  return {
+    title,
+    lead,
+    program: lead?.program ?? mine[0]?.program ?? null,
+    meta: metaParts.join(" · "),
+    searchExtra: [
+      title,
+      ...tabPanes.flatMap((p) => [p.name, cleanTitle(p.title), p.program?.name, p.branch, cwdBase(p.cwd)]),
+    ]
+      .filter(Boolean)
+      .join(" "),
+  };
 }
 
 function loadJson(key, fallback) {
@@ -481,6 +585,8 @@ export default class ChPicker extends View {
     const f = this.appliedFilter.trim().toLowerCase();
     const tokens = f ? f.split(/\s+/).filter(Boolean) : [];
     const all = agents();
+    const allPanes = panes();
+    const intents = shared("ac-agents.intents") ?? {};
     const live = terminals().filter((x) => x.state === "live");
     const teamOf = (addrs) => {
       let n = 0;
@@ -492,11 +598,15 @@ export default class ChPicker extends View {
       const ctxs = w.tabs
         .map((ctx) => {
           const mine = all.filter((a) => a.tab === ctx.id);
-          return { w, ctx, mine, team: teamOf(mine.map((a) => a.address)) };
+          const tabPanes = allPanes.filter((p) => p.tab === ctx.id);
+          const desc = describeTab(w, ctx, tabPanes, mine, intents);
+          return { w, ctx, mine, team: teamOf(mine.map((a) => a.address)), ...desc };
         })
         .filter((c) => {
           if (!tokens.length) return true;
-          const hay = [w.name, c.ctx.name, ...c.mine.map((a) => a.program?.name ?? "")].join(" ").toLowerCase();
+          const hay = [w.name, c.ctx.name, c.searchExtra, ...c.mine.map((a) => a.program?.name ?? "")]
+            .join(" ")
+            .toLowerCase();
           return tokens.every((tok) => hay.includes(tok));
         });
       return { w, ctxs };
@@ -536,7 +646,12 @@ export default class ChPicker extends View {
 
     const tabGroups = groups.filter((p) => p.ctxs.length);
     const strongTabMatch = tabGroups.some((g) =>
-      g.ctxs.some((c) => c.ctx.name.toLowerCase().includes(f) || c.mine.some((a) => (a.program?.name ?? "").toLowerCase().includes(f))),
+      g.ctxs.some(
+        (c) =>
+          c.ctx.name.toLowerCase().includes(f) ||
+          c.title.toLowerCase().includes(f) ||
+          c.mine.some((a) => (a.program?.name ?? "").toLowerCase().includes(f)),
+      ),
     );
     const emitTabs = () => {
       for (const p of tabGroups) {
@@ -677,19 +792,25 @@ export default class ChPicker extends View {
           .when(!r.dir, (el) => el.child(div().flex_1()))
           .child(div().px(5).py(1).rounded(4).bg(t.background).text_size(10.5).text_color(r.recent ? t.accent : t.dim).child(badge));
       }
-      const who = r.mine.map((a) => a.program?.name ?? "agent").join(" · ");
       const here = r.w.active && r.ctx.active;
+      const prog = r.program;
+      const teamLabel = r.team ? `+${r.team}` : "";
+      const rightMeta = [r.meta, teamLabel].filter(Boolean).join(" · ");
       return h_flex()
         .id(`pk-${r.ctx.id}`)
-        .mx(4).px(10).h(32).rounded(7).gap(10).items_center().cursor_pointer()
+        .mx(4).px(10).h(32).rounded(7).gap(8).items_center().cursor_pointer()
         .when(on, (el) => el.bg(t.hover))
         .hover((s) => s.bg(t.hover))
         .on_click(() => this.go(r))
         .child(this.glyph(t, r.ctx.status))
-        .child(div().flex_1().truncate().text_color(t.foreground).when(here, (d) => d.font_semibold()).child(r.ctx.name))
-        .when(r.ctx.status === "blocked", (el) => el.child(div().text_size(11).text_color(t.blocked).child("needs you")))
-        .when(r.ctx.status === "done", (el) => el.child(div().text_size(11).text_color(t.done).child("finished")))
-        .child(div().text_size(11).text_color(t.dim).child(who ? who + (r.team ? `  +${r.team}` : "") : "tab"));
+        .when(Boolean(prog?.icon), (el) =>
+          el.child(prog.tint ? svg(prog.icon).size(13).flex_none().text_color(t.muted) : image(prog.icon).size(13).flex_none()),
+        )
+        .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).when(here, (d) => d.font_semibold()).child(r.title))
+        .when(r.ctx.status === "blocked", (el) => el.child(div().flex_none().text_size(11).text_color(t.blocked).child("needs you")))
+        .when(r.ctx.status === "done", (el) => el.child(div().flex_none().text_size(11).text_color(t.done).child("finished")))
+        .when(Boolean(rightMeta), (el) => el.child(div().flex_none().max_w(220).truncate().text_size(11).text_color(t.dim).child(rightMeta)))
+        .child(div().flex_none().text_size(10.5).text_color(t.dim).child(`#${r.ctx.index}`));
     };
 
     return v_flex()
@@ -700,8 +821,9 @@ export default class ChPicker extends View {
         const k = e.key;
         if (k === "escape") return this.close();
         if (!pickable.length) return;
-        if (k === "down") this.at = (this.at + 1) % pickable.length;
-        else if (k === "up") this.at = (this.at + pickable.length - 1) % pickable.length;
+        const ctrlOnly = e.modifiers.control && !e.modifiers.platform && !e.modifiers.alt && !e.modifiers.shift;
+        if (k === "down" || (k === "n" && ctrlOnly)) this.at = (this.at + 1) % pickable.length;
+        else if (k === "up" || (k === "p" && ctrlOnly)) this.at = (this.at + pickable.length - 1) % pickable.length;
         else if (k === "d" && e.modifiers.control) {
           if (sel?.kind === "ctx") {
             this.close();
