@@ -55,6 +55,7 @@ export default class CodingBuddy extends View {
     this.stats = {
       day: "",
       sessions: { total: 0, pi: 0, agy: 0, agy_steps: 0, claude: 0, codex: 0 },
+      prompts: { total: 0, pi: 0, agy: 0, claude: 0, codex: 0 },
       tokens: { total: 0, input: 0, output: 0, cache: 0, cost: 0 },
       telemetry: { open_secs: 0, foreground_secs: 0, startups: 0 },
     };
@@ -64,6 +65,14 @@ export default class CodingBuddy extends View {
       if (window()?.visible === false) return;
       this.refresh(cx);
     });
+  }
+
+  toggle(cx) {
+    this.expanded = !this.expanded;
+    if (this.expanded) {
+      this.refresh(cx);
+    }
+    cx.notify();
   }
 
   react(kind, cx) {
@@ -277,6 +286,7 @@ export default class CodingBuddy extends View {
     const spCount = (spaces() ?? []).length;
     const termCount = (terminals() ?? []).length;
     const { sessions, tokens, telemetry } = this.stats;
+    const prompts = this.stats.prompts ?? { total: 0, pi: 0, agy: 0, claude: 0, codex: 0 };
     const script = this.scriptFor(ag.mood);
     const scriptColor =
       this.reaction === "happy"
@@ -296,10 +306,11 @@ export default class CodingBuddy extends View {
         tokens.cost > 0 ? `估算费用: $${Number(tokens.cost).toFixed(2)}` : null;
       const tip = [
         `今日会话: ${sessions.total} (pi ${sessions.pi} / agy ${sessions.agy || 0} / claude ${sessions.claude} / codex ${sessions.codex})`,
+        `决策鞭策次数: ${prompts.total} (pi ${prompts.pi || 0} / agy ${prompts.agy || 0} / claude ${prompts.claude || 0} / codex ${prompts.codex || 0})`,
         `今日 Token: ${fmtTokens(tokens.total)} (In ${fmtTokens(tokens.input)} / Out ${fmtTokens(tokens.output)} / Cache ${fmtTokens(tokens.cache)})`,
         costLine,
         `Herdr: ${spCount} spaces · ${termCount} terminals · ${ag.working}/${ag.total} agents working`,
-        `点头像不同部位可互动 · 点文字展开详情 · 可全窗口拖动`,
+        `点头像不同部位可互动 · 点击卡片展开/收起 · 可全窗口拖动`,
       ]
         .filter(Boolean)
         .join("\n");
@@ -314,11 +325,7 @@ export default class CodingBuddy extends View {
         .rounded(8)
         .hover((s) => s.bg(t.hover))
         .tooltip(tip)
-        .on_click((_e, cx) => {
-          this.expanded = true;
-          this.refresh(cx);
-          cx.notify();
-        })
+        .on_click((_e, cx) => this.toggle(cx))
         .child(this.avatarBadge(t, ag.mood))
         .child(
           v_flex()
@@ -353,12 +360,23 @@ export default class CodingBuddy extends View {
       .filter(Boolean)
       .join(" ");
 
+    const promptDetail = [
+      prompts.pi ? `pi:${prompts.pi}` : null,
+      prompts.agy ? `agy:${prompts.agy}` : null,
+      prompts.claude ? `claude:${prompts.claude}` : null,
+      prompts.codex ? `codex:${prompts.codex}` : null,
+    ]
+      .filter(Boolean)
+      .join(" ");
+
     return v_flex()
       .id("ac-buddy-expanded")
       .w(296)
       .px(10)
       .py(6)
       .gap(6)
+      .cursor_pointer()
+      .on_click((_e, cx) => this.toggle(cx))
       .child(
         h_flex()
           .items_center()
@@ -388,37 +406,24 @@ export default class CodingBuddy extends View {
               .child(
                 div()
                   .id("ac-buddy-refresh")
-                  .px(5)
-                  .py(2)
-                  .rounded(4)
-                  .text_size(11.5)
-                  .text_color(t.dim)
+                  .size(22)
+                  .flex_none()
+                  .flex()
+                  .items_center()
+                  .justify_center()
+                  .rounded(5)
                   .cursor_pointer()
+                  .text_color(t.muted)
                   .hover((s) => s.bg(t.hover).text_color(t.foreground))
                   .tooltip("Refresh stats")
+                  .accessibility_label("Refresh stats")
+                  .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                   .on_click((e, cx) => {
                     e?.stop_propagation?.();
                     cx.stop_propagation();
                     this.refresh(cx);
                   })
-                  .child("↻"),
-              )
-              .child(
-                div()
-                  .id("ac-buddy-collapse")
-                  .px(5)
-                  .py(2)
-                  .rounded(4)
-                  .text_size(11.5)
-                  .text_color(t.dim)
-                  .cursor_pointer()
-                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                  .tooltip("Collapse")
-                  .on_click((_e, cx) => {
-                    this.expanded = false;
-                    cx.notify();
-                  })
-                  .child("▾"),
+                  .child(svg("mods/ac-buddy/refresh.svg").size(13)),
               ),
           ),
       )
@@ -431,6 +436,14 @@ export default class CodingBuddy extends View {
               t,
               "今日会话",
               sessionDetail ? `${sessions.total} (${sessionDetail})` : String(sessions.total),
+              t.foreground,
+            ),
+          )
+          .child(
+            this.metricRow(
+              t,
+              "决策鞭策次数",
+              promptDetail ? `${prompts.total} (${promptDetail})` : String(prompts.total),
               t.foreground,
             ),
           )

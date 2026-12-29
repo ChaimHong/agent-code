@@ -85,6 +85,7 @@ def parse_local_date(ts_str):
 
 def collect_pi(today):
     sessions = 0
+    prompts = 0
     t_in = 0
     t_out = 0
     t_cache = 0
@@ -100,7 +101,7 @@ def collect_pi(today):
         try:
             with open(path, "r", encoding="utf-8", errors="ignore") as f:
                 for line in f:
-                    if today not in line and '"usage"' not in line:
+                    if today not in line and '"usage"' not in line and '"user"' not in line:
                         continue
                     try:
                         obj = json.loads(line)
@@ -109,7 +110,10 @@ def collect_pi(today):
                     if parse_local_date(obj.get("timestamp")) != today:
                         continue
                     active_today = True
-                    usage = (obj.get("message") or {}).get("usage")
+                    msg = obj.get("message") or {}
+                    if obj.get("type") == "message" and msg.get("role") == "user":
+                        prompts += 1
+                    usage = msg.get("usage")
                     if isinstance(usage, dict):
                         u_in = usage.get("input") or 0
                         u_out = usage.get("output") or 0
@@ -128,6 +132,7 @@ def collect_pi(today):
             sessions += 1
     return {
         "sessions": sessions,
+        "prompts": prompts,
         "input": t_in,
         "output": t_out,
         "cache": t_cache,
@@ -138,6 +143,7 @@ def collect_pi(today):
 
 def collect_claude(today):
     sessions = 0
+    prompts = 0
     t_in = 0
     t_out = 0
     t_cache = 0
@@ -160,7 +166,15 @@ def collect_claude(today):
                         continue
                     if ts:
                         active_today = True
-                    usage = (obj.get("message") or {}).get("usage")
+                    msg = obj.get("message") or {}
+                    if obj.get("type") == "user" and not obj.get("isMeta") and (not ts or parse_local_date(ts) == today):
+                        content = msg.get("content")
+                        if isinstance(content, str) or (
+                            isinstance(content, list)
+                            and any(isinstance(x, dict) and x.get("type") == "text" for x in content)
+                        ):
+                            prompts += 1
+                    usage = msg.get("usage")
                     if isinstance(usage, dict) and (not ts or parse_local_date(ts) == today):
                         active_today = True
                         t_in += usage.get("input_tokens") or 0
@@ -174,6 +188,7 @@ def collect_claude(today):
             sessions += 1
     return {
         "sessions": sessions,
+        "prompts": prompts,
         "input": t_in,
         "output": t_out,
         "cache": t_cache,
@@ -183,15 +198,41 @@ def collect_claude(today):
 
 def collect_codex(today):
     sessions = 0
+    prompts = 0
     y, m, d = today.split("-")
     pattern = os.path.expanduser(f"~/.codex/sessions/{y}/{m}/{d}/*.jsonl")
     for path in glob.glob(pattern):
         try:
             if os.path.getsize(path) > 0:
                 sessions += 1
+                with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                    for line in f:
+                        if '"user"' not in line:
+                            continue
+                        try:
+                            obj = json.loads(line)
+                        except Exception:
+                            continue
+                        pl = obj.get("payload")
+                        if (
+                            obj.get("type") == "response_item"
+                            and isinstance(pl, dict)
+                            and pl.get("type") == "message"
+                            and pl.get("role") == "user"
+                        ):
+                            content = pl.get("content")
+                            text = ""
+                            if isinstance(content, list) and content:
+                                first = content[0]
+                                if isinstance(first, dict):
+                                    text = first.get("text") or ""
+                            elif isinstance(content, str):
+                                text = content
+                            if not text.startswith("# AGENTS.md") and not text.startswith("<environment_context>"):
+                                prompts += 1
         except OSError:
             continue
-    return {"sessions": sessions}
+    return {"sessions": sessions, "prompts": prompts}
 
 
 def collect_agy(today):
@@ -226,6 +267,7 @@ def collect_agy(today):
             pass
 
     prices = load_aikey_prices()
+    prompts = 0
     t_in = 0
     t_out = 0
     t_cache = 0
@@ -242,7 +284,8 @@ def collect_agy(today):
             with open(path, "r", encoding="utf-8", errors="ignore") as f:
                 for line in f:
                     if (
-                        '"input_tokens"' not in line
+                        '"USER_INPUT"' not in line
+                        and '"input_tokens"' not in line
                         and '"output_tokens"' not in line
                         and '"cache_read_tokens"' not in line
                     ):
@@ -253,6 +296,9 @@ def collect_agy(today):
                         continue
                     ts = obj.get("created_at")
                     if ts and parse_local_date(ts) != today:
+                        continue
+                    if obj.get("type") == "USER_INPUT":
+                        prompts += 1
                         continue
                     u_in = obj.get("input_tokens") or 0
                     u_out = obj.get("output_tokens") or 0
@@ -269,6 +315,7 @@ def collect_agy(today):
     return {
         "sessions": sessions,
         "steps": steps,
+        "prompts": prompts,
         "input": t_in,
         "output": t_out,
         "cache": t_cache,
@@ -303,6 +350,7 @@ def main():
     tel = collect_telemetry(app_home, today)
 
     total_sessions = pi["sessions"] + claude["sessions"] + codex["sessions"] + agy["sessions"]
+    total_prompts = pi["prompts"] + claude["prompts"] + codex["prompts"] + agy["prompts"]
     total_tokens = pi["total"] + claude["total"] + agy["total"]
     total_in = pi["input"] + claude["input"] + agy["input"]
     total_out = pi["output"] + claude["output"] + agy["output"]
@@ -317,6 +365,13 @@ def main():
             "agy_steps": agy["steps"],
             "claude": claude["sessions"],
             "codex": codex["sessions"],
+        },
+        "prompts": {
+            "total": total_prompts,
+            "pi": pi["prompts"],
+            "agy": agy["prompts"],
+            "claude": claude["prompts"],
+            "codex": codex["prompts"],
         },
         "tokens": {
             "total": total_tokens,
