@@ -2,7 +2,7 @@
 // files and message, and one file's diff text. No drawing; main.js execs it.
 import { exec, readTextFile, home } from "herdr";
 import { UNCOMMITTED, displayColumns, diffRows, sideBySide, untab } from "./model.js";
-import { findArgs, symlinkFindArgs, parseFound, insideAnyRoot, unsearched, isRepoIgnored, REPO_STATUS, REMOTES, parseRepoStatus, parseRemotes } from "./graph/repos.js";
+import { findArgs, symlinkFindArgs, parseFound, insideAnyRoot, unsearched, isRepoIgnored, REPO_STATUS, FETCH, REMOTES, parseRepoStatus, parseRemotes } from "./graph/repos.js";
 
 // Reads write nothing under .git (no index refresh or lock, no fsmonitor cookie),
 // so a folder watch never wakes for the workspace's own reads.
@@ -88,6 +88,17 @@ export async function readRepositoryRows(paths, on, { remotesByPath = null } = {
     while (next < paths.length) await read(paths[next++]);
   }));
   return rows;
+}
+
+/** Fetch remote updates non-interactively so behind counts reflect new remote commits. */
+export async function fetchRepository(path, on) {
+  return exec("env", FETCH, { cwd: path, on }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+}
+
+/** Fast-forward pull non-interactively for clean repositories that are behind upstream. */
+export async function pullRepository(path, on) {
+  return exec("env", ["GCM_INTERACTIVE=0", "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=", "git", "pull", "--ff-only", "--quiet"], { cwd: path, on })
+    .catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
 }
 
 /** A repository's changed files against HEAD (or the index, before the first commit),

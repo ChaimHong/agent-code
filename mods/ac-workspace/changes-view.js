@@ -246,7 +246,7 @@ function repositoryList(ws, t, _cx) {
   const current = picked?.cwd ?? ws.root;
   const trail = h_flex().flex_none().gap(1).items_center()
     .child(ws.iconButton("ws-repo-add", "folder-plus", "Open folder…", (_e, cx) => pickRepositoryFolder(ws, cx)))
-    .child(ws.iconButton("ws-repo-refresh", "refresh", "Refresh", (_e, cx) => ws.refreshAll(cx)));
+    .child(ws.iconButton("ws-repo-refresh", "refresh", ws.fetchingRepos ? "Fetching remotes…" : "Refresh", (_e, cx) => ws.refreshAll(cx)));
   const heading = h_flex().id("ws-sec-repos").h(24).flex_none().px(10).gap(5).items_center()
     .child(svg(ICON(`chevron-${open ? "down" : "right"}`)).size(10).flex_none().text_color(t.dim))
     .child(div().text_size(11).font_semibold().text_color(t.muted).child(`Repositories${repos.length ? `  ${repos.length}` : ""}`))

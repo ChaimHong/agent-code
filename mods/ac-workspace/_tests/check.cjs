@@ -308,7 +308,7 @@ const load = (code) => new Function(code + "\nreturn { diffRows, sideBySide, rea
   const gitCode = read("git.js").replace(/^import .*$/gm, () => (seenImport ? "" : (seenImport = true,
     "const exec=null,readTextFile=null,home=null,"
     + "UNCOMMITTED='*',displayColumns=()=>0,diffRows=()=>[],sideBySide=()=>[],untab=x=>x,"
-    + "findArgs=()=>[],symlinkFindArgs=()=>[],parseFound=()=>[],insideAnyRoot=()=>false,unsearched=()=>false,isRepoIgnored=()=>false,REPO_STATUS=[],REMOTES=[],"
+    + "findArgs=()=>[],symlinkFindArgs=()=>[],parseFound=()=>[],insideAnyRoot=()=>false,unsearched=()=>false,isRepoIgnored=()=>false,REPO_STATUS=[],FETCH=[],REMOTES=[],"
     + "parseRepoStatus=()=>({}),parseRemotes=()=>[];"))).replace(/^export /gm, "");
   const g = new Function(gitCode + "\nreturn { parseStatusV2, parseNumstat };")();
   const one = (raw) => g.parseStatusV2(raw)[0];

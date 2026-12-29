@@ -138,7 +138,7 @@ function saveAndStageConflict(ws, tab, cx) {
       if (r.code !== 0) throw new Error(r.stderr || "git add failed");
       tab.isConflict = false;
       ws.note = null;
-      ws.refreshAll(cx);
+      ws.refreshAll(cx, { fetch: false });
     } catch (e) {
       ws.note = String(e?.message ?? e);
     } finally {

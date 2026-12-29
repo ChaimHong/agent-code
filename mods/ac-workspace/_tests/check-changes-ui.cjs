@@ -148,6 +148,8 @@ function loadWorkspace() {
       repository: async () => "/repo",
       scanRepositories: async () => [],
       readRepositoryRows: async () => ({}),
+      fetchRepository: async () => ({ code: 0 }),
+      pullRepository: async () => ({ code: 0 }),
     },
     syncOf: () => null,
     FileName: class {},
@@ -207,7 +209,7 @@ function loadWorkspace() {
     { path: "scripts/b.sh", indexStatus: null, worktreeStatus: "D", index: null, worktree: { add: 0, del: 31 } },
   ];
 
-  return { ws, cx, draw, execCalls, spawned, getNotifyCount: () => notifyCount };
+  return { ws, cx, draw, execCalls, spawned, getNotifyCount: () => notifyCount, setGit: (g) => Object.assign(env.git, g) };
 }
 
 async function runChangesUiChecks() {
@@ -426,6 +428,58 @@ async function runChangesUiChecks() {
   assert.strictEqual(h.ws.commitInput.value(), "fix: active two");
   fire(commitBox, "on_action:ac_workspace_commit_next", {}, h.cx);
   assert.strictEqual(h.ws.commitInput.value(), "wip draft");
+
+  // 10. Clicking Refresh fetches remotes in the background and updates behind (↓N) counts;
+  // dirty or diverged repos keep ↓N, while clean non-diverged behind repos auto-pull.
+  const r = loadWorkspace();
+  let fetchedPaths = [];
+  let pulledPaths = [];
+  let dirtyBehind = 0;
+  let cleanBehind = 0;
+  let graphRefreshes = 0;
+  r.ws.graph.refresh = () => { graphRefreshes++; };
+  const gitStub = {
+    shouldScan: () => true,
+    repository: async (cwd) => cwd === "/repo" ? "/repo" : null,
+    scanRepositories: async () => [
+      { path: "/repo/local-only", name: "local-only", group: "" },
+      { path: "/repo/clean-repo", name: "clean-repo", group: "" },
+    ],
+    readRepositoryRows: async (paths) => {
+      const out = {};
+      for (const p of paths) {
+        if (p === "/repo") out[p] = { branch: "main", upstream: "origin/main", hasRemote: true, remotes: ["origin"], ahead: 0, behind: dirtyBehind, dirty: 1 };
+        else if (p === "/repo/clean-repo") out[p] = { branch: "main", upstream: "origin/main", hasRemote: true, remotes: ["origin"], ahead: 0, behind: cleanBehind, dirty: 0 };
+        else out[p] = { branch: "main", upstream: null, hasRemote: false, remotes: [], ahead: 0, behind: 0, dirty: 0 };
+      }
+      return out;
+    },
+    fetchRepository: async (path) => {
+      fetchedPaths.push(path);
+      if (path === "/repo") dirtyBehind = 3;
+      if (path === "/repo/clean-repo") cleanBehind = 2;
+      return { code: 0 };
+    },
+    pullRepository: async (path) => {
+      pulledPaths.push(path);
+      if (path === "/repo/clean-repo") cleanBehind = 0;
+      return { code: 0 };
+    },
+  };
+  r.setGit(gitStub);
+  const refreshBtn = find(r.draw(), "ws-repo-refresh");
+  assert.ok(refreshBtn, "Repositories refresh button exists");
+  fire(refreshBtn, "on_click", {}, r.cx);
+  while (r.spawned.length) await Promise.all(r.spawned.splice(0));
+  assert.deepEqual(fetchedPaths.sort(), ["/repo", "/repo/clean-repo"], "Refresh fetches only repos with remotes");
+  assert.deepEqual(pulledPaths, ["/repo/clean-repo"], "only clean non-diverged behind repos auto-pull");
+  assert.strictEqual(r.ws.fetchingRepos, false, "fetchingRepos resets after fetch completes");
+  assert.ok(graphRefreshes >= 2, "graph refreshes initially and again after fetch");
+  const pullBtn = find(r.draw(), "ws-repo-pull-/repo");
+  assert.ok(pullBtn, "Pull button renders for dirty behind repo");
+  assert.ok(strings(pullBtn).includes("3"), "dirty repo keeps updated behind count instead of auto-pulling");
+  const cleanPullBtn = find(r.draw(), "ws-repo-pull-/repo/clean-repo");
+  assert.ok(!strings(cleanPullBtn).includes("2"), "clean repo clears behind count after auto-pull");
 }
 
 module.exports = { runChangesUiChecks };

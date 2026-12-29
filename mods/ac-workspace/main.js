@@ -144,6 +144,11 @@ class Workspace extends View {
     this.map = null;
     this.busy = "";
     this.note = null;
+    this.fetchRun = 0;
+    this.fetchingRepos = false;
+    this.lastFetchAt = 0;
+    this.autoPulling = new Set();
+    this.autoPullCooldown = new Map();
     // One folder watch per folder that has an open file tab (see watchOpenFiles).
     this.fileWatches = new Map();
     // The row under the pointer: a change row's stage/unstage/discard buttons only show
@@ -222,6 +227,12 @@ class Workspace extends View {
       if (!this.scannedKey || this.view !== "changes") return;
       if (typeof window !== "undefined" && window.is_window_active && !window.is_window_active()) return;
       this.triggerRepoRows(cx);
+    });
+    // Periodically fetch remotes in the background so clean behind repos can auto-pull.
+    cx.timer.every(60000, (cx) => {
+      if (!this.scannedKey || this.fetchingRepos || this.busy) return;
+      if (Date.now() - this.lastFetchAt < 60000) return;
+      this.fetchRepoRemotes(cx, this.scannedKey);
     });
     // `ac-workspace.show:<files|changes|editor>` (the tab bar's view buttons),
     // `ac-workspace.save` and `ac-workspace.close-tab` (keys.json), `ac-workspace.commit`.
@@ -622,10 +633,11 @@ class Workspace extends View {
   // The one refresh: the repository list (folders and every row's status) and, under it, the
   // pinned repository's changed files. The history reads itself (its .git watch) but a failed
   // read leaves it stale, so it is asked too.
-  refreshAll(cx) {
+  refreshAll(cx, { fetch = true } = {}) {
     this.repos = []; this.repoStatus = {}; this.repoRemotes = {}; this.scannedKey = null;
+    if (fetch) this.autoPullCooldown.clear();
     this.clearRepoWatches();
-    this.scanRepos(cx, true);
+    this.scanRepos(cx, true, { fetch });
     this.nextAt = 0;
     this.refresh(cx, true);
     this.graph.refresh(cx, true);
@@ -634,7 +646,7 @@ class Workspace extends View {
 
   // The repository list: the focused folder itself and its Git children, three levels down.
   // Read one status per found repository; rows arrive as each call finishes.
-  scanRepos(cx, force = false) {
+  scanRepos(cx, force = false, { fetch = false } = {}) {
     const p = this.place(), key = placeKey(p);
     if (!force && (this.scanning === key || this.scannedKey === key)) return;
     this.scanning = key;
@@ -678,7 +690,10 @@ class Workspace extends View {
         setShared("ac-workspace.repos", { ...(shared("ac-workspace.repos") ?? {}), [this.space]: repos.map((r) => ({ path: r.path, on: r.on ?? null })) }); this.scannedKey = key; this.repoError = null;
         cx.notify();
         await this.readRepoRows(cx);
-        if (this.scannedKey === key) this.watchRepoDirs(cx);
+        if (this.scannedKey === key) {
+          this.watchRepoDirs(cx);
+          if (fetch) this.fetchRepoRemotes(cx, key);
+        }
       } catch (e) {
         if (this.scanning === key) this.repoError = String(e?.message ?? e);
       } finally {
@@ -737,6 +752,97 @@ class Workspace extends View {
     }
     this.repoStatus = wanted ? { ...this.repoStatus, ...statuses } : statuses;
     cx.notify();
+    if (this.scannedKey === key) this.autoPullRepos(cx, key);
+  }
+
+  // Auto-pull clean, non-diverged repositories that are behind their upstream.
+  autoPullRepos(cx, key) {
+    if (this.busy || !this.scannedKey || placeKey(this.place()) !== key) return;
+    const p = this.place(), now = Date.now();
+    const candidates = (this.repos ?? []).filter((r) => {
+      if (this.autoPulling.has(r.path)) return false;
+      const failedAt = this.autoPullCooldown.get(r.path);
+      if (failedAt && now - failedAt < 300000) return false;
+      const st = this.repoStatus?.[r.path];
+      return Boolean(
+        st && !st.error && !st.detached && st.branch && st.upstream && !st.gone
+        && (st.behind ?? 0) > 0 && (st.ahead ?? 0) === 0 && (st.dirty ?? 0) === 0
+      );
+    });
+    if (!candidates.length) return;
+    for (const r of candidates) {
+      this.autoPulling.add(r.path);
+      const st = this.repoStatus[r.path];
+      const on = (r.on !== undefined ? r.on : (r.pinned ? this.picked?.on : p.on)) ?? null;
+      cx.spawn(async (cx) => {
+        try {
+          const out = await git.pullRepository(r.path, on);
+          if (placeKey(this.place()) !== key) return;
+          if (out?.code === 0) {
+            this.autoPullCooldown.delete(r.path);
+            this.triggerRepoRows(cx, [r.path]);
+            if (r.path === this.root) {
+              this.refresh(cx, true);
+              this.graph.refresh(cx, true);
+            }
+            notify({
+              title: `Auto-pulled ${nameOf(r.path) ?? r.path}`,
+              body: `${st.branch} (↓${st.behind})`,
+              level: "info",
+              timeout: 2500,
+            });
+          } else {
+            this.autoPullCooldown.set(r.path, Date.now());
+          }
+        } finally {
+          this.autoPulling.delete(r.path);
+          cx.notify();
+        }
+      });
+    }
+  }
+
+  // Fetch remote refs in the background after a manual Refresh so behind counts (↓N) update
+  // when remote has new commits, without blocking the initial local scan.
+  fetchRepoRemotes(cx, key) {
+    this.lastFetchAt = Date.now();
+    const p = this.place();
+    const repos = (this.repos ?? []).filter((r) => {
+      const st = this.repoStatus?.[r.path];
+      return st && !st.error && (st.upstream || st.hasRemote);
+    });
+    const run = ++this.fetchRun;
+    if (!repos.length) {
+      this.fetchingRepos = false;
+      cx.notify();
+      return;
+    }
+    this.fetchingRepos = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        let next = 0;
+        const worker = async () => {
+          while (next < repos.length) {
+            if (this.fetchRun !== run || placeKey(this.place()) !== key) return;
+            const r = repos[next++];
+            const on = (r.on !== undefined ? r.on : (r.pinned ? this.picked?.on : p.on)) ?? null;
+            const out = await git.fetchRepository(r.path, on);
+            if (this.fetchRun !== run || placeKey(this.place()) !== key) return;
+            if (out?.code === 0) {
+              this.triggerRepoRows(cx, [r.path]);
+              if (r.path === this.root) this.graph.refresh(cx, true);
+            }
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(8, repos.length) }, worker));
+      } finally {
+        if (this.fetchRun === run) {
+          this.fetchingRepos = false;
+          cx.notify();
+        }
+      }
+    });
   }
 
   clearRepoWatches() {
