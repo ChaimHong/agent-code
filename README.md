@@ -85,9 +85,21 @@ VS Code-style view shortcuts:
 | ⌘/Ctrl+F | Find within the open editor tab (floating bar, top-right) |
 | ⌘⌥F / Ctrl+Alt+F | Search the focused terminal's screen and scrollback |
 | ⌘/Ctrl+P | Quick Open |
+| ⌘/Ctrl+Shift+A | Coding Buddy assistant chat |
 | ⌘/Ctrl+Shift+C | Catchup (agent handoff) |
 
 Pressing the shortcut for the view that is already showing hides the panel, just like clicking its button. ⌘/Ctrl+Shift+B shows/hides the panel without changing which view it is on.
+
+### Coding Buddy (`ac-buddy`) Config
+
+`ac-buddy` reads its runtime settings from `~/.config/herdr-app/data/ac-buddy/config.json` (never committed to this repo). Copy [mods/ac-buddy/config.example.json](mods/ac-buddy/config.example.json) and fill in your own endpoints and work directory:
+
+```sh
+mkdir -p ~/.config/herdr-app/data/ac-buddy
+cp mods/ac-buddy/config.example.json ~/.config/herdr-app/data/ac-buddy/config.json
+```
+
+If `apiKey` is left empty, it falls back to `~/.pi/agent/auth.json[provider].key`. `decisionEndpoint` is optional (used for automatic topic-switch detection before falling back to `baseUrl`).
 
 ### Dependencies on shipped mods
 
@@ -123,6 +135,7 @@ All open tabs, the active view, sidebar width, diff split, and fold states persi
 | `mods/ac-workspace/graph/` | vendored git-graph, embedded in the source-control column |
 | `mods/ac-picker/` | Quick Open popup |
 | `mods/ac-catchup/` | Agent handoff popup |
+| `mods/ac-buddy/` | Daily coding stats card & work-hub assistant chat (`config.example.json` template) |
 | `keys.json` | key bindings for the above |
 
 The mods use Herdr's `herdr` and `gpui-kit` APIs only; `ac-workspace` runs `git`, `sh` (or PowerShell on Windows) through `exec`, reads and writes files via `readTextFile` / `writeTextFile`, and watches folders with `watchFolder`. No network calls except the vendored graph's optional update check, which is disabled in this embedded copy.
@@ -134,6 +147,7 @@ See `RECIPE.md` for the full specification, including the editor's internals and
 ```sh
 for m in mods/ac-*; do herdr-app check "$m" || exit 1; done
 node mods/ac-workspace/_tests/check.cjs    # prints: ok: model and tree
+node mods/ac-buddy/_tests/check.cjs        # prints: ac-buddy checks passed
 ```
 
 ## Development & publishing (for the author)

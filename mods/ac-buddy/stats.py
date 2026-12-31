@@ -324,6 +324,63 @@ def collect_agy(today):
     }
 
 
+def collect_buddy(app_home, today, prices):
+    path = os.path.join(app_home, "data", "ac-buddy", "usage.jsonl")
+    topics = 0
+    prompts = 0
+    t_in = 0
+    t_out = 0
+    t_cache = 0
+    t_total = 0
+    cost = 0.0
+    if not os.path.exists(path):
+        return {
+            "sessions": 0,
+            "prompts": 0,
+            "input": 0,
+            "output": 0,
+            "cache": 0,
+            "total": 0,
+            "cost": 0.0,
+        }
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if today not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if obj.get("day") != today:
+                    continue
+                topics += obj.get("topic") or 0
+                prompts += obj.get("prompt") or 0
+                u_in = obj.get("input") or 0
+                u_out = obj.get("output") or 0
+                u_cache = obj.get("cache") or 0
+                u_tot = obj.get("total") or (u_in + u_out + u_cache)
+                t_in += u_in
+                t_out += u_out
+                t_cache += u_cache
+                t_total += u_tot
+                p = lookup_model_price(obj.get("model"), prices)
+                if p:
+                    cost += (u_in * p[0] + u_out * p[1] + u_cache * p[2]) / 1_000_000.0
+    except OSError:
+        pass
+    sessions = topics if topics > 0 else (1 if prompts > 0 else 0)
+    return {
+        "sessions": sessions,
+        "prompts": prompts,
+        "input": t_in,
+        "output": t_out,
+        "cache": t_cache,
+        "total": t_total,
+        "cost": cost,
+    }
+
+
 def collect_telemetry(app_home, today):
     path = os.path.join(app_home, "telemetry", "today.json")
     try:
@@ -343,18 +400,20 @@ def collect_telemetry(app_home, today):
 def main():
     app_home = sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser("~/.config/herdr-app")
     today = datetime.date.today().isoformat()
+    prices = load_aikey_prices()
     pi = collect_pi(today)
     claude = collect_claude(today)
     codex = collect_codex(today)
     agy = collect_agy(today)
+    buddy = collect_buddy(app_home, today, prices)
     tel = collect_telemetry(app_home, today)
 
-    total_sessions = pi["sessions"] + claude["sessions"] + codex["sessions"] + agy["sessions"]
-    total_prompts = pi["prompts"] + claude["prompts"] + codex["prompts"] + agy["prompts"]
-    total_tokens = pi["total"] + claude["total"] + agy["total"]
-    total_in = pi["input"] + claude["input"] + agy["input"]
-    total_out = pi["output"] + claude["output"] + agy["output"]
-    total_cache = pi["cache"] + claude["cache"] + agy["cache"]
+    total_sessions = pi["sessions"] + claude["sessions"] + codex["sessions"] + agy["sessions"] + buddy["sessions"]
+    total_prompts = pi["prompts"] + claude["prompts"] + codex["prompts"] + agy["prompts"] + buddy["prompts"]
+    total_tokens = pi["total"] + claude["total"] + agy["total"] + buddy["total"]
+    total_in = pi["input"] + claude["input"] + agy["input"] + buddy["input"]
+    total_out = pi["output"] + claude["output"] + agy["output"] + buddy["output"]
+    total_cache = pi["cache"] + claude["cache"] + agy["cache"] + buddy["cache"]
 
     out = {
         "day": today,
@@ -365,6 +424,7 @@ def main():
             "agy_steps": agy["steps"],
             "claude": claude["sessions"],
             "codex": codex["sessions"],
+            "buddy": buddy["sessions"],
         },
         "prompts": {
             "total": total_prompts,
@@ -372,15 +432,17 @@ def main():
             "agy": agy["prompts"],
             "claude": claude["prompts"],
             "codex": codex["prompts"],
+            "buddy": buddy["prompts"],
         },
         "tokens": {
             "total": total_tokens,
             "input": total_in,
             "output": total_out,
             "cache": total_cache,
-            "cost": round(pi["cost"] + agy["cost"], 4),
+            "cost": round(pi["cost"] + agy["cost"] + buddy["cost"], 4),
             "cost_pi": round(pi["cost"], 4),
             "cost_agy": round(agy["cost"], 4),
+            "cost_buddy": round(buddy["cost"], 4),
         },
         "telemetry": tel,
     }

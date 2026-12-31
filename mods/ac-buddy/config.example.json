@@ -1,0 +1,10 @@
+{
+  "workDir": "~/path/to/your/work-vault",
+  "todoPath": "~/path/to/your/work-vault/TODO.md",
+  "provider": "your-provider",
+  "baseUrl": "https://api.example.com/v1/chat/completions",
+  "model": "deepseek-v4.1-flash",
+  "decisionEndpoint": "https://api.example.com/v1/decisions",
+  "decisionModel": "gemini-decision-2",
+  "apiKey": ""
+}

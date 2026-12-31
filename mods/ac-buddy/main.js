@@ -5,11 +5,15 @@ import {
   appHome,
   checking,
   exec,
+  nextCommand,
+  openOverlay,
+  props,
   spaces,
   terminals,
   theme,
   window,
 } from "herdr";
+import { BuddyChat } from "./chat.js";
 
 const POLL_MS = 15000;
 const REACT_MS = 3500;
@@ -48,14 +52,19 @@ function fmtDuration(secs) {
 
 export default class CodingBuddy extends View {
   init(_props, cx) {
+    if (props()?.overlay) {
+      this.chat = new BuddyChat(cx);
+      return;
+    }
+    this.chat = null;
     this.expanded = false;
     this.busy = false;
     this.reaction = null;
     this.reactGen = 0;
     this.stats = {
       day: "",
-      sessions: { total: 0, pi: 0, agy: 0, agy_steps: 0, claude: 0, codex: 0 },
-      prompts: { total: 0, pi: 0, agy: 0, claude: 0, codex: 0 },
+      sessions: { total: 0, pi: 0, agy: 0, agy_steps: 0, claude: 0, codex: 0, buddy: 0 },
+      prompts: { total: 0, pi: 0, agy: 0, claude: 0, codex: 0, buddy: 0 },
       tokens: { total: 0, input: 0, output: 0, cache: 0, cost: 0 },
       telemetry: { open_secs: 0, foreground_secs: 0, startups: 0 },
     };
@@ -64,6 +73,12 @@ export default class CodingBuddy extends View {
     cx.timer.every(POLL_MS, (cx) => {
       if (window()?.visible === false) return;
       this.refresh(cx);
+    });
+    cx.spawn(async (cx) => {
+      while (true) {
+        const command = await nextCommand();
+        if (command === "toggle" || command === "ac-buddy.toggle") this.toggle(cx);
+      }
     });
   }
 
@@ -280,7 +295,33 @@ export default class CodingBuddy extends View {
       );
   }
 
-  render() {
+  chatButton(t, id) {
+    return div()
+      .id(id)
+      .size(20)
+      .flex_none()
+      .flex()
+      .items_center()
+      .justify_center()
+      .rounded(5)
+      .cursor_pointer()
+      .text_size(12)
+      .font_semibold()
+      .text_color(t.accent)
+      .hover((s) => s.bg(t.hover))
+      .tooltip("打开工作助手对话 (⌘⇧P → Buddy)")
+      .accessibility_label("Open Buddy chat")
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((e, cx) => {
+        e?.stop_propagation?.();
+        cx.stop_propagation();
+        openOverlay({ mod: "ac-buddy", kind: "dialog", width: 680, height: 620 });
+      })
+      .child("✦");
+  }
+
+  render(cx) {
+    if (this.chat) return this.chat.render(cx);
     const t = theme();
     const ag = this.getAgentSummary();
     const spCount = (spaces() ?? []).length;
@@ -305,8 +346,8 @@ export default class CodingBuddy extends View {
       const costLine =
         tokens.cost > 0 ? `估算费用: $${Number(tokens.cost).toFixed(2)}` : null;
       const tip = [
-        `今日会话: ${sessions.total} (pi ${sessions.pi} / agy ${sessions.agy || 0} / claude ${sessions.claude} / codex ${sessions.codex})`,
-        `决策鞭策次数: ${prompts.total} (pi ${prompts.pi || 0} / agy ${prompts.agy || 0} / claude ${prompts.claude || 0} / codex ${prompts.codex || 0})`,
+        `今日会话: ${sessions.total} (pi ${sessions.pi} / agy ${sessions.agy || 0} / buddy ${sessions.buddy || 0} / claude ${sessions.claude} / codex ${sessions.codex})`,
+        `决策鞭策次数: ${prompts.total} (pi ${prompts.pi || 0} / agy ${prompts.agy || 0} / buddy ${prompts.buddy || 0} / claude ${prompts.claude || 0} / codex ${prompts.codex || 0})`,
         `今日 Token: ${fmtTokens(tokens.total)} (In ${fmtTokens(tokens.input)} / Out ${fmtTokens(tokens.output)} / Cache ${fmtTokens(tokens.cache)})`,
         costLine,
         `Herdr: ${spCount} spaces · ${termCount} terminals · ${ag.working}/${ag.total} agents working`,
@@ -332,11 +373,18 @@ export default class CodingBuddy extends View {
             .gap(2)
             .min_w(104)
             .child(
-              div()
-                .text_size(11.5)
-                .font_medium()
-                .text_color(scriptColor)
-                .frames(script, 600),
+              h_flex()
+                .items_center()
+                .justify_between()
+                .gap(6)
+                .child(
+                  div()
+                    .text_size(11.5)
+                    .font_medium()
+                    .text_color(scriptColor)
+                    .frames(script, 600),
+                )
+                .child(this.chatButton(t, "ac-buddy-compact-chat")),
             )
             .child(
               h_flex()
@@ -354,6 +402,7 @@ export default class CodingBuddy extends View {
     const sessionDetail = [
       sessions.pi ? `pi:${sessions.pi}` : null,
       sessions.agy ? `agy:${sessions.agy}` : null,
+      sessions.buddy ? `buddy:${sessions.buddy}` : null,
       sessions.claude ? `claude:${sessions.claude}` : null,
       sessions.codex ? `codex:${sessions.codex}` : null,
     ]
@@ -363,6 +412,7 @@ export default class CodingBuddy extends View {
     const promptDetail = [
       prompts.pi ? `pi:${prompts.pi}` : null,
       prompts.agy ? `agy:${prompts.agy}` : null,
+      prompts.buddy ? `buddy:${prompts.buddy}` : null,
       prompts.claude ? `claude:${prompts.claude}` : null,
       prompts.codex ? `codex:${prompts.codex}` : null,
     ]
@@ -403,6 +453,7 @@ export default class CodingBuddy extends View {
             h_flex()
               .gap(2)
               .items_center()
+              .child(this.chatButton(t, "ac-buddy-open-chat"))
               .child(
                 div()
                   .id("ac-buddy-refresh")
@@ -460,6 +511,7 @@ export default class CodingBuddy extends View {
             const parts = [];
             if (tokens.cost_pi > 0) parts.push(`pi $${Number(tokens.cost_pi).toFixed(2)}`);
             if (tokens.cost_agy > 0) parts.push(`agy $${Number(tokens.cost_agy).toFixed(2)}`);
+            if (tokens.cost_buddy > 0) parts.push(`buddy $${Number(tokens.cost_buddy).toFixed(2)}`);
             const detail = parts.length > 0 ? ` (${parts.join(" / ")})` : "";
             return el.child(
               this.metricRow(t, "估算费用", `$${Number(tokens.cost).toFixed(2)}${detail}`, t.muted),

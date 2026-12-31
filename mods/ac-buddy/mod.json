@@ -1,4 +1,22 @@
 {
   "place": "none",
-  "title": "Coding Buddy"
+  "title": "Coding Buddy",
+  "overlay": {
+    "kind": "dialog",
+    "width": 680,
+    "height": 620
+  },
+  "palette": [
+    {
+      "title": "Buddy: 快速对话（工作助手）",
+      "command": "mod.open",
+      "args": { "name": "ac-buddy" },
+      "words": "buddy bot 对话 chat 待办 todo 提醒 助手 ai 工作"
+    },
+    {
+      "title": "Buddy: 展开 / 收起统计卡片",
+      "command": "ac-buddy.toggle",
+      "words": "buddy 展开 收起 统计 卡片 toggle expand collapse"
+    }
+  ]
 }
