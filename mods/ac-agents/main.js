@@ -315,10 +315,12 @@ export default class Agents extends View {
 
     const row = (a, i, subs = []) => {
       const pic = icon(a.program, 16, t.foreground);
+      const tab = tabs.get(a.tab);
+      const namedTab = Boolean(tab?.named && !(tabCounts.get(a.tab) > 1));
       const entry = said.get(a.address);
       const intent = entry?.intent ?? null;
-      const also = entry?.also ?? null;
-      const more = intent ?? detail.get(a.address);
+      const more = namedTab ? (detail.get(a.address) ?? intent) : (intent ?? detail.get(a.address));
+      const also = namedTab ? null : (entry?.also ?? null);
       // An agent on another machine (`vps/t7`) says which.
       const machine = a.address.includes("/") ? a.address.split("/")[0] : null;
       if (collapsed) {

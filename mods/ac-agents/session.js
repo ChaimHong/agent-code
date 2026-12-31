@@ -303,13 +303,24 @@ export class Intents {
     const list = await this.listFiles(dir, newestFirst ? "-1t" : "-1");
     if (!list.length) return null;
 
-    if (same && prev.file && list.includes(prev.file)) return prev.file;
+    if (same && prev.file && list.includes(prev.file)) {
+      const prevCreated = newestFirst ? null : nameStamp(prev.file);
+      if (!start || prevCreated == null || prevCreated <= start + NEAR) return prev.file;
+      this.unbind(address);
+    }
     const { id: resumeId, cont: hasContinue } = this.resumeHint(argv);
     if (resumeId) {
       const matched = list.find((f) => f.includes(resumeId));
       if (matched) {
         this.bind(address, { pid, kind, file: matched });
         return matched;
+      }
+      if (resumeId.includes("/")) {
+        const { mtime } = await this.statOf(resumeId);
+        if (mtime > 0) {
+          this.bind(address, { pid, kind, file: resumeId });
+          return resumeId;
+        }
       }
     }
     if (!newestFirst) {
@@ -326,8 +337,11 @@ export class Intents {
     if (start) {
       const { mtime } = await this.statOf(newest);
       if (mtime >= start - 2000) {
-        this.bind(address, { pid, kind, file: newest });
-        return newest;
+        const created = newestFirst ? null : nameStamp(newest);
+        if (created == null || created <= start + NEAR) {
+          this.bind(address, { pid, kind, file: newest });
+          return newest;
+        }
       }
       if (hasContinue) {
         const picked = newestFirst ? newest : (pickBefore(list, start) ?? newest);
@@ -448,7 +462,15 @@ export class Intents {
     if (got.code !== 0) return null;
     let terminal;
     try { terminal = JSON.parse(got.stdout); } catch { return null; }
+    if (terminal.labels?.source === "lark-inbox") {
+      this.unbind(a.address);
+      return null;
+    }
     const foreground = terminal.foreground ?? {};
+    const argv = [
+      ...(Array.isArray(foreground.argv) ? foreground.argv : []),
+      ...(Array.isArray(terminal.argv) ? terminal.argv : []),
+    ];
     const cwd = String(foreground.cwd ?? terminal.cwd ?? "").replace(/\/+$/, "");
     if (!cwd || cwd === "/") return null;
     const pid = Number(foreground.pid ?? 0) || 0;
@@ -463,8 +485,8 @@ export class Intents {
     }
 
     const file = kind === "codex"
-      ? await this.codexFile(a.address, cwd, pid, start, foreground.argv).catch(() => null)
-      : await this.folderFile(a.address, kind, cwd, pid, start, foreground.argv).catch(() => null);
+      ? await this.codexFile(a.address, cwd, pid, start, argv).catch(() => null)
+      : await this.folderFile(a.address, kind, cwd, pid, start, argv).catch(() => null);
     if (!file) return null;
 
     const { stamp } = await this.statOf(file).catch(() => ({ stamp: "" }));
